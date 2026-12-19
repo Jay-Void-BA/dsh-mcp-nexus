@@ -41,6 +41,9 @@ const RECENT_SESSION_LIMIT: usize = 50;
 const PREVIEW_CHARS: usize = 120;
 const SUMMARY_TAIL_CHARS: usize = 240;
 const MAX_EXPIRED_APPROVAL_IDS: usize = 4_096;
+const ERROR_SUMMARY_MAX_CHARS: usize = 500;
+const ERROR_SUMMARY_REDACTED: &str = "[redacted]";
+const SECRET_TOKEN_PREFIXES: &[&str] = &["sk-", "ghp_", "github_pat_", "xoxb-", "akia"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunTaskRequest {
@@ -1293,6 +1296,7 @@ impl WorkerPool {
                     Some("cancelled_while_queued".to_string()),
                     None,
                     None,
+                    None,
                 );
                 self.refresh_queue_ranks();
                 return self.build_run_result(
@@ -1372,6 +1376,7 @@ impl WorkerPool {
                         Some("worktree_error".to_string()),
                         None,
                         None,
+                        None,
                     );
                     return self.build_run_result(
                         session_id,
@@ -1410,6 +1415,7 @@ impl WorkerPool {
                     Some(reason.clone()),
                     None,
                     None,
+                    None,
                 );
                 self.maybe_auto_cleanup_worktree(session_id).await;
                 return self.build_run_result(
@@ -1425,12 +1431,25 @@ impl WorkerPool {
             }
             Err(err) => {
                 let _ = self.expire_session_approvals(session_id, "worker_error");
+                let safe_error = sanitize_error_message(&err.to_string());
+                let worker_pid = self
+                    .session_summary(session_id)
+                    .and_then(|summary| summary.pid);
+                tracing::warn!(
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?worker_pid,
+                    exit_reason = "worker_error",
+                    error = %safe_error,
+                    "failed to acquire a live ACP worker"
+                );
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Error,
                     Some("worker_error".to_string()),
                     None,
                     None,
+                    Some(safe_error.as_str()),
                 );
                 self.maybe_auto_cleanup_worktree(session_id).await;
                 return self.build_run_result(
@@ -1533,6 +1552,7 @@ impl WorkerPool {
                     exit_reason,
                     last_summary,
                     Some((context_tokens, context_limit, output_tokens)),
+                    None,
                 );
                 self.release_live_worker(session_id, &worker);
                 self.maybe_auto_cleanup_worktree(session_id).await;
@@ -1558,6 +1578,7 @@ impl WorkerPool {
                     Some(reason.clone()),
                     None,
                     None,
+                    None,
                 );
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
@@ -1574,16 +1595,26 @@ impl WorkerPool {
             }
             Err(AcpError::TimedOut) => {
                 let _ = self.expire_session_approvals(session_id, "timeout");
+                let message = format!("prompt timed out after {timeout_ms} ms");
+                let safe_error = sanitize_error_message(&message);
+                tracing::warn!(
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?worker.pid(),
+                    exit_reason = "timeout",
+                    error = %safe_error,
+                    "acp prompt timed out"
+                );
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Error,
                     Some("timeout".to_string()),
                     None,
                     None,
+                    Some(safe_error.as_str()),
                 );
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
-                let message = format!("prompt timed out after {timeout_ms} ms");
                 self.build_run_result(
                     session_id,
                     turn_id,
@@ -1597,12 +1628,22 @@ impl WorkerPool {
             }
             Err(err) => {
                 let _ = self.expire_session_approvals(session_id, "worker_error");
+                let safe_error = sanitize_error_message(&err.to_string());
+                tracing::warn!(
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?worker.pid(),
+                    exit_reason = "acp_error",
+                    error = %safe_error,
+                    "acp prompt failed"
+                );
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Error,
                     Some("acp_error".to_string()),
                     None,
                     None,
+                    Some(safe_error.as_str()),
                 );
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
@@ -2444,8 +2485,13 @@ impl WorkerPool {
     }
 
     fn publish_session_lifecycle(&self, summary: &SessionSummary) {
+        self.emit_session_lifecycle(summary, None);
+    }
+
+    fn emit_session_lifecycle(&self, summary: &SessionSummary, error: Option<&str>) {
         let status = serde_json::to_value(summary.status).unwrap_or(Value::Null);
         let mode = serde_json::to_value(summary.mode).unwrap_or(Value::Null);
+        let error_message = error.map(str::to_string);
         let payload = json!({
             "session_id": summary.session_id.clone(),
             "batch_id": summary.batch_id.clone(),
@@ -2466,6 +2512,8 @@ impl WorkerPool {
             "pending_approval_count": summary.pending_approval_count,
             "duration_ms": summary.duration_ms,
             "pid": summary.pid,
+            "error": error_message.clone(),
+            "error_message": error_message,
         });
         self.inner.events.publish(
             EVENT_SESSION_LIFECYCLE,
@@ -2916,6 +2964,7 @@ impl WorkerPool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_session(
         &self,
         session_id: &str,
@@ -2923,9 +2972,10 @@ impl WorkerPool {
         exit_reason: Option<String>,
         last_summary: Option<&str>,
         tokens: Option<(u64, u64, u64)>,
+        error: Option<&str>,
     ) -> Option<SessionSummary> {
         let now = now_ms();
-        self.update_session(session_id, true, true, |summary| {
+        let summary = self.update_session(session_id, true, false, |summary| {
             summary.status = status;
             summary.cancelling = false;
             summary.queue_rank = None;
@@ -2941,12 +2991,19 @@ impl WorkerPool {
                     summary.last_summary = tail_preview(text, SUMMARY_TAIL_CHARS);
                 }
             }
+            if let Some(text) = error {
+                if summary.last_summary.trim().is_empty() {
+                    summary.last_summary = truncate_chars(text, SUMMARY_TAIL_CHARS);
+                }
+            }
             if let Some((context_tokens, context_limit, output_tokens)) = tokens {
                 summary.context_tokens = context_tokens;
                 summary.context_limit = context_limit;
                 summary.output_tokens = output_tokens;
             }
-        })
+        })?;
+        self.emit_session_lifecycle(&summary, error);
+        Some(summary)
     }
 
     fn take_cancel_reason(&self, session_id: &str) -> Option<String> {
@@ -3570,6 +3627,50 @@ fn tail_preview(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     let start = chars.len().saturating_sub(max_chars);
     chars[start..].iter().collect()
+}
+
+/// Collapses an error into a single-line, length-bounded summary with obvious
+/// inline credentials scrubbed, so it is safe to log or ship to the UI.
+pub(crate) fn sanitize_error_message(raw: &str) -> String {
+    let mut redact_next = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for token in raw.split_whitespace() {
+        let lowered = token.to_ascii_lowercase();
+        let secret_token = SECRET_TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| lowered.starts_with(*prefix));
+        if redact_next || secret_token || carries_url_credentials(token) {
+            tokens.push(ERROR_SUMMARY_REDACTED.to_string());
+            redact_next = false;
+            continue;
+        }
+        if lowered == "bearer" {
+            tokens.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        tokens.push(redact_assignment_secret(token));
+    }
+    let flattened = tokens.join(" ");
+    let mut summary = truncate_chars(&flattened, ERROR_SUMMARY_MAX_CHARS);
+    if summary.len() < flattened.len() {
+        summary.push_str("...");
+    }
+    summary
+}
+
+fn carries_url_credentials(token: &str) -> bool {
+    token.contains("://") && token.contains('@')
+}
+
+fn redact_assignment_secret(token: &str) -> String {
+    let Some((name, value)) = token.split_once('=') else {
+        return token.to_string();
+    };
+    if value.is_empty() || !crate::config::is_sensitive_key(name) {
+        return token.to_string();
+    }
+    format!("{name}={}", ERROR_SUMMARY_REDACTED)
 }
 
 fn ready_sessions(sessions: &[SessionSummary]) -> Vec<SessionSummary> {

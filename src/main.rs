@@ -62,7 +62,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         err
     })?;
 
-    let overlay_guard = PatchOverlayGuard::load(None);
+    let overlay_guard = match cli.patch_file.clone() {
+        Some(path) => PatchOverlayGuard::load(Some(path)),
+        None => PatchOverlayGuard::from_default_profile(),
+    };
 
     let mut config = RuntimeConfig::from_cli(&cli).normalized();
     if let Err(err) = config.validate() {

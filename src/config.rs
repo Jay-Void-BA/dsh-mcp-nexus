@@ -76,6 +76,9 @@ pub struct CliArgs {
     #[arg(long, env = "DSH_NEXUS_DB")]
     pub db_path: Option<PathBuf>,
 
+    #[arg(long, env = "DSH_NEXUS_PATCH_FILE")]
+    pub patch_file: Option<PathBuf>,
+
     #[arg(long, env = "DSH_UPSTREAM_URL", default_value = DEFAULT_UPSTREAM_URL)]
     pub upstream_url: String,
 
@@ -227,7 +230,32 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
     "private",
 ];
 
-fn is_sensitive_key(key: &str) -> bool {
+/// Cordis keeps provider credentials as environment-variable *names* in
+/// apiKeyEnv / api_key_env. Those fields must survive redaction, or the ACP
+/// overlay can no longer tell where a provider secret is meant to come from.
+const ENV_REFERENCE_KEY: &str = "apikeyenv";
+
+/// Entry of a Cordis top-level patch sequence that pins the default model.
+const CORDIS_DEFAULT_MODEL_ENTRY: &str = "agent-default-model";
+
+fn normalize_key_name(key: &str) -> String {
+    let mut normalized = String::with_capacity(key.len());
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+    normalized
+}
+
+fn is_env_reference_key(key: &str) -> bool {
+    normalize_key_name(key) == ENV_REFERENCE_KEY
+}
+
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
+    if is_env_reference_key(key) {
+        return false;
+    }
     let lower = key.to_ascii_lowercase();
     SENSITIVE_KEY_FRAGMENTS
         .iter()
@@ -255,6 +283,23 @@ fn mapping_string_field(map: &Mapping, field: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn mapping_child<'a>(map: &'a Mapping, field: &str) -> Option<&'a Value> {
+    for (key, value) in map {
+        let Some(key_name) = key.as_str() else {
+            continue;
+        };
+        if key_name.eq_ignore_ascii_case(field) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn mapping_child_mapping<'a>(map: &'a Mapping, field: &str) -> Option<&'a Mapping> {
+    let value = mapping_child(map, field);
+    value.and_then(Value::as_mapping)
 }
 
 fn redact_value(value: &Value) -> Value {
@@ -291,11 +336,7 @@ fn collect_defaults(value: &Value, provider: &mut Option<String>, model: &mut Op
                 if is_sensitive_key(key_name) {
                     continue;
                 }
-                let compact: String = key_name
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
+                let compact = normalize_key_name(key_name);
                 match compact.as_str() {
                     "defaultprovider" | "primaryprovider" => {
                         if provider.is_none() {
@@ -346,6 +387,68 @@ fn collect_defaults(value: &Value, provider: &mut Option<String>, model: &mut Op
             }
         }
         _ => {}
+    }
+}
+
+fn is_acp_overlay_entry(map: &Mapping) -> bool {
+    let id = mapping_string_field(map, "id").unwrap_or_default();
+    let id_lower = id.to_ascii_lowercase();
+    let name_lower = mapping_string_field(map, "name")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let excluded = name_lower.contains("dsh-mcp-expose")
+        || name_lower.contains("mcp-expose")
+        || name_lower.contains("client-ui")
+        || id_lower.starts_with("ui-")
+        || id_lower.starts_with("web-");
+    if excluded {
+        return false;
+    }
+    id_lower == CORDIS_DEFAULT_MODEL_ENTRY || id_lower == "llm" || id_lower.starts_with("llm-")
+}
+
+fn filter_acp_overlay_entries(entries: &[Value]) -> Vec<Value> {
+    entries
+        .iter()
+        .filter(|entry| entry.as_mapping().is_some_and(is_acp_overlay_entry))
+        .map(redact_value)
+        .collect()
+}
+
+fn cordis_sequence_defaults(
+    entries: &[Value],
+    provider: &mut Option<String>,
+    model: &mut Option<String>,
+) {
+    for entry in entries {
+        let Some(map) = entry.as_mapping() else {
+            continue;
+        };
+        let Some(id) = mapping_string_field(map, "id") else {
+            continue;
+        };
+        if !id.eq_ignore_ascii_case(CORDIS_DEFAULT_MODEL_ENTRY) {
+            continue;
+        }
+        let Some(config) = mapping_child_mapping(map, "config") else {
+            continue;
+        };
+        if provider.is_none() {
+            *provider = mapping_string_field(config, "provider");
+        }
+        if model.is_none() {
+            *model = mapping_string_field(config, "model");
+        }
+    }
+}
+
+fn collect_sequence_defaults(
+    entries: &[Value],
+    provider: &mut Option<String>,
+    model: &mut Option<String>,
+) {
+    for entry in entries {
+        collect_defaults(entry, provider, model);
     }
 }
 
@@ -492,28 +595,50 @@ impl PatchOverlayGuard {
                 return Self::disabled();
             }
         };
-        let redacted = redact_value(&parsed);
-        let mut provider = None;
-        let mut model = None;
-        collect_defaults(&redacted, &mut provider, &mut model);
-        if provider.is_none() && model.is_none() {
-            return Self::disabled();
-        }
-
-        let mut overlay = Mapping::new();
-        if let Some(name) = &provider {
-            let _ = overlay.insert(
-                Value::String("default_provider".to_string()),
-                Value::String(name.clone()),
-            );
-        }
-        if let Some(name) = &model {
-            let _ = overlay.insert(
-                Value::String("default_model".to_string()),
-                Value::String(name.clone()),
-            );
-        }
-        let content = match serde_yaml::to_string(&overlay) {
+        let (overlay_value, provider, model) = match &parsed {
+            Value::Sequence(entries) => {
+                let kept = filter_acp_overlay_entries(entries);
+                let mut provider = None;
+                let mut model = None;
+                cordis_sequence_defaults(&kept, &mut provider, &mut model);
+                if provider.is_none() || model.is_none() {
+                    collect_sequence_defaults(&kept, &mut provider, &mut model);
+                }
+                if kept.is_empty() && provider.is_none() && model.is_none() {
+                    return Self::disabled();
+                }
+                (Value::Sequence(kept), provider, model)
+            }
+            _ => {
+                let redacted = redact_value(&parsed);
+                let mut provider = None;
+                let mut model = None;
+                collect_defaults(&redacted, &mut provider, &mut model);
+                if provider.is_none() && model.is_none() {
+                    return Self::disabled();
+                }
+                let mut overlay = Mapping::new();
+                if let Some(name) = &provider {
+                    let _ = overlay.insert(
+                        Value::String("default_provider".to_string()),
+                        Value::String(name.clone()),
+                    );
+                }
+                if let Some(name) = &model {
+                    let _ = overlay.insert(
+                        Value::String("default_model".to_string()),
+                        Value::String(name.clone()),
+                    );
+                }
+                (Value::Mapping(overlay), provider, model)
+            }
+        };
+        let cordis_sequence = matches!(&overlay_value, Value::Sequence(_));
+        let overlay_entries = match &overlay_value {
+            Value::Sequence(entries) => entries.len(),
+            _ => 0,
+        };
+        let content = match serde_yaml::to_string(&overlay_value) {
             Ok(content) => content,
             Err(_) => {
                 tracing::warn!(
@@ -540,6 +665,8 @@ impl PatchOverlayGuard {
         }
         tracing::info!(
             path = %overlay_path.display(),
+            cordis_sequence,
+            overlay_entries = %overlay_entries,
             has_default_provider = provider.is_some(),
             has_default_model = model.is_some(),
             "sanitized cordis overlay prepared"
@@ -570,5 +697,241 @@ impl PatchOverlayGuard {
         if let Some(model) = &self.default_model {
             config.default_model = model.clone();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CORDIS_SEQUENCE_PATCH: &str = r#"- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 3
+- id: dsh-mcp-expose
+  name: "@deepseek-ai/dsh-mcp-expose"
+  config:
+    enabled: true
+- id: agent-preset-registry
+  name: "@deepseek-ai/dsh-agent-preset-registry"
+  config:
+    presets: []
+- id: llm-deepseek
+  name: "@deepseek-ai/dsh-llm-deepseek-api-key"
+  config:
+    baseURL: http://127.0.0.1:8787/v1
+    apiKey: sk-live-plaintext-fixture
+    token: raw-token-fixture
+    models:
+      - id: flash
+        name: deepseek-v4.1-flash
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      aa:
+        api: openai-completions
+        baseURL: http://127.0.0.1:8787/v1
+        apiKeyEnv: AA_API_KEY
+        models:
+          - id: baoma
+            reasoningEfforts: [low, medium, high]
+    secret: raw-secret-fixture
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: aa
+    model: baoma
+    reasoningEffort: max
+"#;
+
+    const FLAT_MAPPING_PATCH: &str = concat!(
+        "default_provider: legacy-flat\n",
+        "default_model: legacy-model\n",
+        "apiKey: flat-plaintext-fixture\n",
+        "nested:\n",
+        "  token: nested-plaintext-fixture\n",
+    );
+
+    const REDACTION_FIXTURE: &str = concat!(
+        "apiKey: plaintext-fixture\n",
+        "api_key: plaintext-fixture\n",
+        "authToken: plaintext-fixture\n",
+        "private_key: plaintext-fixture\n",
+        "password: plaintext-fixture\n",
+        "cookie: plaintext-fixture\n",
+        "credential: plaintext-fixture\n",
+        "secret: plaintext-fixture\n",
+        "token: plaintext-fixture\n",
+        "apiKeyEnv: AA_API_KEY\n",
+        "api_key_env: AA_API_KEY_ALT\n",
+        "baseURL: http://127.0.0.1:8787/v1\n",
+    );
+
+    fn temp_patch_dir() -> PathBuf {
+        let name = format!("dsh-nexus-config-test-{}", Uuid::new_v4());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_patch(dir: &Path, contents: &str) -> PathBuf {
+        let path = dir.join("cordis.patch.yml");
+        fs::write(&path, contents).expect("write patch");
+        path
+    }
+
+    fn read_text(path: &Path) -> String {
+        fs::read_to_string(path).expect("read file")
+    }
+
+    fn parse_yaml(text: &str) -> Value {
+        serde_yaml::from_str(text).expect("parse yaml")
+    }
+
+    fn child_mapping<'a>(map: &'a Mapping, field: &str) -> &'a Mapping {
+        let value = mapping_child(map, field);
+        let Some(Value::Mapping(inner)) = value else {
+            panic!("overlay entry is missing mapping field {field}");
+        };
+        inner
+    }
+
+    fn entry_ids(entries: &[Value]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(Value::as_mapping)
+            .filter_map(|map| mapping_string_field(map, "id"))
+            .collect()
+    }
+
+    fn entry_for<'a>(entries: &'a [Value], id: &str) -> &'a Mapping {
+        for entry in entries {
+            let Some(map) = entry.as_mapping() else {
+                continue;
+            };
+            if mapping_string_field(map, "id").as_deref() == Some(id) {
+                return map;
+            }
+        }
+        panic!("overlay entry {id} must be present")
+    }
+
+    fn assert_text_field(map: &Mapping, field: &str, expected: &str) {
+        let actual = mapping_string_field(map, field);
+        assert_eq!(actual.as_deref(), Some(expected), "field {field}");
+    }
+
+    #[test]
+    fn cordis_sequence_patch_filters_redacts_and_extracts_defaults() {
+        let dir = temp_patch_dir();
+        let patch_path = write_patch(&dir, CORDIS_SEQUENCE_PATCH);
+
+        let guard = PatchOverlayGuard::from_path(&patch_path);
+        assert_eq!(guard.default_provider(), Some("aa"));
+        assert_eq!(guard.default_model(), Some("baoma"));
+
+        let overlay_path = guard
+            .overlay_path()
+            .expect("cordis patch must produce an overlay")
+            .to_path_buf();
+        assert!(overlay_path.exists(), "overlay file must exist");
+
+        let content = read_text(&overlay_path);
+        let overlay = parse_yaml(&content);
+        let Value::Sequence(entries) = &overlay else {
+            panic!("overlay must stay a cordis top-level sequence");
+        };
+
+        let mut ids = entry_ids(entries);
+        assert_eq!(ids.len(), 3);
+        ids.sort();
+        let expected = ["agent-default-model", "llm-deepseek", "llm-pi-ai"];
+        assert_eq!(ids, expected);
+        let excluded_ids = [
+            "ui-settings-general",
+            "dsh-mcp-expose",
+            "agent-preset-registry",
+        ];
+        for excluded_id in excluded_ids {
+            let present = ids.iter().any(|id| id.as_str() == excluded_id);
+            assert!(!present, "excluded entry leaked");
+        }
+
+        let pi_ai = entry_for(entries, "llm-pi-ai");
+        let config = child_mapping(pi_ai, "config");
+        let providers = child_mapping(config, "providers");
+        let provider = child_mapping(providers, "aa");
+        assert_text_field(provider, "apiKeyEnv", "AA_API_KEY");
+        assert_text_field(provider, "baseURL", "http://127.0.0.1:8787/v1");
+
+        let models_value = mapping_child(provider, "models");
+        let Some(Value::Sequence(models)) = models_value else {
+            panic!("providers.aa.models must survive redaction");
+        };
+        assert_eq!(models.len(), 1);
+
+        assert!(content.contains("apiKeyEnv: AA_API_KEY"));
+        assert!(content.contains("http://127.0.0.1:8787/v1"));
+        assert!(!content.contains("sk-live-plaintext-fixture"));
+        assert!(!content.contains("raw-token-fixture"));
+        assert!(!content.contains("raw-secret-fixture"));
+        assert!(!content.contains("apiKey:"));
+        assert!(!content.contains("token:"));
+        assert!(!content.contains("secret:"));
+
+        drop(guard);
+        assert!(!overlay_path.exists(), "overlay must be removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_mapping_patch_keeps_legacy_defaults_and_strips_secrets() {
+        let dir = temp_patch_dir();
+        let patch_path = write_patch(&dir, FLAT_MAPPING_PATCH);
+
+        let guard = PatchOverlayGuard::from_path(&patch_path);
+        assert_eq!(guard.default_provider(), Some("legacy-flat"));
+        assert_eq!(guard.default_model(), Some("legacy-model"));
+
+        let overlay_path = guard
+            .overlay_path()
+            .expect("flat patch must produce an overlay")
+            .to_path_buf();
+        let content = read_text(&overlay_path);
+        let overlay = parse_yaml(&content);
+        let map = overlay.as_mapping().expect("flat mapping");
+        assert_text_field(map, "default_provider", "legacy-flat");
+        assert_text_field(map, "default_model", "legacy-model");
+        assert!(!content.contains("flat-plaintext-fixture"));
+        assert!(!content.contains("nested-plaintext-fixture"));
+
+        drop(guard);
+        assert!(!overlay_path.exists(), "overlay must be removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redaction_keeps_env_references_and_strips_plaintext_secrets() {
+        let parsed = parse_yaml(REDACTION_FIXTURE);
+        let redacted = redact_value(&parsed);
+        let map = redacted.as_mapping().expect("redacted mapping");
+        for sensitive in [
+            "apiKey",
+            "api_key",
+            "authToken",
+            "private_key",
+            "password",
+            "cookie",
+            "credential",
+            "secret",
+            "token",
+        ] {
+            let leaked = mapping_child(map, sensitive);
+            assert!(leaked.is_none(), "leaked {sensitive}");
+        }
+        assert_text_field(map, "apiKeyEnv", "AA_API_KEY");
+        assert_text_field(map, "api_key_env", "AA_API_KEY_ALT");
+        assert_text_field(map, "baseURL", "http://127.0.0.1:8787/v1");
     }
 }

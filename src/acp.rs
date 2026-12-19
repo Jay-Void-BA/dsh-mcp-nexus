@@ -13,6 +13,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::GRACEFUL_SIGTERM_WAIT_MS;
+use crate::pool::sanitize_error_message;
 
 const ACP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_NATURAL_WAIT_MS: u64 = 250;
@@ -404,6 +405,12 @@ impl AcpWorker {
                 Ok(worker)
             }
             Err(err) => {
+                let safe_error = sanitize_error_message(&err.to_string());
+                tracing::warn!(
+                    worker_pid = ?worker.pid,
+                    error = %safe_error,
+                    "acp worker handshake failed"
+                );
                 let _ = worker.shutdown().await;
                 Err(err)
             }
@@ -1167,6 +1174,14 @@ fn handle_stdout_message(
             .and_then(Value::as_str)
             .unwrap_or("unknown ACP error")
             .to_string();
+        let safe_message = sanitize_error_message(&message);
+        tracing::warn!(
+            worker_pid = ?worker_pid,
+            request_id,
+            code,
+            rpc_message = %safe_message,
+            "acp worker returned a json-rpc error response"
+        );
         Err(AcpError::Rpc { code, message })
     } else {
         Ok(object.get("result").cloned().unwrap_or(Value::Null))
