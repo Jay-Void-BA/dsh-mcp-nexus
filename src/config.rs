@@ -1119,9 +1119,11 @@ mod tests {
 
     #[test]
     fn runtime_config_never_serializes_auth_token() {
-        let mut config = RuntimeConfig::default();
-        config.auth_token = Some("plaintext-token-fixture".to_string());
-        config.exports_path = Some(PathBuf::from("/tmp/exports-fixture.json"));
+        let config = RuntimeConfig {
+            exports_path: Some(PathBuf::from("/tmp/exports-fixture.json")),
+            auth_token: Some("plaintext-token-fixture".to_string()),
+            ..RuntimeConfig::default()
+        };
 
         let serialized = serde_json::to_value(&config).expect("serialize runtime config");
         assert!(

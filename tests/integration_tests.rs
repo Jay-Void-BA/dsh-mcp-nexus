@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use dsh_mcp_nexus::build_app;
-use dsh_mcp_nexus::config::{RuntimeConfig, DEFAULT_TIMEOUT_MS};
+use dsh_mcp_nexus::config::{RuntimeConfig, DEFAULT_MAX_LIVE_WORKERS, DEFAULT_TIMEOUT_MS};
 use dsh_mcp_nexus::events::EventBus;
 use dsh_mcp_nexus::mcp::DEFAULT_PROTOCOL_VERSION;
 use dsh_mcp_nexus::metrics::MetricsCollector;
@@ -386,13 +386,15 @@ async fn spawn_test_server_with(
         std::fs::set_permissions(&script_path, permissions).expect("make mock script executable");
     }
 
-    let mut config = RuntimeConfig::default();
-    config.max_concurrency = max_concurrency;
-    config.spawn_jitter_ms = 0;
-    config.max_live_workers = config.max_live_workers.max(max_concurrency + 4);
-    config.dsh_bin = script_path.to_string_lossy().to_string();
-    config.auth_token = auth_token;
-    config.exports_path = Some(tmpdir.path().join("exports.json"));
+    let config = RuntimeConfig {
+        max_concurrency,
+        spawn_jitter_ms: 0,
+        max_live_workers: DEFAULT_MAX_LIVE_WORKERS.max(max_concurrency + 4),
+        dsh_bin: script_path.to_string_lossy().to_string(),
+        auth_token,
+        exports_path: Some(tmpdir.path().join("exports.json")),
+        ..RuntimeConfig::default()
+    };
 
     let db_path = tmpdir.path().join("nexus-test.db");
     let storage = Storage::open(&db_path).expect("open test storage");
@@ -2368,19 +2370,12 @@ async fn failed_runs_expose_sanitized_diagnostics_across_mcp_and_rest() {
         .is_some_and(|tail| tail.contains("[redacted]")));
 
     let snapshot = get_snapshot(&client, &base_url).await;
-    let mut snapshot_session = None;
-    for key in ["sessions_active", "sessions_queued", "sessions_recent"] {
-        if let Some(items) = snapshot[key].as_array() {
-            if let Some(item) = items
-                .iter()
-                .find(|item| item["session_id"].as_str() == Some(session_id.as_str()))
-            {
-                snapshot_session = Some(item);
-                break;
-            }
-        }
-    }
-    let snapshot_session = snapshot_session.expect("failed session in snapshot");
+    let snapshot_session = ["sessions_active", "sessions_queued", "sessions_recent"]
+        .iter()
+        .filter_map(|key| snapshot[*key].as_array())
+        .flatten()
+        .find(|item| item["session_id"].as_str() == Some(session_id.as_str()))
+        .expect("failed session in snapshot");
     assert_eq!(
         snapshot_session["error_code"].as_str(),
         Some("worker_exited")
