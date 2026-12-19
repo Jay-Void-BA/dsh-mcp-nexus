@@ -1,0 +1,129 @@
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build and release (macOS 15 / ARM64)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect packageManager pin in web/package.json
+        id: pnpm-source
+        shell: bash
+        run: |
+          if [ -f web/package.json ] && grep -Eq '"packageManager"[[:space:]]*:' web/package.json; then
+            echo "package_manager=true" >> "$GITHUB_OUTPUT"
+            echo "web/package.json defines packageManager; pnpm/action-setup will not set another version."
+          else
+            echo "package_manager=false" >> "$GITHUB_OUTPUT"
+            echo "web/package.json has no packageManager field; pnpm/action-setup will install pnpm 10."
+          fi
+
+      - name: Set up pnpm from web/package.json packageManager
+        if: steps.pnpm-source.outputs.package_manager == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+          run_install: false
+
+      - name: Set up pnpm (explicit fallback version)
+        if: steps.pnpm-source.outputs.package_manager != 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust stable with rustfmt and clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Build web console
+        working-directory: web
+        shell: bash
+        run: |
+          if [ ! -f package.json ]; then
+            echo "::warning::web/package.json is not present in this checkout; keeping the committed web/dist placeholder page."
+            exit 0
+          fi
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install
+          fi
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Check Rust formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package binary and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/release/dsh-mcp-nexus dsh-mcp-nexus-darwin-arm64
+          chmod +x dsh-mcp-nexus-darwin-arm64
+          file dsh-mcp-nexus-darwin-arm64
+          shasum -a 256 dsh-mcp-nexus-darwin-arm64 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mcp-nexus-darwin-arm64
+          path: |
+            dsh-mcp-nexus-darwin-arm64
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dsh-mcp-nexus-darwin-arm64
+            SHA256SUMS
+          generate_release_notes: true

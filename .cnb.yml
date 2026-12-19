@@ -1,0 +1,278 @@
+# CNB pipeline for dsh-mcp-nexus.
+# This file intentionally declares only manual/API events (api_trigger_* and
+# web_trigger_*). No automatic Git event is configured here.
+"**":
+  api_trigger_build_devpool:
+    - name: build-devpool
+      runner:
+        tags: "cnb:arch:arm64:v8"
+        cpus: 16
+      services: [vscode]
+      docker:
+        image: docker.io/library/rust:1-bookworm
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        CARGO_TARGET_DIR: /tmp/build/target
+        COREPACK_HOME: /tmp/build/corepack
+        PNPM_HOME: /tmp/build/pnpm
+        npm_config_cache: /tmp/build/npm-cache
+        npm_config_store_dir: /tmp/build/pnpm-store
+        XDG_CACHE_HOME: /tmp/build/cache
+        TMPDIR: /tmp/build/tmp
+      stages:
+        - name: stage-build-and-test
+          script: |
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+
+            # All caches and artifacts stay under /tmp/build, outside /workspace,
+            # so the CNB git-backup feature never sees generated files.
+            mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
+              /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
+              /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
+
+            # Node 22 is only needed for the optional web console build.
+            if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
+              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              apt-get install -y --no-install-recommends nodejs
+            fi
+
+            if command -v corepack >/dev/null 2>&1; then
+              corepack enable
+              corepack prepare pnpm@10 --activate
+            else
+              npm install --global pnpm@10
+            fi
+
+            # Work on a private copy; never write build output into /workspace.
+            rm -rf /tmp/build/src
+            cp -a /workspace /tmp/build/src
+            cd /tmp/build/src
+
+            if [ -f web/package.json ]; then
+              rm -rf /tmp/build/web
+              cp -a web /tmp/build/web
+              cd /tmp/build/web
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile
+              else
+                pnpm install
+              fi
+              if pnpm run 2>/dev/null | grep -q 'typecheck'; then
+                pnpm run typecheck
+              else
+                echo "No typecheck script declared in web/package.json; skipping."
+              fi
+              pnpm run build
+              rm -rf /tmp/build/src/web/dist
+              mkdir -p /tmp/build/src/web
+              cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+              cd /tmp/build/src
+            else
+              echo "web/package.json is absent; using the checked-in web/dist placeholder."
+            fi
+
+            rustup component add rustfmt clippy
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test --all-targets
+            cargo build --release
+
+            cp "$CARGO_TARGET_DIR/release/dsh-mcp-nexus" /tmp/build/dsh-mcp-nexus-linux-arm64
+            chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
+            cat /tmp/build/SHA256SUMS
+
+            # Keep the checkout pristine for CNB git-backup.
+            git -C /workspace checkout -- . >/dev/null 2>&1 || true
+            git -C /workspace clean -fd >/dev/null 2>&1 || true
+            if [ -n "$(git -C /workspace status --porcelain)" ]; then
+              echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
+              git -C /workspace status --porcelain >&2
+              exit 1
+            fi
+
+  api_trigger_build_cipool:
+    - name: build-cipool
+      runner:
+        tags: "cnb:arch:arm64:v8"
+        cpus: 16
+      docker:
+        image: docker.io/library/rust:1-bookworm
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        CARGO_TARGET_DIR: /tmp/build/target
+        COREPACK_HOME: /tmp/build/corepack
+        PNPM_HOME: /tmp/build/pnpm
+        npm_config_cache: /tmp/build/npm-cache
+        npm_config_store_dir: /tmp/build/pnpm-store
+        XDG_CACHE_HOME: /tmp/build/cache
+        TMPDIR: /tmp/build/tmp
+      stages:
+        - name: stage-build-and-test
+          script: |
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+
+            # All caches and artifacts stay under /tmp/build, outside /workspace,
+            # so the CNB git-backup feature never sees generated files.
+            mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
+              /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
+              /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
+
+            # Node 22 is only needed for the optional web console build.
+            if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
+              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              apt-get install -y --no-install-recommends nodejs
+            fi
+
+            if command -v corepack >/dev/null 2>&1; then
+              corepack enable
+              corepack prepare pnpm@10 --activate
+            else
+              npm install --global pnpm@10
+            fi
+
+            # Work on a private copy; never write build output into /workspace.
+            rm -rf /tmp/build/src
+            cp -a /workspace /tmp/build/src
+            cd /tmp/build/src
+
+            if [ -f web/package.json ]; then
+              rm -rf /tmp/build/web
+              cp -a web /tmp/build/web
+              cd /tmp/build/web
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile
+              else
+                pnpm install
+              fi
+              if pnpm run 2>/dev/null | grep -q 'typecheck'; then
+                pnpm run typecheck
+              else
+                echo "No typecheck script declared in web/package.json; skipping."
+              fi
+              pnpm run build
+              rm -rf /tmp/build/src/web/dist
+              mkdir -p /tmp/build/src/web
+              cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+              cd /tmp/build/src
+            else
+              echo "web/package.json is absent; using the checked-in web/dist placeholder."
+            fi
+
+            rustup component add rustfmt clippy
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test --all-targets
+            cargo build --release
+
+            cp "$CARGO_TARGET_DIR/release/dsh-mcp-nexus" /tmp/build/dsh-mcp-nexus-linux-arm64
+            chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
+            cat /tmp/build/SHA256SUMS
+
+            # Keep the checkout pristine for CNB git-backup.
+            git -C /workspace checkout -- . >/dev/null 2>&1 || true
+            git -C /workspace clean -fd >/dev/null 2>&1 || true
+            if [ -n "$(git -C /workspace status --porcelain)" ]; then
+              echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
+              git -C /workspace status --porcelain >&2
+              exit 1
+            fi
+
+  web_trigger_build:
+    - name: build-web
+      runner:
+        tags: "cnb:arch:arm64:v8"
+        cpus: 16
+      docker:
+        image: docker.io/library/rust:1-bookworm
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        CARGO_TARGET_DIR: /tmp/build/target
+        COREPACK_HOME: /tmp/build/corepack
+        PNPM_HOME: /tmp/build/pnpm
+        npm_config_cache: /tmp/build/npm-cache
+        npm_config_store_dir: /tmp/build/pnpm-store
+        XDG_CACHE_HOME: /tmp/build/cache
+        TMPDIR: /tmp/build/tmp
+      stages:
+        - name: stage-build-and-test
+          script: |
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+
+            # All caches and artifacts stay under /tmp/build, outside /workspace,
+            # so the CNB git-backup feature never sees generated files.
+            mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
+              /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
+              /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
+
+            # Node 22 is only needed for the optional web console build.
+            if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
+              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              apt-get install -y --no-install-recommends nodejs
+            fi
+
+            if command -v corepack >/dev/null 2>&1; then
+              corepack enable
+              corepack prepare pnpm@10 --activate
+            else
+              npm install --global pnpm@10
+            fi
+
+            # Work on a private copy; never write build output into /workspace.
+            rm -rf /tmp/build/src
+            cp -a /workspace /tmp/build/src
+            cd /tmp/build/src
+
+            if [ -f web/package.json ]; then
+              rm -rf /tmp/build/web
+              cp -a web /tmp/build/web
+              cd /tmp/build/web
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile
+              else
+                pnpm install
+              fi
+              if pnpm run 2>/dev/null | grep -q 'typecheck'; then
+                pnpm run typecheck
+              else
+                echo "No typecheck script declared in web/package.json; skipping."
+              fi
+              pnpm run build
+              rm -rf /tmp/build/src/web/dist
+              mkdir -p /tmp/build/src/web
+              cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+              cd /tmp/build/src
+            else
+              echo "web/package.json is absent; using the checked-in web/dist placeholder."
+            fi
+
+            rustup component add rustfmt clippy
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test --all-targets
+            cargo build --release
+
+            cp "$CARGO_TARGET_DIR/release/dsh-mcp-nexus" /tmp/build/dsh-mcp-nexus-linux-arm64
+            chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
+            cat /tmp/build/SHA256SUMS
+
+            # Keep the checkout pristine for CNB git-backup.
+            git -C /workspace checkout -- . >/dev/null 2>&1 || true
+            git -C /workspace clean -fd >/dev/null 2>&1 || true
+            if [ -n "$(git -C /workspace status --porcelain)" ]; then
+              echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
+              git -C /workspace status --porcelain >&2
+              exit 1
+            fi
+

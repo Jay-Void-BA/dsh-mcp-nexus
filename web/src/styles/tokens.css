@@ -1,0 +1,144 @@
+/* ============================================================================
+   DSH MCP Nexus — Design Tokens (docs/UI_UX_SPEC.md §2.1, verbatim)
+   Offline-first: zero external fonts, zero CDN, zero vendor dependencies.
+   ========================================================================== */
+
+:root {
+  /* === 1. Surfaces (Deep Carbon-Slate — 无纯黑眩光/散光晕) === */
+  --bg-canvas: #0B0F14;           /* 根画布底色 */
+  --bg-surface: #111720;          /* 主面板底色（泳道、详情、顶栏） */
+  --bg-surface-elevated: #17202C; /* 选中行、悬浮层、抽屉、吸顶表头 */
+  --bg-surface-inset: #080C10;    /* 代码块、工具输出槽、遥测图表槽 */
+  --bg-hover: #1D2836;            /* 交互行/按钮悬停层 */
+  --bg-backdrop: rgba(8, 12, 16, 0.72);
+
+  /* === 2. Structural Hairlines & Controls === */
+  --border-subtle: #1F2A37;       /* 内部网格线、列表行分隔线 */
+  --border-default: #2D3B4E;      /* 面板分割线、卡片外框 */
+  --border-control: #5A718F;      /* 交互控件边框 (vs surface 3.59:1, vs elevated 3.28:1, 满足 WCAG 1.4.11) */
+  --border-strong: #6E87A8;       /* 拖拽分割手柄激活态、强调边界 */
+
+  /* === 3. Typography Colors (全数数学验证 >= 5.90:1，超 WCAG AA 4.5:1) === */
+  --text-primary: #E6EDF5;        /* 主文本 (vs surface 15.25:1, vs elevated 13.91:1) */
+  --text-secondary: #9FB0C4;      /* 次要字段、时间戳、路径 (vs surface 8.12:1, vs elevated 7.41:1) */
+  --text-muted: #8A9DB2;          /* 弱化辅助信息 (vs surface 6.47:1, vs elevated 5.90:1) */
+  --text-inverse: #080C10;        /* 亮色语义徽标/主按钮上的反白深字 */
+
+  /* === 4. Semantic & 8-State Worker Signal Palette === */
+  /* Focus / Active Signal / Thinking (Instrument Cyan) */
+  --signal-cyan: #38BDF8;         /* vs surface 8.40:1, vs elevated 7.66:1 */
+  --signal-cyan-text: #7DD3FC;    /* vs cyan-tint 9.42:1 */
+  --signal-cyan-tint: #0C2538;
+
+  /* Tool Running (Electric Teal) */
+  --signal-teal: #2DD4BF;         /* vs surface 9.66:1, vs elevated 8.82:1 */
+  --signal-teal-tint: #0B2A2B;
+
+  /* Healthy / Completed / Allow (Signal Jade) */
+  --signal-jade: #34D399;         /* vs surface 9.36:1, vs elevated 8.54:1 */
+  --signal-jade-text: #6EE7B7;    /* vs jade-tint 9.95:1 */
+  --signal-jade-tint: #0C2B22;
+  --action-approve-bg: #047857;   /* vs #FFFFFF 5.48:1 */
+  --action-approve-hover: #059669;
+
+  /* Awaiting Approval / Draining / Warning (Instrument Amber) */
+  --signal-amber: #FBBF24;        /* vs surface 10.78:1, vs amber-tint 9.00:1 */
+  --signal-amber-tint: #33240B;
+
+  /* Write-Conflict Caution (Signal Orange) */
+  --signal-orange: #FB923C;       /* vs surface 7.95:1, vs elevated 7.25:1 */
+  --signal-orange-tint: #361E0D;
+
+  /* Error / Reject / Destructive (Alert Coral-Red) */
+  --signal-red: #F87171;          /* vs surface 6.50:1, vs elevated 5.93:1 */
+  --signal-red-text: #FCA5A5;     /* vs danger-tint 8.60:1 */
+  --signal-red-tint: #3B1219;
+  --action-danger-bg: #B91C1C;    /* vs #FFFFFF 6.47:1 */
+  --action-danger-hover: #DC2626; /* vs #FFFFFF 4.83:1 */
+
+  /* Idle / Queued / Cancelled */
+  --signal-idle: #8A9DB2;         /* 空闲态 */
+  --signal-queued: #9FB0C4;       /* 排队态 */
+  --signal-cancelled: #B8A5B0;    /* 已取消态 (vs surface 7.75:1, vs elevated 7.07:1) */
+
+  /* Focus Ring (WCAG 2.2 AAA 可见焦点环) */
+  --focus-ring: #38BDF8;
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+
+  /* === 5. Offline-First Typography Stack (零外网 / 零华为生态依赖) === */
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
+               "PingFang SC", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
+               Consolas, "Liberation Mono", "Courier New", monospace;
+
+  /* Type Scale */
+  --text-xs: 0.75rem;             /* 12px — 辅助元数据、seq_id、时间戳（正文下限） */
+  --text-sm: 0.8125rem;           /* 13px — 紧凑表格、泳道行、工具入参 */
+  --text-base: 0.875rem;          /* 14px — 主 UI 文本、Assistant 正文 */
+  --text-md: 1rem;                /* 16px — 面板标题、抽屉标题 */
+  --text-lg: 1.125rem;            /* 18px — 关键数值读数 */
+  --leading-tight: 1.3;
+  --leading-normal: 1.55;
+  --leading-code: 1.48;
+  --measure-prose: 72ch;          /* Assistant Markdown 正文最大阅读行宽 */
+
+  /* === 6. Spacing & Density Dials === */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* 默认信息密度：Comfortable（可一键切换 Compact） */
+  --lane-height: 64px;
+  --stream-font-size: 0.875rem;   /* 14px */
+  --panel-pad: 12px;
+  --header-height: 48px;
+  --health-strip-height: 64px;
+  --topology-bar-height: 72px;
+
+  /* === 7. Radii, Motion & Elevation === */
+  --radius-xs: 2px;               /* 徽标、进度条 */
+  --radius-sm: 4px;               /* 按钮、输入框、代码槽 */
+  --radius-md: 6px;               /* 弹窗、抽屉、工具卡片 */
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --shadow-drawer: -8px 0 32px rgba(0, 0, 0, 0.56);
+
+  --dur-fast: 140ms;              /* 按钮反馈、行悬停、关闭退出 */
+  --dur-base: 220ms;              /* 抽屉滑入、折叠展开 */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Z-Index Scale */
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-header: 20;
+  --z-popover: 40;
+  --z-drawer: 100;
+  --z-modal: 200;
+  --z-toast: 300;
+}
+
+/* 高并发紧凑模式（16~32 路并发时一键切换） */
+[data-density="compact"] {
+  --lane-height: 48px;
+  --stream-font-size: 0.8125rem;  /* 13px */
+  --panel-pad: 8px;
+}
+
+/* 专注模式（F 键切换：收起健康条与拓扑概览，流式详情最大化） */
+[data-focus-mode="true"] {
+  --health-strip-height: 0px;
+  --topology-bar-height: 0px;
+}
+
+/* 严格遵循系统减弱动态效果 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

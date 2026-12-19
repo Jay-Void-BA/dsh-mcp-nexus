@@ -1,0 +1,35 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Frontend dependencies and build output
+web/node_modules
+web/dist
+
+# SQLite databases, journals and sidecars
+*.db*
+*.sqlite*
+*.sqlite3*
+
+# Secrets and environment files
+.env*
+*.key
+*.pem
+*.pk8
+**/id_rsa
+**/id_ed25519
+
+# macOS and editors
+.DS_Store
+.AppleDouble
+.LSOverride
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.log
+
+# Temporary files
+*.tmp
+tmp/

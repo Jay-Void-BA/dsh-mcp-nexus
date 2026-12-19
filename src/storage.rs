@@ -1,0 +1,805 @@
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::models::{
+    BatchSummary, SessionMode, SessionSummary, SessionsQuery, WorkerStatus, WsEnvelope,
+};
+
+const MAX_SEARCH_TEXT_CHARS: usize = 16_384;
+const DEFAULT_SESSION_LIMIT: usize = 50;
+const MAX_SESSION_LIMIT: usize = 200;
+const MS_PER_DAY: i64 = 86_400_000;
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    batch_id TEXT,
+    label TEXT,
+    status TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    workspace_key TEXT NOT NULL,
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER,
+    duration_ms INTEGER NOT NULL,
+    prompt_preview TEXT NOT NULL,
+    last_summary TEXT NOT NULL,
+    tool_call_count INTEGER NOT NULL,
+    context_tokens INTEGER NOT NULL,
+    context_limit INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    exit_reason TEXT,
+    summary_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    summary_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq_id INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    session_id TEXT,
+    batch_id TEXT,
+    payload_json TEXT NOT NULL,
+    search_text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events (session_id, seq_id);
+CREATE INDEX IF NOT EXISTS idx_events_batch_seq ON events (batch_id, seq_id);
+CREATE INDEX IF NOT EXISTS idx_events_ts_ms ON events (ts_ms);
+CREATE TABLE IF NOT EXISTS permissions (
+    request_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    resolved_by TEXT NOT NULL,
+    client_action_id TEXT,
+    resolved_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions (updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions (started_at_ms);
+CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions (status);
+CREATE INDEX IF NOT EXISTS idx_permissions_action ON permissions (client_action_id);
+";
+
+const UPSERT_SESSION_SQL: &str = "
+INSERT INTO sessions (
+    session_id, batch_id, label, status, mode, cwd, workspace_key,
+    worktree_path, worktree_branch, provider, model, started_at_ms,
+    updated_at_ms, ended_at_ms, duration_ms, prompt_preview, last_summary,
+    tool_call_count, context_tokens, context_limit, output_tokens, exit_reason,
+    summary_json
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21, ?22, ?23
+)
+ON CONFLICT(session_id) DO UPDATE SET
+    batch_id = excluded.batch_id,
+    label = excluded.label,
+    status = excluded.status,
+    mode = excluded.mode,
+    cwd = excluded.cwd,
+    workspace_key = excluded.workspace_key,
+    worktree_path = excluded.worktree_path,
+    worktree_branch = excluded.worktree_branch,
+    provider = excluded.provider,
+    model = excluded.model,
+    started_at_ms = excluded.started_at_ms,
+    updated_at_ms = excluded.updated_at_ms,
+    ended_at_ms = excluded.ended_at_ms,
+    duration_ms = excluded.duration_ms,
+    prompt_preview = excluded.prompt_preview,
+    last_summary = excluded.last_summary,
+    tool_call_count = excluded.tool_call_count,
+    context_tokens = excluded.context_tokens,
+    context_limit = excluded.context_limit,
+    output_tokens = excluded.output_tokens,
+    exit_reason = excluded.exit_reason,
+    summary_json = excluded.summary_json
+";
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("storage lock poisoned")]
+    LockPoisoned,
+    #[error("invalid cursor: {0}")]
+    InvalidCursor(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionRecord {
+    pub request_id: String,
+    pub session_id: String,
+    pub decision: String,
+    pub resolved_by: String,
+    pub client_action_id: Option<String>,
+    pub resolved_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub struct Storage {
+    conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
+}
+
+impl fmt::Debug for Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Storage")
+            .field("db_path", &self.db_path)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionCursor {
+    k: String,
+    d: String,
+    v: Value,
+    id: String,
+}
+
+impl Storage {
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        let parent_dir = if path == Path::new(":memory:") {
+            None
+        } else {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+        };
+        if let Some(parent) = parent_dir {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn, path.to_path_buf())
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_connection(conn, PathBuf::from(":memory:"))
+    }
+
+    fn from_connection(conn: Connection, db_path: PathBuf) -> Result<Self, StorageError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path,
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.conn.lock().map_err(|_| StorageError::LockPoisoned)
+    }
+
+    pub fn max_seq_id(&self) -> Result<u64, StorageError> {
+        let conn = self.lock()?;
+        let max_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq_id), 0) FROM events",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(max_id).unwrap_or(0))
+    }
+
+    pub fn upsert_session(&self, summary: &SessionSummary) -> Result<(), StorageError> {
+        let summary_json = serde_json::to_string(summary)?;
+        let status = worker_status_as_str(summary.status);
+        let mode = session_mode_as_str(summary.mode);
+        let conn = self.lock()?;
+        conn.execute(
+            UPSERT_SESSION_SQL,
+            params![
+                summary.session_id,
+                summary.batch_id,
+                summary.label,
+                status,
+                mode,
+                summary.cwd,
+                summary.workspace_key,
+                summary.worktree_path,
+                summary.worktree_branch,
+                summary.provider,
+                summary.model,
+                summary.started_at_ms,
+                summary.updated_at_ms,
+                summary.ended_at_ms,
+                summary.duration_ms,
+                summary.prompt_preview,
+                summary.last_summary,
+                i64::from(summary.tool_call_count),
+                u64_to_i64(summary.context_tokens),
+                u64_to_i64(summary.context_limit),
+                u64_to_i64(summary.output_tokens),
+                summary.exit_reason,
+                summary_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>, StorageError> {
+        let conn = self.lock()?;
+        let summary_json: Option<String> = conn
+            .query_row(
+                "SELECT summary_json FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match summary_json {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_batch(&self, batch: &BatchSummary) -> Result<(), StorageError> {
+        let summary_json = serde_json::to_string(batch)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO batches (batch_id, created_at_ms, summary_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(batch_id) DO UPDATE SET
+                 created_at_ms = excluded.created_at_ms,
+                 summary_json = excluded.summary_json",
+            params![batch.batch_id, batch.created_at_ms, summary_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_event(&self, env: &WsEnvelope) -> Result<(), StorageError> {
+        let payload_json = serde_json::to_string(&env.payload)?;
+        let search_text = payload_search_text(&env.payload);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO events (
+                seq_id, ts_ms, event_type, session_id, batch_id, payload_json, search_text
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                u64_to_i64(env.seq_id),
+                env.ts_ms,
+                env.event_type,
+                env.session_id,
+                env.batch_id,
+                payload_json,
+                search_text,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn query_session_events(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<WsEnvelope>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut sql = String::from(
+            "SELECT seq_id, ts_ms, event_type, session_id, batch_id, payload_json
+             FROM events WHERE session_id = ?",
+        );
+        let mut params_vec: Vec<SqlValue> = vec![SqlValue::Text(session_id.to_string())];
+        if let Some(after) = after_seq {
+            sql.push_str(" AND seq_id > ?");
+            params_vec.push(SqlValue::Integer(u64_to_i64(after)));
+        }
+        if let Some(before) = before_seq {
+            sql.push_str(" AND seq_id < ?");
+            params_vec.push(SqlValue::Integer(u64_to_i64(before)));
+        }
+        sql.push_str(" ORDER BY seq_id ASC LIMIT ?");
+        params_vec.push(SqlValue::Integer(usize_to_i64(limit)));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec.iter()), read_envelope_parts)?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+        rows.into_iter().map(row_parts_to_envelope).collect()
+    }
+
+    pub fn query_events_after(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<WsEnvelope>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq_id, ts_ms, event_type, session_id, batch_id, payload_json
+             FROM events WHERE seq_id > ?1 ORDER BY seq_id ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![u64_to_i64(after_seq), usize_to_i64(limit)],
+                read_envelope_parts,
+            )?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+        rows.into_iter().map(row_parts_to_envelope).collect()
+    }
+
+    pub fn query_sessions(
+        &self,
+        query: &SessionsQuery,
+    ) -> Result<(Vec<SessionSummary>, Option<String>), StorageError> {
+        let statuses: Vec<WorkerStatus> = query.status.into_iter().collect();
+        self.query_sessions_with_statuses(query, &statuses)
+    }
+
+    /// Typed multi-status variant of [`Storage::query_sessions`].
+    ///
+    /// The wire-level `SessionsQuery.status` in `models` is a single
+    /// `WorkerStatus`, so callers that need comma-separated multi-select
+    /// semantics can parse the CSV into typed statuses and pass them here.
+    pub fn query_sessions_with_statuses(
+        &self,
+        query: &SessionsQuery,
+        statuses: &[WorkerStatus],
+    ) -> Result<(Vec<SessionSummary>, Option<String>), StorageError> {
+        let sort_col = canonical_sort_column(query.sort_by.as_deref());
+        let sort_dir = canonical_sort_dir(query.sort_dir.as_deref());
+        let limit = query
+            .limit
+            .unwrap_or(DEFAULT_SESSION_LIMIT)
+            .clamp(1, MAX_SESSION_LIMIT);
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut params_vec: Vec<SqlValue> = Vec::new();
+
+        if let Some(raw_q) = query.q.as_deref() {
+            let needle = raw_q.trim();
+            if !needle.is_empty() {
+                let pattern = format!("%{}%", escape_like(needle));
+                where_parts.push(
+                    "(session_id LIKE ? ESCAPE '\\'
+                        OR prompt_preview LIKE ? ESCAPE '\\'
+                        OR last_summary LIKE ? ESCAPE '\\'
+                        OR cwd LIKE ? ESCAPE '\\'
+                        OR EXISTS (
+                            SELECT 1 FROM events e
+                            WHERE e.session_id = sessions.session_id
+                              AND e.search_text LIKE ? ESCAPE '\\'
+                        ))"
+                    .to_string(),
+                );
+                for _ in 0..5 {
+                    params_vec.push(SqlValue::Text(pattern.clone()));
+                }
+            }
+        }
+
+        if !statuses.is_empty() {
+            let placeholders = vec!["?"; statuses.len()].join(", ");
+            where_parts.push(format!("status IN ({placeholders})"));
+            for status in statuses {
+                params_vec.push(SqlValue::Text(worker_status_as_str(*status).to_string()));
+            }
+        }
+
+        if let Some(mode) = query.mode {
+            where_parts.push("mode = ?".to_string());
+            params_vec.push(SqlValue::Text(session_mode_as_str(mode).to_string()));
+        }
+
+        if let Some(batch_id) = query.batch_id.as_deref() {
+            where_parts.push("batch_id = ?".to_string());
+            params_vec.push(SqlValue::Text(batch_id.to_string()));
+        }
+
+        if let Some(cwd_prefix) = query.cwd.as_deref() {
+            where_parts.push("cwd LIKE ? ESCAPE '\\'".to_string());
+            params_vec.push(SqlValue::Text(format!("{}%", escape_like(cwd_prefix))));
+        }
+
+        let cursor_payload = match query.cursor.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                let parsed: SessionCursor = serde_json::from_str(raw)
+                    .map_err(|err| StorageError::InvalidCursor(err.to_string()))?;
+                if parsed.k.as_str() != sort_col || parsed.d.as_str() != sort_dir {
+                    return Err(StorageError::InvalidCursor(
+                        "cursor does not match the requested sort order".to_string(),
+                    ));
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
+
+        if let Some(cursor) = cursor_payload {
+            let cursor_value = cursor_json_to_sql_value(sort_col, &cursor.v)?;
+            let comparator = if sort_dir == "asc" { ">" } else { "<" };
+            where_parts.push(format!(
+                "({sort_col} {comparator} ? OR ({sort_col} = ? AND session_id {comparator} ?))"
+            ));
+            params_vec.push(cursor_value.clone());
+            params_vec.push(cursor_value);
+            params_vec.push(SqlValue::Text(cursor.id));
+        }
+
+        let mut sql = format!("SELECT summary_json, {sort_col} FROM sessions");
+        if !where_parts.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&where_parts.join(" AND "));
+        }
+        sql.push_str(&format!(
+            " ORDER BY {sort_col} {sort_dir}, session_id {sort_dir} LIMIT ?"
+        ));
+        params_vec.push(SqlValue::Integer(usize_to_i64(limit.saturating_add(1))));
+
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, SqlValue>(1)?))
+            })?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+        drop(stmt);
+        drop(conn);
+
+        let mut sessions: Vec<(SessionSummary, SqlValue)> = Vec::with_capacity(rows.len());
+        for (summary_json, sort_value) in rows {
+            let summary: SessionSummary = serde_json::from_str(&summary_json)?;
+            sessions.push((summary, sort_value));
+        }
+        let has_more = sessions.len() > limit;
+        if has_more {
+            sessions.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            match sessions.last() {
+                Some((summary, sort_value)) => {
+                    let payload = SessionCursor {
+                        k: sort_col.to_string(),
+                        d: sort_dir.to_string(),
+                        v: sql_value_to_json(sort_value),
+                        id: summary.session_id.clone(),
+                    };
+                    Some(serde_json::to_string(&payload)?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let summaries = sessions.into_iter().map(|(summary, _)| summary).collect();
+        Ok((summaries, next_cursor))
+    }
+
+    pub fn record_permission_resolution(
+        &self,
+        record: &PermissionRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock()?;
+        let action_id = record
+            .client_action_id
+            .as_deref()
+            .filter(|action_id| !action_id.is_empty());
+        if let Some(action_id) = action_id {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT request_id FROM permissions
+                     WHERE client_action_id = ?1 LIMIT 1",
+                    params![action_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                return Ok(());
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO permissions (
+                request_id, session_id, decision, resolved_by, client_action_id, resolved_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.request_id,
+                record.session_id,
+                record.decision,
+                record.resolved_by,
+                record.client_action_id,
+                record.resolved_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_permission_by_action_id(
+        &self,
+        client_action_id: &str,
+    ) -> Result<Option<PermissionRecord>, StorageError> {
+        let conn = self.lock()?;
+        let record = conn
+            .query_row(
+                "SELECT request_id, session_id, decision, resolved_by, client_action_id, resolved_at_ms
+                 FROM permissions WHERE client_action_id = ?1
+                 ORDER BY resolved_at_ms ASC, request_id ASC LIMIT 1",
+                params![client_action_id],
+                |row| {
+                    Ok(PermissionRecord {
+                        request_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        decision: row.get(2)?,
+                        resolved_by: row.get(3)?,
+                        client_action_id: row.get(4)?,
+                        resolved_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(record)
+    }
+
+    pub fn rotate_and_prune(
+        &self,
+        max_bytes: u64,
+        retention_days: u64,
+    ) -> Result<usize, StorageError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let retention_ms = i64::try_from(retention_days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(MS_PER_DAY);
+        let cutoff_ms = now_ms.saturating_sub(retention_ms);
+        let mut deleted = 0usize;
+
+        {
+            let conn = self.lock()?;
+            let events_deleted = conn.execute(
+                "DELETE FROM events WHERE ts_ms < ?1",
+                params![cutoff_ms],
+            )?;
+            let sessions_deleted = conn.execute(
+                "DELETE FROM sessions
+                 WHERE status IN ('completed', 'error', 'cancelled')
+                   AND COALESCE(ended_at_ms, updated_at_ms) < ?1",
+                params![cutoff_ms],
+            )?;
+            deleted += events_deleted + sessions_deleted;
+        }
+
+        if self.db_size_bytes() > max_bytes {
+            let conn = self.lock()?;
+            let total_events: i64 =
+                conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+            if total_events > 0 {
+                let total = u64::try_from(total_events).unwrap_or(0);
+                let to_delete = ((total * 20) / 100).max(1).min(total);
+                let removed = conn.execute(
+                    "DELETE FROM events WHERE seq_id IN (
+                        SELECT seq_id FROM events ORDER BY seq_id ASC LIMIT ?1
+                     )",
+                    params![u64_to_i64(to_delete)],
+                )?;
+                deleted += removed;
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+
+        Ok(deleted)
+    }
+
+    pub fn db_size_bytes(&self) -> u64 {
+        if self.db_path == Path::new(":memory:") {
+            return 0;
+        }
+        let mut total = file_len(&self.db_path);
+        total += file_len(&sidecar_path(&self.db_path, "-wal"));
+        total += file_len(&sidecar_path(&self.db_path, "-shm"));
+        total
+    }
+
+    pub fn wal_ok(&self) -> bool {
+        let Ok(conn) = self.lock() else {
+            return false;
+        };
+        conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+            .map(|mode| mode.eq_ignore_ascii_case("wal"))
+            .unwrap_or(false)
+    }
+}
+
+fn worker_status_as_str(status: WorkerStatus) -> &'static str {
+    match status {
+        WorkerStatus::Idle => "idle",
+        WorkerStatus::Queued => "queued",
+        WorkerStatus::Thinking => "thinking",
+        WorkerStatus::ToolRunning => "tool-running",
+        WorkerStatus::AwaitingApproval => "awaiting-approval",
+        WorkerStatus::Completed => "completed",
+        WorkerStatus::Error => "error",
+        WorkerStatus::Cancelled => "cancelled",
+    }
+}
+
+fn session_mode_as_str(mode: SessionMode) -> &'static str {
+    match mode {
+        SessionMode::Sync => "sync",
+        SessionMode::Batch => "batch",
+    }
+}
+
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn usize_to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut raw = base.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn escape_like(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn canonical_sort_column(raw: Option<&str>) -> &'static str {
+    let normalized = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "started_at" | "started_at_ms" => "started_at_ms",
+        "duration" | "duration_ms" => "duration_ms",
+        "tool_call_count" | "tool_calls" => "tool_call_count",
+        "context_tokens" => "context_tokens",
+        "context_limit" => "context_limit",
+        "output_tokens" => "output_tokens",
+        "session_id" | "id" => "session_id",
+        "status" => "status",
+        "mode" => "mode",
+        "provider" => "provider",
+        "model" => "model",
+        "cwd" => "cwd",
+        "updated_at" | "updated_at_ms" => "updated_at_ms",
+        _ => "updated_at_ms",
+    }
+}
+
+fn canonical_sort_dir(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some(value) if value.trim().eq_ignore_ascii_case("asc") => "asc",
+        _ => "desc",
+    }
+}
+
+fn is_text_sort_column(column: &str) -> bool {
+    matches!(
+        column,
+        "session_id" | "status" | "mode" | "provider" | "model" | "cwd"
+    )
+}
+
+fn cursor_json_to_sql_value(column: &str, value: &Value) -> Result<SqlValue, StorageError> {
+    if is_text_sort_column(column) {
+        match value.as_str() {
+            Some(text) => Ok(SqlValue::Text(text.to_string())),
+            None => Err(StorageError::InvalidCursor(format!(
+                "cursor value for {column} must be a string"
+            ))),
+        }
+    } else {
+        match value.as_i64() {
+            Some(number) => Ok(SqlValue::Integer(number)),
+            None => Err(StorageError::InvalidCursor(format!(
+                "cursor value for {column} must be an integer"
+            ))),
+        }
+    }
+}
+
+fn sql_value_to_json(value: &SqlValue) -> Value {
+    match value {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(number) => Value::from(*number),
+        SqlValue::Real(number) => serde_json::Number::from_f64(*number)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        SqlValue::Text(text) => Value::String(text.clone()),
+        SqlValue::Blob(_) => Value::Null,
+    }
+}
+
+fn collect_search_text(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => {}
+        Value::Bool(flag) => {
+            out.push_str(if *flag { "true" } else { "false" });
+            out.push(' ');
+        }
+        Value::Number(number) => {
+            out.push_str(&number.to_string());
+            out.push(' ');
+        }
+        Value::String(text) => {
+            out.push_str(text);
+            out.push(' ');
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_search_text(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, child) in map {
+                out.push_str(key);
+                out.push(' ');
+                collect_search_text(child, out);
+            }
+        }
+    }
+}
+
+fn payload_search_text(payload: &Value) -> String {
+    let mut out = String::new();
+    collect_search_text(payload, &mut out);
+    if out.chars().count() > MAX_SEARCH_TEXT_CHARS {
+        out.chars().take(MAX_SEARCH_TEXT_CHARS).collect()
+    } else {
+        out
+    }
+}
+
+type EnvelopeParts = (u64, i64, String, Option<String>, Option<String>, String);
+
+fn read_envelope_parts(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvelopeParts> {
+    let seq_raw: i64 = row.get(0)?;
+    Ok((
+        u64::try_from(seq_raw).unwrap_or(0),
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn row_parts_to_envelope(parts: EnvelopeParts) -> Result<WsEnvelope, StorageError> {
+    let (seq_id, ts_ms, event_type, session_id, batch_id, payload_json) = parts;
+    let payload: Value = serde_json::from_str(&payload_json)?;
+    Ok(WsEnvelope {
+        seq_id,
+        ts_ms,
+        event_type,
+        session_id,
+        batch_id,
+        payload,
+    })
+}
