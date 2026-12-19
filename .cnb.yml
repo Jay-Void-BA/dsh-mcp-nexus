@@ -22,7 +22,7 @@
       stages:
         - name: stage-build-and-test
           script: |
-            set -euo pipefail
+            set -eu
             export DEBIAN_FRONTEND=noninteractive
 
             # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
@@ -39,7 +39,8 @@
             if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
-              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/build/nodesource_setup.sh
+              bash /tmp/build/nodesource_setup.sh
               apt-get install -y --no-install-recommends nodejs
             fi
 
@@ -64,7 +65,8 @@
               else
                 pnpm install
               fi
-              if pnpm run 2>/dev/null | grep -q 'typecheck'; then
+              pnpm run > /tmp/build/pnpm-scripts.txt
+              if grep -q 'typecheck' /tmp/build/pnpm-scripts.txt; then
                 pnpm run typecheck
               else
                 echo "No typecheck script declared in web/package.json; skipping."
@@ -123,7 +125,7 @@
       stages:
         - name: stage-build-and-test
           script: |
-            set -euo pipefail
+            set -eu
             export DEBIAN_FRONTEND=noninteractive
 
             # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
@@ -140,7 +142,8 @@
             if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
-              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/build/nodesource_setup.sh
+              bash /tmp/build/nodesource_setup.sh
               apt-get install -y --no-install-recommends nodejs
             fi
 
@@ -165,7 +168,8 @@
               else
                 pnpm install
               fi
-              if pnpm run 2>/dev/null | grep -q 'typecheck'; then
+              pnpm run > /tmp/build/pnpm-scripts.txt
+              if grep -q 'typecheck' /tmp/build/pnpm-scripts.txt; then
                 pnpm run typecheck
               else
                 echo "No typecheck script declared in web/package.json; skipping."
@@ -224,7 +228,7 @@
       stages:
         - name: stage-build-and-test
           script: |
-            set -euo pipefail
+            set -eu
             export DEBIAN_FRONTEND=noninteractive
 
             # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
@@ -241,7 +245,8 @@
             if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
-              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/build/nodesource_setup.sh
+              bash /tmp/build/nodesource_setup.sh
               apt-get install -y --no-install-recommends nodejs
             fi
 
@@ -266,7 +271,8 @@
               else
                 pnpm install
               fi
-              if pnpm run 2>/dev/null | grep -q 'typecheck'; then
+              pnpm run > /tmp/build/pnpm-scripts.txt
+              if grep -q 'typecheck' /tmp/build/pnpm-scripts.txt; then
                 pnpm run typecheck
               else
                 echo "No typecheck script declared in web/package.json; skipping."
