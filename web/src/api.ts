@@ -267,7 +267,7 @@ export function fetchSnapshot(): Promise<SystemSnapshot> {
 /** GET /api/sessions — SQLite WAL history search. */
 export async function fetchSessions(
   params: Record<string, string | number | undefined>,
-): Promise<{ items: SessionSummary[]; next_cursor: string | null; total_returned: number }> {
+): Promise<HistoryResponse> {
   const raw = await request<{
     items?: SessionSummary[];
     sessions?: SessionSummary[];

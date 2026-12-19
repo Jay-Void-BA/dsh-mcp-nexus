@@ -213,7 +213,12 @@ async fn session_events_handler(
     ) {
         Ok(mut events) => {
             let has_more = events.len() > limit;
-            events.truncate(limit);
+            if params.after_seq.is_some() {
+                events.truncate(limit);
+            } else if has_more {
+                let excess = events.len() - limit;
+                events = events.split_off(excess);
+            }
             Json(json!({
                 "session_id": session_id,
                 "events": events,

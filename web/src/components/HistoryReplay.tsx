@@ -550,6 +550,8 @@ export function HistoryReplay({
                       aria-selected={isSelected}
                       onClick={() => onSelectSession(session.session_id)}
                       onKeyDown={(event) => {
+                        if (event.isComposing || event.keyCode === 229) return;
+                        if (event.target !== event.currentTarget) return;
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
                           onSelectSession(session.session_id);
@@ -658,6 +660,7 @@ export function HistoryReplay({
                     value={jumpInput}
                     onChange={(event) => setJumpInput(event.target.value)}
                     onKeyDown={(event) => {
+                      if (event.isComposing || event.keyCode === 229) return;
                       if (event.key === "Enter") {
                         event.preventDefault();
                         handleJumpInput();

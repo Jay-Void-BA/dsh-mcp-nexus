@@ -18,10 +18,13 @@ import {
   type ReadinessSnapshot,
   type ReadinessStatus,
 } from "./types";
+import type { ConnectionState } from "../types";
 
 export interface EmptyReadinessProps {
   snapshot?: ReadinessSnapshot;
   connectionStatus?: ConnectionStatus;
+  /** Live gateway link; drives the honest headline instead of a hard-coded "live". */
+  connection?: ConnectionState;
   gatewayUrl?: string;
   upstreamUrl?: string;
   maxConcurrency?: number;
@@ -31,6 +34,7 @@ export interface EmptyReadinessProps {
   mcpConfigSnippet?: string;
   healthCommand?: string;
   onRetry?: () => void;
+  onReconnect?: () => void;
   className?: string;
 }
 
@@ -194,6 +198,7 @@ function buildReadiness({
 export function EmptyReadiness({
   snapshot = {},
   connectionStatus,
+  connection,
   gatewayUrl,
   upstreamUrl = "127.0.0.1:8787",
   maxConcurrency = 8,
@@ -203,6 +208,7 @@ export function EmptyReadiness({
   mcpConfigSnippet,
   healthCommand,
   onRetry,
+  onReconnect,
   className,
 }: EmptyReadinessProps) {
   const [activeTab, setActiveTab] = useState<"health" | "mcp">("health");
@@ -250,6 +256,18 @@ export function EmptyReadiness({
 
   const checkedLabel =
     checkedAtMs !== undefined ? `Checked ${formatAgo(Math.max(0, nowMs - checkedAtMs))}` : "Live checks";
+
+  const linkDown = connection !== undefined && connection !== "connected";
+  const headline = linkDown
+    ? connection === "offline_manual"
+      ? "Gateway offline"
+      : connection === "resyncing" || connection === "reconnecting"
+        ? "Reconnecting to gateway..."
+        : "Connecting to the gateway..."
+    : "Console is live. Waiting for the first worker.";
+  const headlineDetail = linkDown
+    ? "The gateway link is not healthy, so these readiness checks may be stale until it answers again. Reconnect to restore the live stream."
+    : "This is a zero-noise readiness view, not a tour. It clears automatically when the first session event arrives. No active workers are blocking the gateway.";
 
   return (
     <section
@@ -304,14 +322,17 @@ export function EmptyReadiness({
         <div className="dsn-empty__intro">
           <span className="dsn-empty__intro-icon"><GatewayIcon size={20} aria-hidden="true" /></span>
           <div className="dsn-empty__intro-body">
-            <h1 className="dsn-empty__title">Console is live. Waiting for the first worker.</h1>
-            <p className="dsn-empty__subtitle">
-              This is a zero-noise readiness view, not a tour. It clears automatically when the first session event arrives.
-              No active workers are blocking the gateway.
-            </p>
+            <h1 className="dsn-empty__title">{headline}</h1>
+            <p className="dsn-empty__subtitle">{headlineDetail}</p>
           </div>
           <div className="dsn-empty__check-meta">
             <span>{checkedLabel}</span>
+            {linkDown && onReconnect ? (
+              <button type="button" className="dsn-empty__retry" onClick={onReconnect}>
+                <RefreshIcon size={10} aria-hidden="true" />
+                Reconnect
+              </button>
+            ) : null}
             {onRetry ? (
               <button type="button" className="dsn-empty__retry" onClick={onRetry}>
                 <RefreshIcon size={10} aria-hidden="true" />

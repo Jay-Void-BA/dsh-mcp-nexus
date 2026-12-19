@@ -351,6 +351,7 @@ impl AcpWorker {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         command.process_group(0);
+        command.kill_on_drop(true);
 
         let mut child = command.spawn().map_err(|err| {
             AcpError::Spawn(format!("unable to start '{}': {err}", config.dsh_bin))
@@ -631,27 +632,27 @@ impl AcpWorker {
         tokio::select! {
             biased;
             response = &mut response_rx => {
-                return match response {
+                match response {
                     Ok(Ok(result)) => self.finish_prompt_result(result),
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(AcpError::ProcessExited),
-                };
+                }
             }
             _ = &mut timeout_sleep => {
                 tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
                 self.remove_pending(request_id);
                 let _ = self.send_cancel(acp_session_id).await;
-                return Err(AcpError::TimedOut);
+                Err(AcpError::TimedOut)
             }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
                 self.remove_pending(request_id);
                 let _ = self.send_cancel(acp_session_id).await;
-                return Err(AcpError::Cancelled);
+                Err(AcpError::Cancelled)
             }
             _ = wait_for_exit(&mut exit_rx) => {
                 self.remove_pending(request_id);
-                return Err(AcpError::ProcessExited);
+                Err(AcpError::ProcessExited)
             }
         }
     }
@@ -762,7 +763,14 @@ impl AcpWorker {
         )
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => {
+                // The direct child is gone; sweep the group so grandchildren that
+                // ignored SIGTERM cannot outlive this worker.
+                #[cfg(unix)]
+                if let Some(pid) = self.pid {
+                    signal_process_group(pid, libc::SIGKILL);
+                }
+            }
             Ok(Err(err)) => {
                 tracing::debug!(
                     worker_pid = ?self.pid,

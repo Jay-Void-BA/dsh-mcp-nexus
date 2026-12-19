@@ -255,6 +255,7 @@ export default function App() {
     toasts,
     liveAnnouncement,
     systemNotices,
+    cancellingSessions,
   } = state;
 
   const isResyncing = resyncingFlag || connection === "resyncing";
@@ -268,6 +269,27 @@ export default function App() {
   }, [systemNotices]);
 
   const gapExceeded = syncNotice !== null;
+
+  const errorNotice = useMemo(() => {
+    for (let index = systemNotices.length - 1; index >= 0; index -= 1) {
+      const notice = systemNotices[index];
+      if (notice.kind === "error") return notice;
+    }
+    return null;
+  }, [systemNotices]);
+
+  const cancellingSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [sessionId, flag] of Object.entries(cancellingSessions)) {
+      if (flag) ids.add(sessionId);
+    }
+    for (const session of sessions) {
+      if (session.cancelling) ids.add(session.session_id);
+    }
+    return Array.from(ids).sort();
+  }, [cancellingSessions, sessions]);
+
+  const connectionDegraded = connection !== "connected" && connection !== "hydrating";
 
   const selectedSession = useMemo(
     () => sessions.find((session) => session.session_id === selectedSessionId) ?? null,
@@ -683,7 +705,11 @@ export default function App() {
             <button
               type="button"
               className="dsn-app__banner-button"
-              onClick={actions.clearSystemNotices}
+              onClick={() => {
+                for (const notice of systemNotices) {
+                  if (notice.kind === "sync") actions.dismissSystemNotice(notice.id);
+                }
+              }}
             >
               Dismiss
             </button>
@@ -692,6 +718,42 @@ export default function App() {
               Reconnect
             </button>
           )}
+        </div>
+      ) : null}
+
+      {errorNotice ? (
+        <div className="dsn-app__banner" data-kind="error" role="alert">
+          <strong>Gateway error</strong>
+          <span className="dsn-app__banner-text" title={errorNotice.message}>
+            {errorNotice.message}
+          </span>
+          <button
+            type="button"
+            className="dsn-app__banner-button"
+            onClick={() => actions.dismissSystemNotice(errorNotice.id)}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+
+      {connectionDegraded && !isResyncing && !gapExceeded ? (
+        <div className="dsn-app__banner" data-kind="offline">
+          <strong>
+            {connection === "offline_manual" ? "Gateway offline" : "Reconnecting to gateway"}
+          </strong>
+          <span className="dsn-app__banner-text" role="status" aria-live="polite">
+            {connection === "offline_manual"
+              ? "Automatic reconnection stopped after repeated attempts. Reconnect to resume the live stream."
+              : "Attempt " + reconnectAttempt + " in progress. Live frames resume once the socket reopens."}
+          </span>
+          <button
+            type="button"
+            className="dsn-app__banner-button"
+            onClick={() => actions.reconnect()}
+          >
+            Reconnect
+          </button>
         </div>
       ) : null}
 
@@ -722,6 +784,7 @@ export default function App() {
             <EmptyReadiness
               snapshot={readinessSnapshot}
               connectionStatus={connection}
+              connection={connection}
               gatewayUrl={gatewayMeta?.bind_addr}
               upstreamUrl={config?.upstream_url}
               maxConcurrency={maxConcurrency}
@@ -729,6 +792,7 @@ export default function App() {
               queued={metrics?.queued ?? 0}
               checkedAtMs={snapshotLoadedAt ?? undefined}
               onRetry={handleRefreshSnapshot}
+              onReconnect={() => actions.reconnect()}
             />
           </div>
         ) : (
@@ -798,6 +862,7 @@ export default function App() {
                 onCancelBatch={runBatchCancel}
                 onOpenApprovals={handleOpenApprovals}
                 onResolveApproval={handleResolveApproval}
+                cancellingSessionIds={cancellingSessionIds}
                 emptyMessage={
                   selectedSession
                     ? "No events captured for this session yet."
@@ -817,6 +882,7 @@ export default function App() {
         onDismiss={handleRefreshSnapshot}
         onInspect={handleInspectApproval}
         onRejectAll={handleRejectAll}
+        cancellingSessionIds={cancellingSessionIds}
       />
 
       <BatchCancelDialog
@@ -924,7 +990,7 @@ export default function App() {
         ))}
       </section>
 
-      <p className="sr-only" aria-live="polite" aria-atomic="true">
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {liveAnnouncement}
       </p>
     </div>
@@ -966,6 +1032,14 @@ const APP_CSS = `
   .dsn-app__banner[data-kind="sync"] {
     border-bottom-color: var(--signal-cyan, #38BDF8);
     background: var(--signal-cyan-tint, #0C2538);
+  }
+  .dsn-app__banner[data-kind="error"] {
+    border-bottom-color: var(--signal-red, #F87171);
+    background: var(--signal-red-tint, #3B1219);
+  }
+  .dsn-app__banner[data-kind="offline"] {
+    border-bottom-color: var(--border-control, #5A718F);
+    background: var(--bg-surface-elevated, #17202C);
   }
   .dsn-app__banner strong {
     flex: 0 0 auto;

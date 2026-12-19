@@ -249,6 +249,22 @@ impl Drop for PermitGuard<'_> {
     }
 }
 
+/// Releases a queued ticket when the waiting future is dropped before it is
+/// granted a permit (client disconnect, task abort, or shutdown).
+struct QueueTicketGuard<'a> {
+    gate: &'a DynamicGate,
+    ticket_id: u64,
+    armed: bool,
+}
+
+impl Drop for QueueTicketGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.cancel_queued(self.ticket_id);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum GateAcquireError {
     Cancelled,
@@ -338,6 +354,11 @@ impl DynamicGate {
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<PermitGuard<'_>, GateAcquireError> {
         self.enqueue(ticket);
+        let mut ticket_guard = QueueTicketGuard {
+            gate: self,
+            ticket_id: ticket,
+            armed: true,
+        };
         loop {
             if *cancel_rx.borrow() {
                 self.cancel_queued(ticket);
@@ -356,6 +377,7 @@ impl DynamicGate {
                 {
                     state.queued_order.pop_front();
                     state.running = state.running.saturating_add(1);
+                    ticket_guard.armed = false;
                     return Ok(PermitGuard { gate: self });
                 }
             }
@@ -821,16 +843,23 @@ impl WorkerPool {
             PathBuf,
         );
 
-        let mut prepared: Vec<PreparedBatchTask> = Vec::with_capacity(req.tasks.len());
-        let mut session_ids: Vec<String> = Vec::with_capacity(req.tasks.len());
-
-        for mut task in req.tasks {
+        // Validate the whole batch before any ticket is enqueued, so a failed
+        // task can never leave orphaned tickets that block the global queue.
+        let mut validated: Vec<(RunTaskRequest, PathBuf)> = Vec::with_capacity(req.tasks.len());
+        for task in req.tasks {
             if task.prompt.trim().is_empty() {
                 return Err(PoolError::InvalidRequest(
                     "batch task prompt must not be empty".to_string(),
                 ));
             }
             let cwd = resolve_cwd(task.cwd.as_deref())?;
+            validated.push((task, cwd));
+        }
+
+        let mut prepared: Vec<PreparedBatchTask> = Vec::with_capacity(validated.len());
+        let mut session_ids: Vec<String> = Vec::with_capacity(validated.len());
+
+        for (mut task, cwd) in validated {
             let provider = effective_value(task.provider.as_deref(), &cfg.default_provider);
             let model = effective_value(task.model.as_deref(), &cfg.default_model);
             let session_id = loop {
@@ -1635,12 +1664,20 @@ impl WorkerPool {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         if let Some(action_id) = trimmed_action {
-            if let Some(existing) = self.inner.storage.find_permission_by_action_id(action_id)? {
-                return Ok(ResolveApprovalResponse {
-                    request_id: existing.request_id,
-                    decision: existing.decision,
-                    resolved_by: existing.resolved_by,
-                });
+            match self.inner.storage.find_permission_by_action_id(action_id)? {
+                Some(existing) if existing.request_id == request_id => {
+                    return Ok(ResolveApprovalResponse {
+                        request_id: existing.request_id,
+                        decision: existing.decision,
+                        resolved_by: existing.resolved_by,
+                    });
+                }
+                Some(_) => {
+                    return Err(PoolError::InvalidRequest(format!(
+                        "client_action_id {action_id} is already bound to another request"
+                    )));
+                }
+                None => {}
             }
         }
 
@@ -2914,6 +2951,22 @@ struct AcquiredWorker {
     acp_session_id: String,
 }
 
+/// Finishes the spawn-flight registration on drop, so waiters can never block
+/// forever when the spawning future is cancelled mid-spawn.
+struct SpawnFlightGuard<'a> {
+    pool: &'a WorkerPool,
+    session_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for SpawnFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.finish_spawn_flight(self.session_id);
+        }
+    }
+}
+
 impl WorkerPool {
     async fn acquire_live_worker(
         &self,
@@ -3000,6 +3053,11 @@ impl WorkerPool {
                 continue;
             }
 
+            let mut flight_guard = SpawnFlightGuard {
+                pool: self,
+                session_id,
+                armed: true,
+            };
             let spawn_result = self
                 .spawn_worker_for_session(
                     session_id,
@@ -3011,6 +3069,7 @@ impl WorkerPool {
                 )
                 .await;
             self.finish_spawn_flight(session_id);
+            flight_guard.armed = false;
             match spawn_result {
                 Ok(worker) => {
                     let worker = Arc::new(worker);
@@ -3673,15 +3732,8 @@ fn permission_cwd(params: &Value) -> Option<String> {
 
 fn permission_outcome(decision: ApprovalDecision, params: &Value) -> Value {
     let wanted: &[&str] = match decision {
-        ApprovalDecision::AllowOnce => &[
-            "allow_once",
-            "allow-once",
-            "allow",
-            "approve",
-            "approved",
-            "allow_always",
-        ],
-        ApprovalDecision::RejectOnce => &["reject_once", "reject-once", "reject", "deny", "denied"],
+        ApprovalDecision::AllowOnce => &["allow_once", "allow", "approve", "approved"],
+        ApprovalDecision::RejectOnce => &["reject_once", "reject", "deny", "denied"],
         ApprovalDecision::Cancelled => return json!({"outcome": "cancelled"}),
     };
 
@@ -3690,22 +3742,15 @@ fn permission_outcome(decision: ApprovalDecision, params: &Value) -> Value {
         for option in options {
             let option_id = first_string_field(option, &["optionId", "option_id", "id", "value"]);
             let option_kind = first_string_field(option, &["kind", "type"]);
-            let option_name = first_string_field(option, &["name", "label", "title"]);
-            let matched = [
-                option_id.as_deref(),
-                option_kind.as_deref(),
-                option_name.as_deref(),
-            ]
-            .iter()
-            .flatten()
-            .any(|candidate| {
-                let lower = candidate.to_ascii_lowercase().replace('-', "_");
-                wanted
-                    .iter()
-                    .any(|want| lower == *want || lower.contains(*want))
-            });
+            let matched = [option_id.as_deref(), option_kind.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|candidate| {
+                    let lower = candidate.to_ascii_lowercase().replace('-', "_");
+                    wanted.iter().any(|want| lower == *want)
+                });
             if matched {
-                selected = option_id.or(option_kind).or(option_name);
+                selected = option_id.or(option_kind);
                 if selected.is_some() {
                     break;
                 }

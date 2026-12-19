@@ -22,6 +22,7 @@ import {
   CopyIcon,
   CopiedIcon,
   InfoIcon,
+  LockIcon,
   MemoryIcon,
   RejectIcon,
   ShieldIcon,
@@ -55,6 +56,8 @@ export interface SessionDetailStreamProps {
   onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
   onOpenApprovals?: (requestId?: string) => void;
   onResolveApproval?: (requestId: string, decision: "allow_once" | "reject_once") => void | Promise<void>;
+  /** Session ids whose cancel request is in flight; their approvals stay locked. */
+  cancellingSessionIds?: readonly string[];
   jumpToSeq?: number | null;
   onJumpComplete?: () => void;
   className?: string;
@@ -96,6 +99,14 @@ const STREAM_OVERSCAN = 8;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** Esc must yield to text entry; IME confirmation also arrives as Escape. */
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
 }
 
 function formatClock(ts: number): string {
@@ -469,6 +480,7 @@ export function SessionDetailStream({
   onCancelBatch,
   onOpenApprovals,
   onResolveApproval,
+  cancellingSessionIds = [],
   jumpToSeq = null,
   onJumpComplete,
   className,
@@ -492,6 +504,9 @@ export function SessionDetailStream({
   const [cancelBusy, setCancelBusy] = useState(false);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState<"allow_once" | "reject_once" | null>(null);
+
+  const cancellingIds = useMemo(() => new Set(cancellingSessionIds), [cancellingSessionIds]);
+  const approvalLocked = pendingApproval ? cancellingIds.has(pendingApproval.session_id) : false;
 
   const mergedEvents = useMemo(() => mergeStreamEvents(events), [events]);
   const items = useMemo<DisplayItem[]>(
@@ -597,6 +612,8 @@ export function SessionDetailStream({
     if (!confirmingCancel) return;
     const timer = window.setTimeout(() => setConfirmingCancel(false), 3_000);
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (isEditableTarget(document.activeElement)) return;
       if (event.key === "Escape") setConfirmingCancel(false);
     };
     document.addEventListener("keydown", onKeyDown);
@@ -693,7 +710,7 @@ export function SessionDetailStream({
   };
 
   const handleBannerApproval = async (decision: "allow_once" | "reject_once") => {
-    if (!pendingApproval || !onResolveApproval || approvalBusy) return;
+    if (!pendingApproval || !onResolveApproval || approvalBusy || approvalLocked) return;
     setApprovalBusy(decision);
     try {
       await onResolveApproval(pendingApproval.request_id, decision);
@@ -761,6 +778,7 @@ export function SessionDetailStream({
         .dsn-stream__approval-body { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
         .dsn-stream__approval-title { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm, 0.8125rem); font-weight: 600; color: var(--signal-amber, #FBBF24); }
         .dsn-stream__approval-meta { color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-stream__approval-locked { display: inline-flex; align-items: center; gap: 3px; color: var(--signal-amber, #FBBF24); font-size: 10px; line-height: 1.4; }
         .dsn-stream__approval-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; flex: 0 0 auto; }
         .dsn-stream__approval-button { min-height: 25px; padding: 0 7px; font-size: 10px; display: inline-flex; align-items: center; gap: 3px; }
         .dsn-stream__approval-button--allow { background: var(--action-approve-bg, #047857); border-color: var(--action-approve-bg, #047857); color: var(--text-primary, #FFFFFF); }
@@ -933,7 +951,15 @@ export function SessionDetailStream({
         tabIndex={0}
       >
         {pendingApproval ? (
-          <div className="dsn-stream__approval-banner" role="region" aria-label="Pending approval for this session">
+          <div
+            className="dsn-stream__approval-banner"
+            role="region"
+            aria-label={
+              approvalLocked
+                ? "Pending approval for this session, locked while the session is cancelling"
+                : "Pending approval for this session"
+            }
+          >
             <span className="dsn-stream__approval-icon"><AwaitingApprovalIcon size={17} aria-hidden="true" /></span>
             <div className="dsn-stream__approval-body">
               <span className="dsn-stream__approval-title">
@@ -945,6 +971,12 @@ export function SessionDetailStream({
                 {pendingApproval.cwd}
                 {pendingApproval.workspace_conflict ? " · shared cwd write risk" : ""}
               </span>
+              {approvalLocked ? (
+                <span className="dsn-stream__approval-locked" role="note">
+                  <LockIcon size={10} aria-hidden="true" />
+                  Session is cancelling; approvals are locked
+                </span>
+              ) : null}
             </div>
             <span className="dsn-stream__approval-actions">
               {!readOnly && onResolveApproval ? (
@@ -953,7 +985,8 @@ export function SessionDetailStream({
                     type="button"
                     className="dsn-stream__action dsn-stream__approval-button dsn-stream__approval-button--allow"
                     onClick={() => { void handleBannerApproval("allow_once"); }}
-                    disabled={approvalBusy !== null}
+                    disabled={approvalBusy !== null || approvalLocked}
+                    aria-label={approvalLocked ? "Session is cancelling; approvals are locked (allow once disabled)" : undefined}
                   >
                     {approvalBusy === "allow_once" ? <SpinnerIcon size={11} className="dsn-stream__spinner" aria-hidden="true" /> : <ApproveIcon size={11} aria-hidden="true" />}
                     Allow once
@@ -962,7 +995,8 @@ export function SessionDetailStream({
                     type="button"
                     className="dsn-stream__action dsn-stream__approval-button dsn-stream__approval-button--reject"
                     onClick={() => { void handleBannerApproval("reject_once"); }}
-                    disabled={approvalBusy !== null}
+                    disabled={approvalBusy !== null || approvalLocked}
+                    aria-label={approvalLocked ? "Session is cancelling; approvals are locked (reject once disabled)" : undefined}
                   >
                     {approvalBusy === "reject_once" ? <SpinnerIcon size={11} className="dsn-stream__spinner" aria-hidden="true" /> : <RejectIcon size={11} aria-hidden="true" />}
                     Reject once

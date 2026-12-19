@@ -27,6 +27,8 @@ export interface ApprovalDrawerProps {
   onDismiss: (requestId: string) => void;
   onInspect?: (requestId: string) => void;
   onRejectAll?: () => void | Promise<void>;
+  /** Session ids whose cancel request is in flight; their approvals stay locked. */
+  cancellingSessionIds?: readonly string[];
   className?: string;
 }
 
@@ -92,6 +94,7 @@ export function ApprovalDrawer({
   onDismiss,
   onInspect,
   onRejectAll,
+  cancellingSessionIds = [],
   className,
 }: ApprovalDrawerProps) {
   const drawerRef = useRef<HTMLElement | null>(null);
@@ -116,6 +119,9 @@ export function ApprovalDrawer({
     });
   }, [approvals]);
 
+  const cancellingIds = useMemo(() => new Set(cancellingSessionIds), [cancellingSessionIds]);
+  const lockLabel = "Session is cancelling; approvals are locked";
+
   const pending = sorted.filter((request) => !isExpired(request) && request.status !== "resolved");
   const expired = sorted.filter((request) => isExpired(request));
   const pendingCount = pending.length;
@@ -129,6 +135,7 @@ export function ApprovalDrawer({
     const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         if (rejectAllOpen) return;
         event.preventDefault();
@@ -191,6 +198,7 @@ export function ApprovalDrawer({
 
   const handleResolve = async (request: ApprovalRequest, decision: "allow_once" | "reject_once") => {
     if (busyAction) return;
+    if (cancellingIds.has(request.session_id)) return;
     setBusyAction({ requestId: request.request_id, decision });
     setResolveError(null);
     try {
@@ -249,7 +257,6 @@ export function ApprovalDrawer({
           animation: dsn-approval-slide var(--dur-base, 220ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
         }
         .dsn-approval-drawer button, .dsn-approval-drawer input { font: inherit; }
-        .dsn-approval-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         .dsn-approval-drawer button:focus-visible, .dsn-approval-drawer input:focus-visible {
           outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8);
           outline-offset: var(--focus-ring-offset, 2px);
@@ -304,6 +311,7 @@ export function ApprovalDrawer({
         .dsn-approval-button--remove { margin-left: auto; color: var(--text-secondary, #9FB0C4); }
         .dsn-approval-card__expired-note { display: flex; align-items: flex-start; gap: 5px; color: var(--text-muted, #8A9DB2); font-size: 10px; line-height: 1.45; }
         .dsn-approval-card__error { margin: 0 9px 7px; color: var(--signal-red-text, #FCA5A5); font-size: 10px; line-height: 1.4; }
+        .dsn-approval-card__locked { display: flex; align-items: center; gap: 4px; padding: 6px 9px 0; color: var(--signal-amber, #FBBF24); font-size: 10px; line-height: 1.4; }
         .dsn-approval-empty { padding: 34px 16px; text-align: center; color: var(--text-muted, #8A9DB2); font-size: var(--text-sm, 0.8125rem); }
         .dsn-approval-empty-icon { display: flex; justify-content: center; margin-bottom: 8px; color: var(--signal-jade, #34D399); }
         .dsn-approval-spin { animation: dsn-approval-spin 0.9s linear infinite; }
@@ -342,9 +350,6 @@ export function ApprovalDrawer({
               <p className="dsn-approval-subtitle">
                 {pendingCount === 0 ? "No permission requests waiting." : `${pendingCount} request${pendingCount === 1 ? "" : "s"} awaiting a single-use decision.`}
               </p>
-              <span className="dsn-approval-sr-only" role="status" aria-atomic="true">
-                {pendingCount} permission request{pendingCount === 1 ? "" : "s"} awaiting approval
-              </span>
             </div>
             <button ref={closeButtonRef} type="button" className="dsn-approval-close" onClick={onClose} aria-label="Close approval queue">
               <CloseIcon size={16} aria-hidden="true" />
@@ -388,6 +393,7 @@ export function ApprovalDrawer({
                 const readOnly = Boolean(request.is_read_only || request.tool_risk === "read_only" || !request.is_mutating);
                 const isBusy = busyAction?.requestId === request.request_id;
                 const busyDecision = isBusy ? busyAction?.decision : null;
+                const approvalLocked = cancellingIds.has(request.session_id);
                 return (
                   <article
                     key={request.request_id}
@@ -446,13 +452,19 @@ export function ApprovalDrawer({
                     {resolveError?.requestId === request.request_id ? (
                       <div className="dsn-approval-card__error" role="alert">{resolveError.message}</div>
                     ) : null}
+                    {approvalLocked ? (
+                      <div className="dsn-approval-card__locked" role="note">
+                        <LockIcon size={10} aria-hidden="true" />
+                        <span>{lockLabel}</span>
+                      </div>
+                    ) : null}
                     <div className="dsn-approval-card__actions">
                       <button
                         type="button"
                         className="dsn-approval-button dsn-approval-button--allow"
                         onClick={() => { void handleResolve(request, "allow_once"); }}
-                        disabled={busyAction !== null}
-                        aria-label={`Allow once for ${request.worker_id ?? request.session_id}`}
+                        disabled={busyAction !== null || approvalLocked}
+                        aria-label={approvalLocked ? `${lockLabel} (allow once disabled)` : `Allow once for ${request.worker_id ?? request.session_id}`}
                       >
                         {busyDecision === "allow_once" ? <SpinnerIcon size={11} className="dsn-approval-spin" aria-hidden="true" /> : <ApproveIcon size={11} aria-hidden="true" />}
                         {busyDecision === "allow_once" ? "Allowing..." : "Allow once"}
@@ -461,8 +473,8 @@ export function ApprovalDrawer({
                         type="button"
                         className="dsn-approval-button dsn-approval-button--reject"
                         onClick={() => { void handleResolve(request, "reject_once"); }}
-                        disabled={busyAction !== null}
-                        aria-label={`Reject once for ${request.worker_id ?? request.session_id}`}
+                        disabled={busyAction !== null || approvalLocked}
+                        aria-label={approvalLocked ? `${lockLabel} (reject once disabled)` : `Reject once for ${request.worker_id ?? request.session_id}`}
                       >
                         {busyDecision === "reject_once" ? <SpinnerIcon size={11} className="dsn-approval-spin" aria-hidden="true" /> : <RejectIcon size={11} aria-hidden="true" />}
                         {busyDecision === "reject_once" ? "Rejecting..." : "Reject once"}

@@ -368,10 +368,6 @@ export function TopBar({
           line-height: 1;
           background: var(--bg-surface-inset, #080C10);
         }
-        .dsn-sr-only {
-          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-          overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
-        }
         .dsn-spin { animation: dsn-topbar-spin 0.9s linear infinite; }
         @keyframes dsn-topbar-spin { to { transform: rotate(360deg); } }
         @keyframes dsn-approval-pulse {
@@ -431,9 +427,6 @@ export function TopBar({
         <span className="dsn-topbar__approval-count" aria-hidden="true">{pendingApprovalCount}</span>
         <span>Approvals</span>
         <kbd className="dsn-kbd" aria-hidden="true">A</kbd>
-        <span className="dsn-sr-only" role="status" aria-atomic="true">
-          {approvalLabel}
-        </span>
       </button>
 
       <div className="dsn-topbar__concurrency">
@@ -459,6 +452,7 @@ export function TopBar({
             onChange={(event) => setDraftConcurrency(event.target.value)}
             onBlur={commitDraft}
             onKeyDown={(event) => {
+              if (event.isComposing || event.keyCode === 229) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 commitDraft();
@@ -529,15 +523,24 @@ export function TopBar({
       <div
         className="dsn-topbar__connection"
         style={{ "--dsn-connection-color": `var(${statusMeta.tone}, ${statusMeta.fallback})` } as CSSProperties}
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
       >
         <span className="dsn-topbar__connection-icon" aria-hidden="true">
           <ConnectionStatusIcon status={connectionPhase} size={15} />
         </span>
-        <span className="dsn-topbar__connection-label">{statusMeta.label}</span>
-        <span className="dsn-topbar__connection-detail" title={connectionDetail}>
+        {/* The live region announces the phase only; the seq detail ticks every second. */}
+        <span
+          className="dsn-topbar__connection-label"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          {statusMeta.label}
+        </span>
+        <span
+          className="dsn-topbar__connection-detail"
+          aria-live="off"
+          title={connectionDetail}
+        >
           {connectionDetail}
         </span>
         {connectionPhase === "disconnected" && onReconnect ? (

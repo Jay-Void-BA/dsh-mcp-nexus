@@ -271,8 +271,9 @@ export interface HistoryQuery {
 }
 
 export interface HistoryResponse {
-  sessions: SessionSummary[];
+  items: SessionSummary[];
   next_cursor: string | null;
+  total_returned: number;
 }
 
 export type SessionEventsQuery = {

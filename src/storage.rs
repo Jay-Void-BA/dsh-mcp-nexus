@@ -313,14 +313,28 @@ impl Storage {
             sql.push_str(" AND seq_id < ?");
             params_vec.push(SqlValue::Integer(u64_to_i64(before)));
         }
-        sql.push_str(" ORDER BY seq_id ASC LIMIT ?");
+        // Without an `after_seq` cursor the caller asked for the newest window,
+        // so read it newest-first and flip it back to ascending before returning.
+        let tail_window = after_seq.is_none();
+        if tail_window {
+            sql.push_str(" ORDER BY seq_id DESC LIMIT ?");
+        } else {
+            sql.push_str(" ORDER BY seq_id ASC LIMIT ?");
+        }
         params_vec.push(SqlValue::Integer(usize_to_i64(limit)));
 
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params_from_iter(params_vec.iter()), read_envelope_parts)?
             .collect::<Result<Vec<_>, rusqlite::Error>>()?;
-        rows.into_iter().map(row_parts_to_envelope).collect()
+        let mut events = rows
+            .into_iter()
+            .map(row_parts_to_envelope)
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        if tail_window {
+            events.reverse();
+        }
+        Ok(events)
     }
 
     pub fn query_events_after(

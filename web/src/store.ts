@@ -158,6 +158,7 @@ export interface ConsoleActions {
   resolvePermission(requestId: string, decision: ResolvablePermissionDecision): Promise<void>;
   patchConcurrency(maxConcurrency: number): Promise<void>;
   updateApprovalPolicy(policy: ApprovalPolicy): Promise<void>;
+  dismissSystemNotice(id: string): void;
   clearSystemNotices(): void;
 }
 
@@ -478,6 +479,8 @@ export class ConsoleStore implements ConsoleActions {
   private cancelHandle: ReturnType<typeof setInterval> | null = null;
   private resyncFailsafeHandle: ReturnType<typeof setTimeout> | null = null;
   private toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Reused client_action_id per `requestId:decision` so a retry stays idempotent. */
+  private readonly approvalActionIds = new Map<string, string>();
 
   private reconnectAttempt = 0;
   private hasOpened = false;
@@ -769,8 +772,11 @@ export class ConsoleStore implements ConsoleActions {
     const reduced = this.reduceEvents(merged);
     this.commit(reduced.state);
     for (const toast of reduced.addedToasts) this.scheduleToastDismiss(toast);
-    if (reduced.gapExceeded) void this.resyncFromSnapshot();
-    if (reduced.replayEnded) {
+    if (reduced.gapExceeded || reduced.restartDetected) void this.resyncFromSnapshot();
+    // A rollback flag means the "replay ended" frame belongs to the restarted
+    // gateway; announcing recovery here would claim a connection we are about
+    // to drop for the snapshot resync.
+    if (reduced.replayEnded && !reduced.restartDetected) {
       this.clearResyncFailsafe();
       this.announcePendingApprovals();
     }
@@ -781,6 +787,7 @@ export class ConsoleStore implements ConsoleActions {
     addedToasts: Toast[];
     gapExceeded: boolean;
     replayEnded: boolean;
+    restartDetected: boolean;
   } {
     const next: ConsoleState = {
       ...this.state,
@@ -800,12 +807,14 @@ export class ConsoleStore implements ConsoleActions {
     const addedToasts: Toast[] = [];
     let gapExceeded = false;
     let replayEnded = false;
+    let restartDetected = false;
 
     for (const event of events) {
       if (event.seq_id > next.lastSeq) next.lastSeq = event.seq_id;
       const flags = this.reduceEvent(next, event, cacheAdds, addedToasts);
       if (flags.gapExceeded) gapExceeded = true;
       if (flags.replayEnded) replayEnded = true;
+      if (flags.restartDetected) restartDetected = true;
     }
 
     if (cacheAdds.size > 0) {
@@ -819,7 +828,7 @@ export class ConsoleStore implements ConsoleActions {
       next.toasts = next.toasts.concat(addedToasts).slice(-5);
     }
 
-    return { state: next, addedToasts, gapExceeded, replayEnded };
+    return { state: next, addedToasts, gapExceeded, replayEnded, restartDetected };
   }
 
   private reduceEvent(
@@ -827,9 +836,10 @@ export class ConsoleStore implements ConsoleActions {
     event: ConsoleEvent,
     cacheAdds: Map<string, ConsoleEvent[]>,
     addedToasts: Toast[],
-  ): { gapExceeded: boolean; replayEnded: boolean } {
+  ): { gapExceeded: boolean; replayEnded: boolean; restartDetected: boolean } {
     let gapExceeded = false;
     let replayEnded = false;
+    let restartDetected = false;
 
     switch (event.type) {
       case 'session_lifecycle': {
@@ -912,6 +922,7 @@ export class ConsoleStore implements ConsoleActions {
 
       case 'permission_resolved': {
         const payload = event.payload;
+        this.clearApprovalActionIds(payload.request_id);
         const target = state.pendingApprovals.find(
           (approval) => approval.request_id === payload.request_id,
         );
@@ -969,6 +980,18 @@ export class ConsoleStore implements ConsoleActions {
 
       case 'sync_control': {
         const payload = event.payload;
+        // A gateway restart reopens the seq space below the last seen frame.
+        // Left undetected, every later frame is dropped as stale and the console
+        // freezes silently, so treat the rollback as a full resync trigger.
+        const replayToSeq = payload.to_seq;
+        if (
+          (payload.phase === 'replay_start' || payload.phase === 'replay_end') &&
+          typeof replayToSeq === 'number' &&
+          replayToSeq < state.lastSeq
+        ) {
+          state.lastSeq = replayToSeq;
+          restartDetected = true;
+        }
         if (payload.phase === 'replay_start') {
           state.connection = 'resyncing';
           state.resyncing = true;
@@ -1011,13 +1034,18 @@ export class ConsoleStore implements ConsoleActions {
         break;
     }
 
-    return { gapExceeded, replayEnded };
+    return { gapExceeded, replayEnded, restartDetected };
   }
 
   private async resyncFromSnapshot(): Promise<void> {
     if (this.resyncInFlight) return;
     this.resyncInFlight = true;
+    this.clearResyncFailsafe();
     this.patch(() => ({ connection: 'resyncing', resyncing: true }));
+    // The old socket must stop delivering frames before the snapshot request
+    // starts; a frame committed mid-fetch would reopen a hole after the snapshot.
+    this.teardownSocket();
+    this.incoming = [];
     try {
       const snapshot = await fetchSnapshot();
       if (!this.shouldRun) return;
@@ -1033,7 +1061,7 @@ export class ConsoleStore implements ConsoleActions {
     }
   }
 
-  private applySnapshot(snapshot: SnapshotResponse, _fromResync: boolean): void {
+  private applySnapshot(snapshot: SnapshotResponse, fromResync: boolean): void {
     const seen = new Set<string>();
     const sessions: SessionSummary[] = [];
     for (const list of [
@@ -1055,6 +1083,11 @@ export class ConsoleStore implements ConsoleActions {
         ? this.state.selectedSessionId
         : null;
 
+    // A resync snapshot supersedes the sticky "synced from snapshot" banner.
+    const systemNotices = fromResync
+      ? this.state.systemNotices.filter((notice) => notice.kind !== 'sync')
+      : this.state.systemNotices;
+
     const next: ConsoleState = {
       ...this.state,
       snapshotLoadedAt: Date.now(),
@@ -1067,9 +1100,11 @@ export class ConsoleStore implements ConsoleActions {
       batches: snapshot.batches ?? [],
       pendingApprovals: snapshot.pending_approvals ?? [],
       conflicts: snapshot.conflicts ?? [],
-      lastSeq: Math.max(this.state.lastSeq, snapshot.snapshot_seq),
+      lastSeq: fromResync
+        ? snapshot.snapshot_seq
+        : Math.max(this.state.lastSeq, snapshot.snapshot_seq),
       selectedSessionId,
-      systemNotices: this.state.systemNotices,
+      systemNotices,
     };
     this.commit(next);
   }
@@ -1305,6 +1340,13 @@ export class ConsoleStore implements ConsoleActions {
           message: sessionId + ' · ' + response.status,
         });
       } catch (error) {
+        // A failed cancel must release the optimistic flag, otherwise the
+        // cancelling guard would keep this session's approvals locked forever.
+        this.patch((state) => ({
+          sessions: state.sessions.map((session) =>
+            session.session_id === sessionId ? { ...session, cancelling: false } : session,
+          ),
+        }));
         this.pushToast({
           kind: 'error',
           title: 'Cancel failed',
@@ -1349,7 +1391,8 @@ export class ConsoleStore implements ConsoleActions {
 
   pushToast = (input: ToastInput): string => {
     const toast = createToast(input);
-    if (this.state.resyncing) return toast.id;
+    // Replay floods are silenced, but an error raised mid-resync must stay visible.
+    if (this.state.resyncing && input.kind !== 'error') return toast.id;
     this.patch((state) => ({ toasts: state.toasts.concat(toast).slice(-5) }));
     this.scheduleToastDismiss(toast);
     return toast.id;
@@ -1379,6 +1422,12 @@ export class ConsoleStore implements ConsoleActions {
     }));
   }
 
+  dismissSystemNotice = (id: string): void => {
+    this.patch((state) => ({
+      systemNotices: state.systemNotices.filter((notice) => notice.id !== id),
+    }));
+  };
+
   clearSystemNotices = (): void => {
     this.patch(() => ({ systemNotices: [] }));
   };
@@ -1389,22 +1438,41 @@ export class ConsoleStore implements ConsoleActions {
     requestId: string,
     decision: ResolvablePermissionDecision,
   ): Promise<void> => {
-    if (this.state.resolvingApprovals[requestId]) return;
     const request = this.state.pendingApprovals.find((item) => item.request_id === requestId);
+    const sessionId = request?.session_id;
+    if (sessionId && this.isSessionCancelling(sessionId)) {
+      const message =
+        'Approval locked · ' + sessionId + ' is cancelling; the request will expire automatically.';
+      this.addNotice('info', message, sessionId);
+      this.pushToast({ kind: 'info', title: 'Approval locked', message });
+      return;
+    }
+    if (this.state.resolvingApprovals[requestId]) return;
     this.patch((state) => ({
       resolvingApprovals: { ...state.resolvingApprovals, [requestId]: true },
     }));
 
+    const actionKey = requestId + ':' + decision;
+    let actionId = this.approvalActionIds.get(actionKey);
+    if (!actionId) {
+      actionId = uid('approval');
+      this.approvalActionIds.set(actionKey, actionId);
+    }
+
     try {
-      const result = await apiResolveApproval(requestId, decision, uid('approval'));
-      this.removeApproval(requestId, request?.session_id);
+      const result = await apiResolveApproval(requestId, decision, actionId);
+      this.clearApprovalActionIds(requestId);
+      this.removeApproval(requestId, sessionId);
       if (result.expiredCancelled) {
-        this.addNotice('info', 'Approval closed because the session was cancelled', request?.session_id);
+        this.addNotice('info', 'Approval closed because the session was cancelled', sessionId);
       }
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        this.clearApprovalActionIds(requestId);
+      }
       if (error instanceof ApiError && error.code === 'expired_cancelled') {
-        this.removeApproval(requestId, request?.session_id);
-        this.addNotice('info', 'Approval closed because the session was cancelled', request?.session_id);
+        this.removeApproval(requestId, sessionId);
+        this.addNotice('info', 'Approval closed because the session was cancelled', sessionId);
       } else {
         this.pushToast({
           kind: 'error',
@@ -1441,6 +1509,21 @@ export class ConsoleStore implements ConsoleActions {
       });
       return { pendingApprovals, sessions };
     });
+  }
+
+  /** True while a cancel request for this session is in flight or still settling. */
+  private isSessionCancelling(sessionId: string): boolean {
+    if (this.state.cancellingSessions[sessionId] === true) return true;
+    const session = this.state.sessions.find((item) => item.session_id === sessionId);
+    return session?.cancelling === true;
+  }
+
+  /** Drop every cached idempotency key for one request (both decisions). */
+  private clearApprovalActionIds(requestId: string): void {
+    const prefix = requestId + ':';
+    for (const key of Array.from(this.approvalActionIds.keys())) {
+      if (key.startsWith(prefix)) this.approvalActionIds.delete(key);
+    }
   }
 
   /* ------------------------------- config ------------------------------- */

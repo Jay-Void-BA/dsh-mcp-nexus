@@ -95,6 +95,7 @@ impl ToolInputSchema {
 pub struct ToolDefinition {
     name: String,
     description: String,
+    #[serde(rename = "inputSchema")]
     input_schema: ToolInputSchema,
 }
 
