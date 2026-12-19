@@ -15,6 +15,25 @@
         } catch (error) {
           document.documentElement.dataset.density = "comfortable";
         }
+
+        var savedLocale = null;
+        try {
+          savedLocale = localStorage.getItem("dsh_nexus_locale");
+        } catch (error) {
+          savedLocale = null;
+        }
+
+        var detectedLocale =
+          savedLocale === "zh-CN" || savedLocale === "en"
+            ? savedLocale
+            : /^zh\b/i.test(
+                (navigator.languages && navigator.languages[0]) ||
+                  navigator.language ||
+                  "",
+              )
+              ? "zh-CN"
+              : "en";
+        document.documentElement.lang = detectedLocale;
       })();
     </script>
   </head>

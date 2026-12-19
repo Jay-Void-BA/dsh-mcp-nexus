@@ -249,7 +249,11 @@ impl Storage {
             )
             .optional()?;
         match summary_json {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => {
+                let mut summary: SessionSummary = serde_json::from_str(&json)?;
+                hydrate_session_summary(&conn, &mut summary)?;
+                Ok(Some(summary))
+            }
             None => Ok(None),
         }
     }
@@ -394,6 +398,7 @@ impl Storage {
                     "(session_id LIKE ? ESCAPE '\\'
                         OR prompt_preview LIKE ? ESCAPE '\\'
                         OR last_summary LIKE ? ESCAPE '\\'
+                        OR summary_json LIKE ? ESCAPE '\\'
                         OR cwd LIKE ? ESCAPE '\\'
                         OR EXISTS (
                             SELECT 1 FROM events e
@@ -402,7 +407,7 @@ impl Storage {
                         ))"
                     .to_string(),
                 );
-                for _ in 0..5 {
+                for _ in 0..6 {
                     params_vec.push(SqlValue::Text(pattern.clone()));
                 }
             }
@@ -474,13 +479,14 @@ impl Storage {
             })?
             .collect::<Result<Vec<_>, rusqlite::Error>>()?;
         drop(stmt);
-        drop(conn);
 
         let mut sessions: Vec<(SessionSummary, SqlValue)> = Vec::with_capacity(rows.len());
         for (summary_json, sort_value) in rows {
-            let summary: SessionSummary = serde_json::from_str(&summary_json)?;
+            let mut summary: SessionSummary = serde_json::from_str(&summary_json)?;
+            hydrate_session_summary(&conn, &mut summary)?;
             sessions.push((summary, sort_value));
         }
+        drop(conn);
         let has_more = sessions.len() > limit;
         if has_more {
             sessions.truncate(limit);
@@ -503,6 +509,15 @@ impl Storage {
         };
         let summaries = sessions.into_iter().map(|(summary, _)| summary).collect();
         Ok((summaries, next_cursor))
+    }
+
+    pub fn recent_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StorageError> {
+        let query = SessionsQuery {
+            limit: Some(limit),
+            ..SessionsQuery::default()
+        };
+        self.query_sessions(&query)
+            .map(|(sessions, _next_cursor)| sessions)
     }
 
     pub fn record_permission_resolution(
@@ -633,6 +648,130 @@ impl Storage {
             .map(|mode| mode.eq_ignore_ascii_case("wal"))
             .unwrap_or(false)
     }
+}
+
+fn hydrate_session_summary(
+    conn: &Connection,
+    summary: &mut SessionSummary,
+) -> Result<(), StorageError> {
+    if summary.status != WorkerStatus::Error {
+        return Ok(());
+    }
+    if let Some(message) = summary.error_message.take() {
+        let safe = crate::pool::sanitize_error_message(&message);
+        summary.error_message = (!safe.is_empty()).then_some(safe);
+    }
+    if let Some(tail) = summary.stderr_tail.take() {
+        summary.stderr_tail = crate::pool::sanitize_stderr_tail(&tail);
+    }
+    if needs_error_hydration(summary) {
+        let session_id = summary.session_id.clone();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM events
+             WHERE session_id = ?1 AND event_type = 'session_lifecycle'
+             ORDER BY seq_id DESC LIMIT 5",
+        )?;
+        let payloads = stmt
+            .query_map(params![session_id.as_str()], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+        for payload_json in payloads {
+            let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+                continue;
+            };
+            hydrate_error_message(summary, &payload);
+            hydrate_error_code(summary, &payload);
+            hydrate_stderr_tail(summary, &payload);
+            if !needs_error_hydration(summary) {
+                break;
+            }
+        }
+    }
+
+    if !has_error_text(&summary.error_message) {
+        let last_summary = summary.last_summary.trim().to_string();
+        if !last_summary.is_empty() {
+            let safe = crate::pool::sanitize_error_message(&last_summary);
+            if !safe.is_empty() {
+                summary.error_message = Some(safe);
+            }
+        }
+    }
+    if !has_error_text(&summary.error_message) {
+        let reason = summary.exit_reason.as_deref().unwrap_or_default();
+        let safe = crate::pool::sanitize_error_message(reason);
+        if !safe.is_empty() {
+            summary.error_message = Some(safe);
+        }
+    }
+    if !has_error_text(&summary.error_code) {
+        summary.error_code = summary
+            .exit_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    Ok(())
+}
+
+fn hydrate_error_message(summary: &mut SessionSummary, payload: &Value) {
+    if has_error_text(&summary.error_message) {
+        return;
+    }
+    let Some(text) = payload_string_field(payload, &["error_message", "error"]) else {
+        return;
+    };
+    let safe = crate::pool::sanitize_error_message(&text);
+    if !safe.is_empty() {
+        summary.error_message = Some(safe);
+    }
+}
+
+fn hydrate_error_code(summary: &mut SessionSummary, payload: &Value) {
+    if has_error_text(&summary.error_code) {
+        return;
+    }
+    let Some(code) = payload_string_field(payload, &["error_code"]) else {
+        return;
+    };
+    summary.error_code = Some(code);
+}
+
+fn hydrate_stderr_tail(summary: &mut SessionSummary, payload: &Value) {
+    if has_error_text(&summary.stderr_tail) {
+        return;
+    }
+    let Some(tail) = payload_string_field(payload, &["stderr_tail"]) else {
+        return;
+    };
+    summary.stderr_tail = crate::pool::sanitize_stderr_tail(&tail);
+}
+
+fn needs_error_hydration(summary: &SessionSummary) -> bool {
+    !has_error_text(&summary.error_message)
+        || !has_error_text(&summary.error_code)
+        || !has_error_text(&summary.stderr_tail)
+}
+
+fn has_error_text(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
+fn payload_string_field(payload: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(text) = payload.get(*key).and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 fn worker_status_as_str(status: WorkerStatus) -> &'static str {
@@ -813,4 +952,186 @@ fn row_parts_to_envelope(parts: EnvelopeParts) -> Result<WsEnvelope, StorageErro
         batch_id,
         payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn sample_summary(session_id: &str, status: WorkerStatus) -> SessionSummary {
+        SessionSummary {
+            session_id: session_id.to_string(),
+            batch_id: None,
+            label: None,
+            status,
+            mode: SessionMode::Sync,
+            cwd: "/tmp/storage-tests".to_string(),
+            workspace_key: "storage-tests".to_string(),
+            worktree_path: None,
+            worktree_branch: None,
+            provider: "test-provider".to_string(),
+            model: "test-model".to_string(),
+            queue_rank: None,
+            started_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            ended_at_ms: Some(2_000),
+            duration_ms: 1_000,
+            prompt_preview: "test prompt".to_string(),
+            last_summary: "legacy summary detail".to_string(),
+            active_tool: None,
+            active_turn_id: None,
+            tool_call_count: 3,
+            context_tokens: 10,
+            context_limit: 100,
+            output_tokens: 5,
+            exit_reason: Some("worker_exited".to_string()),
+            error_code: None,
+            error_message: None,
+            stderr_tail: None,
+            cancelling: false,
+            pending_approval_count: 0,
+            pid: None,
+        }
+    }
+
+    fn remove_diagnostic_keys(storage: &Storage, session_id: &str) {
+        let conn = storage.lock().expect("lock storage");
+        let raw: String = conn
+            .query_row(
+                "SELECT summary_json FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .expect("read summary_json");
+        let mut summary: Value = serde_json::from_str(&raw).expect("parse summary_json");
+        {
+            let object = summary.as_object_mut().expect("summary object");
+            object.remove("error_code");
+            object.remove("error_message");
+            object.remove("stderr_tail");
+        }
+        conn.execute(
+            "UPDATE sessions SET summary_json = ?1 WHERE session_id = ?2",
+            params![summary.to_string(), session_id],
+        )
+        .expect("rewrite legacy summary_json");
+    }
+
+    #[test]
+    fn payload_search_text_includes_error_diagnostics() {
+        let text = payload_search_text(&serde_json::json!({
+            "error_code": "rpc_error",
+            "error_message": "provider rejected request",
+            "stderr_tail": "worker stack trace",
+        }));
+        assert!(text.contains("rpc_error"));
+        assert!(text.contains("provider rejected request"));
+        assert!(text.contains("worker stack trace"));
+    }
+
+    #[test]
+    fn session_round_trip_persists_error_diagnostics() {
+        let storage = Storage::open_in_memory().expect("open storage");
+        let mut summary = sample_summary("sess-error", WorkerStatus::Error);
+        summary.error_code = Some("rpc_error".to_string());
+        summary.error_message = Some("worker failed: api_key=[redacted]".to_string());
+        summary.stderr_tail = Some("stderr line\nsecond line".to_string());
+        storage.upsert_session(&summary).expect("persist session");
+
+        let loaded = storage
+            .get_session("sess-error")
+            .expect("load session")
+            .expect("stored session");
+        assert_eq!(loaded.error_code.as_deref(), Some("rpc_error"));
+        assert_eq!(
+            loaded.error_message.as_deref(),
+            Some("worker failed: api_key=[redacted]")
+        );
+        assert_eq!(
+            loaded.stderr_tail.as_deref(),
+            Some("stderr line\nsecond line")
+        );
+    }
+
+    #[test]
+    fn legacy_error_rows_hydrate_from_lifecycle_events() {
+        let storage = Storage::open_in_memory().expect("open storage");
+        let summary = sample_summary("sess-legacy-event", WorkerStatus::Error);
+        storage.upsert_session(&summary).expect("persist legacy session");
+        storage
+            .insert_event(&WsEnvelope {
+                seq_id: 1,
+                ts_ms: 2_000,
+                event_type: "session_lifecycle".to_string(),
+                session_id: Some("sess-legacy-event".to_string()),
+                batch_id: None,
+                payload: serde_json::json!({
+                    "status": "error",
+                    "error_code": "rpc_error",
+                    "error_message": "legacy failure api_key=supersecret",
+                    "error": "legacy failure api_key=supersecret",
+                    "stderr_tail": "stderr Bearer abc123",
+                }),
+            })
+            .expect("persist lifecycle event");
+        remove_diagnostic_keys(&storage, "sess-legacy-event");
+
+        let loaded = storage
+            .get_session("sess-legacy-event")
+            .expect("load session")
+            .expect("stored session");
+        assert_eq!(loaded.error_code.as_deref(), Some("rpc_error"));
+        assert_eq!(
+            loaded.error_message.as_deref(),
+            Some("legacy failure api_key=[redacted]")
+        );
+        assert_eq!(
+            loaded.stderr_tail.as_deref(),
+            Some("stderr Bearer [redacted]")
+        );
+
+        let query = SessionsQuery {
+            limit: Some(10),
+            ..SessionsQuery::default()
+        };
+        let (sessions, _next_cursor) = storage.query_sessions(&query).expect("query sessions");
+        let queried = sessions
+            .iter()
+            .find(|session| session.session_id == "sess-legacy-event")
+            .expect("queried legacy session");
+        assert_eq!(queried.error_code.as_deref(), Some("rpc_error"));
+        assert_eq!(
+            queried.error_message.as_deref(),
+            Some("legacy failure api_key=[redacted]")
+        );
+
+        let recent = storage.recent_sessions(10).expect("recent sessions");
+        let recent_session = recent
+            .iter()
+            .find(|session| session.session_id == "sess-legacy-event")
+            .expect("recent legacy session");
+        assert_eq!(recent_session.error_code.as_deref(), Some("rpc_error"));
+    }
+
+    #[test]
+    fn legacy_error_rows_fall_back_to_summary_and_exit_reason() {
+        let storage = Storage::open_in_memory().expect("open storage");
+        let mut summary = sample_summary("sess-legacy-fallback", WorkerStatus::Error);
+        summary.last_summary = "legacy summary fallback".to_string();
+        summary.exit_reason = Some("worker_exited".to_string());
+        storage.upsert_session(&summary).expect("persist legacy session");
+        remove_diagnostic_keys(&storage, "sess-legacy-fallback");
+
+        let loaded = storage
+            .get_session("sess-legacy-fallback")
+            .expect("load session")
+            .expect("stored session");
+        assert_eq!(
+            loaded.error_message.as_deref(),
+            Some("legacy summary fallback")
+        );
+        assert_eq!(loaded.error_code.as_deref(), Some("worker_exited"));
+        assert!(loaded.stderr_tail.is_none());
+    }
 }

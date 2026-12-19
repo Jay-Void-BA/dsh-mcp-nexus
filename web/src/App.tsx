@@ -7,6 +7,7 @@ import { HistoryReplay } from "./components/HistoryReplay";
 import { BatchCancelDialog, SessionDetailStream } from "./components/SessionDetailStream";
 import { TopBar } from "./components/TopBar";
 import { TopologySwimlanes } from "./components/TopologySwimlanes";
+import { useI18n, type TranslationKey, type TranslationParams } from "./i18n";
 import type {
   ConnectionInfo,
   HistoryFilters,
@@ -35,6 +36,20 @@ import type {
 /* ----------------------------------------------------------------------------
    Event adapter: ConsoleEvent (WS envelope) -> SessionEvent (stream view model)
    -------------------------------------------------------------------------- */
+
+/**
+ * Bug 4 front-end normalisation: ACP `result` may be `null`, `""`, `[]` or `{}`.
+ * All of those mean "no output"; only real content reaches the stream view model.
+ */
+function normalizeToolOutput(value: unknown): unknown | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return value.trim().length > 0 ? value : undefined;
+  if (Array.isArray(value)) return value.length > 0 ? value : undefined;
+  if (typeof value === "object") {
+    return Object.keys(value as Record<string, unknown>).length > 0 ? value : undefined;
+  }
+  return value;
+}
 
 function toStreamEvent(event: ConsoleEvent): SessionEvent | null {
   const base = {
@@ -78,7 +93,7 @@ function toStreamEvent(event: ConsoleEvent): SessionEvent | null {
             tool_name: payload.tool_name,
             tool_status: payload.tool_status,
             args: payload.args,
-            result: payload.result,
+            result: normalizeToolOutput(payload.result),
           };
         case "tool_call_update":
           return {
@@ -88,7 +103,7 @@ function toStreamEvent(event: ConsoleEvent): SessionEvent | null {
             tool_name: payload.tool_name ?? undefined,
             tool_status: payload.tool_status ?? undefined,
             args: payload.args ?? undefined,
-            result: payload.result ?? undefined,
+            result: normalizeToolOutput(payload.result),
           };
         case "usage_update":
           return {
@@ -102,13 +117,20 @@ function toStreamEvent(event: ConsoleEvent): SessionEvent | null {
           };
         default:
           if (payload.kind === "system_divider") {
-            const dividerText =
-              "delta" in payload && typeof payload.delta === "string" ? payload.delta : "";
+            const divider = payload as {
+              delta?: unknown;
+              code?: unknown;
+              i18nRef?: SessionEvent["i18nRef"];
+            };
+            const dividerText = typeof divider.delta === "string" ? divider.delta : "";
+            const code = typeof divider.code === "string" ? divider.code : undefined;
             return {
               ...base,
               kind: "system_divider",
               text: dividerText,
-              tone: "neutral" as const,
+              code,
+              i18nRef: divider.i18nRef,
+              tone: code === "gap_exceeded" ? "warning" : "neutral",
             };
           }
           return null;
@@ -138,6 +160,9 @@ function toStreamEvent(event: ConsoleEvent): SessionEvent | null {
         kind: "session_lifecycle",
         status: event.payload.status,
         reason: event.payload.exit_reason ?? undefined,
+        error_code: event.payload.error_code ?? undefined,
+        error_message: event.payload.error_message ?? event.payload.error ?? undefined,
+        stderr_tail: event.payload.stderr_tail ?? undefined,
       };
     default:
       return null;
@@ -171,25 +196,27 @@ function readinessStatusOf(connection: ConnectionStatus): ReadinessStatus {
   return "checking";
 }
 
-function gatewayHealth(connection: ConnectionStatus, draining: boolean): TopologyNodeHealth {
+type Translate = (key: TranslationKey, params?: TranslationParams) => string;
+
+function gatewayHealth(connection: ConnectionStatus, draining: boolean, t: Translate): TopologyNodeHealth {
   if (connection === "offline_manual") {
-    return { status: "offline", detail: "Manual offline mode" };
+    return { status: "offline", detail: t("conn.manualOfflineDetail") };
   }
   if (connection === "reconnecting") {
-    return { status: "degraded", detail: "Reconnecting WebSocket" };
+    return { status: "degraded", detail: t("conn.reconnectingSocketDetail") };
   }
   if (connection === "hydrating" || connection === "resyncing") {
-    return { status: "degraded", detail: "Catching up on replay" };
+    return { status: "degraded", detail: t("conn.catchingUpDetail") };
   }
   if (draining) {
-    return { status: "draining", detail: "Draining excess workers" };
+    return { status: "draining", detail: t("conn.drainingDetail") };
   }
-  return { status: "healthy", detail: "WebSocket connected" };
+  return { status: "healthy", detail: t("conn.connectedDetail") };
 }
 
-function upstreamHealth(metrics: PoolMetrics | null): TopologyNodeHealth {
+function upstreamHealth(metrics: PoolMetrics | null, t: Translate): TopologyNodeHealth {
   if (!metrics) {
-    return { status: "offline", detail: "No upstream samples yet" };
+    return { status: "offline", detail: t("conn.noUpstreamSamples") };
   }
   if (metrics.upstream_healthy) {
     return { status: "healthy", latency_ms: metrics.upstream_p95_ms };
@@ -198,13 +225,15 @@ function upstreamHealth(metrics: PoolMetrics | null): TopologyNodeHealth {
     return {
       status: "degraded",
       latency_ms: metrics.upstream_p95_ms,
-      detail: "Upstream rate limited",
+      detail: t("conn.upstreamRateLimited"),
     };
   }
   return {
     status: "degraded",
     latency_ms: metrics.upstream_p95_ms,
-    detail: `Last upstream status ${metrics.upstream_last_status ?? "unknown"}`,
+    detail: t("conn.lastUpstreamStatus", {
+      status: metrics.upstream_last_status ?? "—",
+    }),
   };
 }
 
@@ -213,6 +242,7 @@ function upstreamHealth(metrics: PoolMetrics | null): TopologyNodeHealth {
    -------------------------------------------------------------------------- */
 
 export default function App() {
+  const { t, resolve } = useI18n();
   const state = useConsoleStore();
   const actions = useConsoleActions();
   const visibleSessions = useConsoleSelector(selectVisibleSessions);
@@ -254,8 +284,10 @@ export default function App() {
     cancelConfirm,
     toasts,
     liveAnnouncement,
+    liveAnnouncementRef,
     systemNotices,
     cancellingSessions,
+    collapsedBatches,
   } = state;
 
   const isResyncing = resyncingFlag || connection === "resyncing";
@@ -341,12 +373,12 @@ export default function App() {
       running,
       queued,
       max_concurrency: maxConcurrency,
-      gateway: gatewayHealth(connection, metrics?.draining ?? false),
-      upstream: upstreamHealth(metrics),
+      gateway: gatewayHealth(connection, metrics?.draining ?? false, t),
+      upstream: upstreamHealth(metrics, t),
       active_batches: activeBatches,
       active_sync: activeSync,
     };
-  }, [batches, connection, maxConcurrency, metrics, sessions]);
+  }, [batches, connection, maxConcurrency, metrics, sessions, t]);
 
   const connectionInfo = useMemo<ConnectionInfo>(
     () => ({
@@ -415,7 +447,10 @@ export default function App() {
     (requestId?: string) => {
       if (requestId) {
         const request = pendingApprovals.find((item) => item.request_id === requestId);
-        if (request) actions.selectSession(request.session_id);
+        if (request) {
+          actions.ensureSessionVisible(request.session_id);
+          actions.selectSession(request.session_id);
+        }
       }
       setApprovalOpen(true);
     },
@@ -425,7 +460,10 @@ export default function App() {
   const handleInspectApproval = useCallback(
     (requestId: string) => {
       const request = pendingApprovals.find((item) => item.request_id === requestId);
-      if (request) actions.selectSession(request.session_id);
+      if (request) {
+        actions.ensureSessionVisible(request.session_id);
+        actions.selectSession(request.session_id);
+      }
       setApprovalOpen(false);
     },
     [actions, pendingApprovals],
@@ -515,7 +553,14 @@ export default function App() {
   useEffect(() => {
     if (!helpOpen && batchCancelTarget === null) return;
     const onEscapeCapture = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      if (
+        event.key !== "Escape" ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key === "Process"
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (helpOpen) {
@@ -530,7 +575,15 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      // Chinese IME guard: composing keys, legacy keyCode 229 and the
+      // Safari/Chrome "Process" sentinel must never trigger a shortcut.
+      if (
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key === "Process"
+      ) {
+        return;
+      }
 
       const editableTarget = isEditableTarget(event.target);
 
@@ -558,7 +611,8 @@ export default function App() {
       if (editableTarget) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
 
-      if (event.key === "?") {
+      // Half-width "?" and Chinese full-width "？" both open the shortcut sheet.
+      if (event.key === "?" || event.key === "\uFF1F") {
         if (helpOpen) {
           event.preventDefault();
           setHelpOpen(false);
@@ -579,8 +633,14 @@ export default function App() {
       switch (key) {
         case "j":
         case "k": {
-          if (visibleSessions.length === 0) return;
-          const currentIndex = visibleSessions.findIndex(
+          // Walk only the leaves the tree currently renders: children of a
+          // collapsed batch are hidden and must not steal selection.
+          const navigable = visibleSessions.filter(
+            (session) =>
+              !(session.batch_id && collapsedBatches[session.batch_id] === true),
+          );
+          if (navigable.length === 0) return;
+          const currentIndex = navigable.findIndex(
             (session) => session.session_id === selectedSessionId,
           );
           const step = key === "j" ? 1 : -1;
@@ -588,11 +648,29 @@ export default function App() {
             currentIndex === -1
               ? step === 1
                 ? 0
-                : visibleSessions.length - 1
-              : (currentIndex + step + visibleSessions.length) % visibleSessions.length;
-          const next = visibleSessions[nextIndex];
+                : navigable.length - 1
+              : (currentIndex + step + navigable.length) % navigable.length;
+          const next = navigable[nextIndex];
           if (next) actions.selectSession(next.session_id);
           event.preventDefault();
+          return;
+        }
+        case "ArrowLeft":
+        case "ArrowRight": {
+          // If focus already sits inside the tree, its own handler owns the key.
+          const active = document.activeElement;
+          if (
+            active instanceof HTMLElement &&
+            active.closest('[role="tree"], [role="treeitem"]')
+          ) {
+            return;
+          }
+          if (!selectedSession?.batch_id) return;
+          event.preventDefault();
+          actions.setBatchCollapsed(
+            selectedSession.batch_id,
+            key === "ArrowLeft",
+          );
           return;
         }
         case "a":
@@ -653,7 +731,9 @@ export default function App() {
     cancelConfirm,
     focusMode,
     helpOpen,
+    collapsedBatches,
     mode,
+    selectedSession,
     selectedSessionId,
     visibleSessions,
   ]);
@@ -666,9 +746,8 @@ export default function App() {
       : "dsn-app__workspace";
 
   const bannerText = gapExceeded
-    ? syncNotice?.message ??
-      "The gateway ring buffer moved past the last received frame. Syncing from a fresh snapshot."
-    : "Replaying buffered frames. Live updates resume automatically once the replay completes.";
+    ? resolve(syncNotice?.messageRef, syncNotice?.message) || t("banner.gapBody")
+    : t("banner.resyncBody");
 
   return (
     <div className="dsn-app" data-focus-mode={focusMode ? "true" : "false"}>
@@ -694,12 +773,12 @@ export default function App() {
 
       {isResyncing || gapExceeded ? (
         <div className="dsn-app__banner" data-kind={gapExceeded ? "warning" : "sync"}>
-          <strong>{gapExceeded ? "Event gap exceeded" : "Resyncing event stream"}</strong>
+          <strong>{gapExceeded ? t("banner.gapTitle") : t("banner.resyncTitle")}</strong>
           <span className="dsn-app__banner-text" role="status" aria-live="polite">
             {bannerText}
           </span>
           <button type="button" className="dsn-app__banner-button" onClick={handleRefreshSnapshot}>
-            Resync snapshot
+            {t("banner.resyncSnapshot")}
           </button>
           {gapExceeded ? (
             <button
@@ -711,11 +790,11 @@ export default function App() {
                 }
               }}
             >
-              Dismiss
+              {t("banner.dismiss")}
             </button>
           ) : (
             <button type="button" className="dsn-app__banner-button" onClick={() => actions.reconnect()}>
-              Reconnect
+              {t("banner.reconnect")}
             </button>
           )}
         </div>
@@ -723,16 +802,16 @@ export default function App() {
 
       {errorNotice ? (
         <div className="dsn-app__banner" data-kind="error" role="alert">
-          <strong>Gateway error</strong>
-          <span className="dsn-app__banner-text" title={errorNotice.message}>
-            {errorNotice.message}
+          <strong>{t("banner.gatewayError")}</strong>
+          <span className="dsn-app__banner-text" title={resolve(errorNotice.messageRef, errorNotice.message)}>
+            {resolve(errorNotice.messageRef, errorNotice.message)}
           </span>
           <button
             type="button"
             className="dsn-app__banner-button"
             onClick={() => actions.dismissSystemNotice(errorNotice.id)}
           >
-            Dismiss
+            {t("banner.dismiss")}
           </button>
         </div>
       ) : null}
@@ -740,19 +819,19 @@ export default function App() {
       {connectionDegraded && !isResyncing && !gapExceeded ? (
         <div className="dsn-app__banner" data-kind="offline">
           <strong>
-            {connection === "offline_manual" ? "Gateway offline" : "Reconnecting to gateway"}
+            {connection === "offline_manual" ? t("banner.offlineTitle") : t("banner.reconnectingTitle")}
           </strong>
           <span className="dsn-app__banner-text" role="status" aria-live="polite">
             {connection === "offline_manual"
-              ? "Automatic reconnection stopped after repeated attempts. Reconnect to resume the live stream."
-              : "Attempt " + reconnectAttempt + " in progress. Live frames resume once the socket reopens."}
+              ? t("banner.offlineBody")
+              : t("banner.reconnectingBody", { attempt: reconnectAttempt })}
           </span>
           <button
             type="button"
             className="dsn-app__banner-button"
             onClick={() => actions.reconnect()}
           >
-            Reconnect
+            {t("banner.reconnect")}
           </button>
         </div>
       ) : null}
@@ -797,17 +876,17 @@ export default function App() {
           </div>
         ) : (
           <>
-            <section className="dsn-app__lane-pane" aria-label="Live worker topology and swimlanes">
+            <section className="dsn-app__lane-pane" aria-label={t("app.workspace.liveAria")}>
               <div className="dsn-app__lane-toolbar">
                 <label className="dsn-app__search">
-                  <span className="dsn-app__search-label">Filter</span>
+                  <span className="dsn-app__search-label">{t("lanes.filterLabel")}</span>
                   <input
                     ref={liveSearchRef}
                     type="search"
                     value={filter.search}
                     onChange={(event) => actions.setFilter({ search: event.target.value })}
-                    placeholder="Filter by id, cwd, model or prompt (/)"
-                    aria-label="Filter live sessions"
+                    placeholder={t("lanes.searchPlaceholder")}
+                    aria-label={t("lanes.searchAria")}
                   />
                 </label>
                 <button
@@ -815,7 +894,7 @@ export default function App() {
                   className="dsn-app__toolbar-button"
                   onClick={actions.resetFilter}
                 >
-                  Reset
+                  {t("action.reset")}
                 </button>
                 <button
                   type="button"
@@ -824,11 +903,11 @@ export default function App() {
                   disabled={selectionBatchId === null}
                   title={
                     selectionBatchId
-                      ? `Cancel batch ${selectionBatchId} with the selected sessions`
-                      : "Select at least two sessions from the same batch"
+                      ? t("lanes.cancelSelectedTitle.valid", { batch: selectionBatchId })
+                      : t("lanes.cancelSelectedTitle.invalid")
                   }
                 >
-                  Cancel selected ({selectedSessions.length})
+                  {t("lanes.cancelSelected", { count: selectedSessions.length })}
                 </button>
               </div>
               <div className="dsn-app__lane-body">
@@ -846,12 +925,12 @@ export default function App() {
                   onFilterStatus={handleFilterStatus}
                   conflictFilterActive={filter.conflictOnly}
                   onToggleConflictFilter={handleToggleConflictFilter}
-                  emptyMessage="No sessions match the current filters."
+                  emptyMessage={t("lanes.empty")}
                 />
               </div>
             </section>
 
-            <section className="dsn-app__detail-pane" aria-label="Selected session detail">
+            <section className="dsn-app__detail-pane" aria-label={t("app.workspace.detailAria")}>
               <SessionDetailStream
                 session={selectedSession}
                 events={streamEvents}
@@ -864,9 +943,7 @@ export default function App() {
                 onResolveApproval={handleResolveApproval}
                 cancellingSessionIds={cancellingSessionIds}
                 emptyMessage={
-                  selectedSession
-                    ? "No events captured for this session yet."
-                    : "Select a worker swimlane to inspect its live stream."
+                  selectedSession ? t("stream.emptySession") : t("stream.selectLane")
                 }
               />
             </section>
@@ -908,51 +985,54 @@ export default function App() {
           >
             <div className="dsn-app__help-head">
               <h2 className="dsn-app__help-title" id="dsn-app-shortcuts-title">
-                Keyboard shortcuts
+                {t("shortcuts.title")}
               </h2>
               <button
                 ref={helpCloseRef}
                 type="button"
                 className="dsn-app__help-close"
                 onClick={() => setHelpOpen(false)}
-                aria-label="Close keyboard shortcuts"
+                aria-label={t("shortcuts.closeAria")}
               >
-                Close
+                {t("shortcuts.close")}
               </button>
             </div>
             <dl className="dsn-app__shortcuts">
               <div className="dsn-app__shortcut">
                 <dt><kbd>J</kbd> / <kbd>K</kbd></dt>
-                <dd>Next / previous visible session</dd>
+                <dd>{t("shortcuts.nextPrev")}</dd>
+              </div>
+              <div className="dsn-app__shortcut">
+                <dt><kbd>←</kbd> / <kbd>→</kbd></dt>
+                <dd>{t("shortcuts.collapseExpandBatch")}</dd>
               </div>
               <div className="dsn-app__shortcut">
                 <dt><kbd>A</kbd></dt>
-                <dd>Toggle the global approval queue</dd>
+                <dd>{t("shortcuts.approval")}</dd>
               </div>
               <div className="dsn-app__shortcut">
                 <dt><kbd>F</kbd></dt>
-                <dd>Toggle focus mode</dd>
+                <dd>{t("shortcuts.focus")}</dd>
               </div>
               <div className="dsn-app__shortcut">
                 <dt><kbd>T</kbd></dt>
-                <dd>Toggle tail lock in the event stream</dd>
+                <dd>{t("shortcuts.tail")}</dd>
               </div>
               <div className="dsn-app__shortcut">
                 <dt><kbd>/</kbd></dt>
-                <dd>Focus the active search field</dd>
+                <dd>{t("shortcuts.search")}</dd>
               </div>
               <div className="dsn-app__shortcut">
                 <dt><kbd>?</kbd></dt>
-                <dd>Toggle this shortcut sheet</dd>
+                <dd>{t("shortcuts.help")}</dd>
               </div>
               <div className="dsn-app__shortcut">
                 <dt><kbd>Esc</kbd></dt>
-                <dd>Close the topmost overlay, exit focus, or blur search</dd>
+                <dd>{t("shortcuts.escape")}</dd>
               </div>
             </dl>
             <p className="dsn-app__help-note">
-              Single-key shortcuts yield to IME composition, modifier chords, and text inputs.
-              Esc keeps working everywhere so a layer can always be dismissed.
+              {t("shortcuts.imeNote")}
             </p>
           </section>
         </div>
@@ -960,7 +1040,7 @@ export default function App() {
 
       <section
         className="toast-region"
-        aria-label="Notifications"
+        aria-label={t("app.notificationsAria")}
         aria-live="polite"
         aria-relevant="additions"
       >
@@ -973,25 +1053,29 @@ export default function App() {
             role="status"
           >
             <div className="dsn-app__toast-body">
-              <strong className="dsn-app__toast-title">{toast.title}</strong>
-              {toast.message ? (
-                <span className="dsn-app__toast-message">{toast.message}</span>
+              <strong className="dsn-app__toast-title">
+                {resolve(toast.titleRef, toast.title)}
+              </strong>
+              {toast.message || toast.messageRef ? (
+                <span className="dsn-app__toast-message">
+                  {resolve(toast.messageRef, toast.message)}
+                </span>
               ) : null}
             </div>
             <button
               type="button"
               className="dsn-app__toast-close"
-              aria-label={`Dismiss notification: ${toast.title}`}
+              aria-label={t("toast.dismissAria", { title: resolve(toast.titleRef, toast.title) })}
               onClick={() => actions.dismissToast(toast.id)}
             >
-              Dismiss
+              {t("toast.dismiss")}
             </button>
           </div>
         ))}
       </section>
 
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {liveAnnouncement}
+        {resolve(liveAnnouncementRef, liveAnnouncement)}
       </p>
     </div>
   );
@@ -1012,7 +1096,7 @@ const APP_CSS = `
     overflow: hidden;
     background: var(--bg-canvas, #0B0F14);
     color: var(--text-primary, #E6EDF5);
-    font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif);
+    font-family: var(--font-sans);
   }
   .dsn-app *, .dsn-app *::before, .dsn-app *::after { box-sizing: border-box; }
 
@@ -1124,7 +1208,7 @@ const APP_CSS = `
   }
   .dsn-app__search-label {
     color: var(--text-muted, #8A9DB2);
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
   }
@@ -1218,8 +1302,8 @@ const APP_CSS = `
     font-size: var(--text-xs, 0.75rem);
   }
   .dsn-app__shortcut:last-child { border-bottom: 0; }
-  .dsn-app__shortcut dt { flex: 0 0 auto; color: var(--text-primary, #E6EDF5); font-family: var(--font-mono, ui-monospace, monospace); }
-  .dsn-app__shortcut dd { margin: 0; color: var(--text-secondary, #9FB0C4); text-align: right; }
+  .dsn-app__shortcut dt { flex: 0 0 auto; min-width: 72px; white-space: nowrap; color: var(--text-primary, #E6EDF5); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .dsn-app__shortcut dd { margin: 0; color: var(--text-secondary, #9FB0C4); font-size: var(--text-xs, 0.75rem); line-height: 1.5; text-align: right; }
   .dsn-app__shortcut kbd {
     display: inline-flex;
     align-items: center;
@@ -1231,13 +1315,13 @@ const APP_CSS = `
     border-radius: var(--radius-xs, 2px);
     background: var(--bg-surface-inset, #080C10);
     color: var(--text-secondary, #9FB0C4);
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
   }
   .dsn-app__help-note {
     margin: var(--space-3, 12px) 0 0;
     color: var(--text-muted, #8A9DB2);
-    font-size: 10px;
+    font-size: var(--text-xs, 0.75rem);
     line-height: 1.5;
   }
 
@@ -1259,7 +1343,7 @@ const APP_CSS = `
     background: transparent;
     color: var(--text-muted, #8A9DB2);
     font: inherit;
-    font-size: 9px;
+    font-size: 11px;
     cursor: pointer;
   }
   .dsn-app__toast-close:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }

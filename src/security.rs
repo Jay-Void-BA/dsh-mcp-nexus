@@ -1,12 +1,114 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use axum::extract::Request;
-use axum::http::header::{HOST, ORIGIN};
-use axum::http::StatusCode;
+use axum::extract::{Request, State};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+use crate::pool::WorkerPool;
 
 const SEC_FETCH_SITE_HEADER: &str = "sec-fetch-site";
+
+/// JSON-RPC error code returned when the optional bearer/query token is missing
+/// or wrong.
+pub const AUTH_ERROR_CODE: i64 = -32001;
+
+/// Reports the effective authentication mode without exposing the token itself.
+pub fn auth_mode(auth_token: Option<&str>) -> &'static str {
+    match auth_token {
+        Some(token) if !token.trim().is_empty() => "token",
+        _ => "loopback-only",
+    }
+}
+
+/// Extracts a single `Authorization: Bearer <token>` credential. The scheme is
+/// compared case-insensitively; duplicate Authorization headers are rejected.
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = value.to_str().ok()?.trim();
+    let (scheme, token) = text.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Extracts `?token=<token>` from a raw query string. The first `token` pair
+/// wins; empty values are ignored.
+pub fn query_token(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "token" {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Constant-time byte comparison so token validation does not leak the shared
+/// prefix length through response timing.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let max_len = left.len().max(right.len());
+    let mut diff = left.len() ^ right.len();
+    for index in 0..max_len {
+        let left_byte = left.get(index).copied().unwrap_or(0);
+        let right_byte = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(left_byte ^ right_byte);
+    }
+    diff == 0
+}
+
+pub fn token_matches(expected: &str, presented: &str) -> bool {
+    constant_time_eq(expected.as_bytes(), presented.as_bytes())
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": AUTH_ERROR_CODE, "message": "Unauthorized" },
+        })),
+    )
+        .into_response()
+}
+
+/// Optional MCP credential check. When no `auth_token` is configured the
+/// loopback-only policy is unchanged and every request passes through.
+pub async fn require_mcp_token(
+    State(pool): State<WorkerPool>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = pool.config().auth_token else {
+        return next.run(request).await;
+    };
+    let presented = bearer_token(request.headers())
+        .or_else(|| query_token(request.uri().query()));
+    match presented {
+        Some(token) if token_matches(&expected, &token) => next.run(request).await,
+        _ => unauthorized_response(),
+    }
+}
 
 pub fn validate_loopback_host(host: &str) -> Result<IpAddr, String> {
     let trimmed = host.trim();

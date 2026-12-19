@@ -20,6 +20,12 @@ import {
   type ConnectionStatus,
   type Density,
 } from "./types";
+import {
+  formatNumber,
+  formatRelativeTime,
+  useI18n,
+  type TranslationKey,
+} from "../i18n";
 
 export interface TopBarProps {
   mode: AppMode;
@@ -42,12 +48,28 @@ export interface TopBarProps {
 
 const CONNECTION_META: Record<
   ConnectionPhase,
-  { label: string; tone: string; fallback: string }
+  { key: TranslationKey; tone: string; fallback: string }
 > = {
-  connected: { label: "Connected", tone: "--signal-jade", fallback: "#34D399" },
-  reconnecting: { label: "Reconnecting", tone: "--signal-amber", fallback: "#FBBF24" },
-  catching_up: { label: "Catching up", tone: "--signal-cyan", fallback: "#38BDF8" },
-  disconnected: { label: "Disconnected", tone: "--signal-red", fallback: "#F87171" },
+  connected: {
+    key: "conn.connected",
+    tone: "--signal-jade",
+    fallback: "#34D399",
+  },
+  reconnecting: {
+    key: "conn.reconnecting",
+    tone: "--signal-amber",
+    fallback: "#FBBF24",
+  },
+  catching_up: {
+    key: "conn.catchingUp",
+    tone: "--signal-cyan",
+    fallback: "#38BDF8",
+  },
+  disconnected: {
+    key: "conn.disconnected",
+    tone: "--signal-red",
+    fallback: "#F87171",
+  },
 };
 
 function connectionPhaseOf(status: ConnectionStatus | ConnectionPhase): ConnectionPhase {
@@ -58,17 +80,10 @@ function connectionPhaseOf(status: ConnectionStatus | ConnectionPhase): Connecti
   return "disconnected";
 }
 
-function formatSeq(value: number | undefined): string {
+function formatSeq(value: number | undefined, locale: "en" | "zh-CN"): string {
   return typeof value === "number" && Number.isFinite(value)
-    ? `#${value.toLocaleString("en-US")}`
+    ? `#${formatNumber(value, locale)}`
     : "#—";
-}
-
-function formatAge(ms: number | undefined): string {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
-  if (ms < 1_000) return `${Math.round(ms)} ms ago`;
-  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)} s ago`;
-  return `${Math.round(ms / 60_000)} min ago`;
 }
 
 export function TopBar({
@@ -86,9 +101,10 @@ export function TopBar({
   connection,
   connectionInfo,
   onReconnect,
-  gatewayLabel = "DSH MCP Nexus",
+  gatewayLabel,
   className,
 }: TopBarProps) {
+  const { t, locale, setLocale } = useI18n();
   const concurrencyInputId = useId();
   const [draftConcurrency, setDraftConcurrency] = useState(String(maxConcurrency));
   const [savingConcurrency, setSavingConcurrency] = useState(false);
@@ -101,7 +117,20 @@ export function TopBar({
   const connectionPhase = connectionPhaseOf(connection);
   const statusMeta = CONNECTION_META[connectionPhase];
   const info = connectionInfo ?? {};
-  const approvalLabel = `${pendingApprovalCount} permission request${pendingApprovalCount === 1 ? "" : "s"} awaiting approval`;
+  const approvalAria = t(
+    pendingApprovalCount === 1
+      ? "topbar.approvalsAria.one"
+      : "topbar.approvalsAria.other",
+    { count: pendingApprovalCount },
+  );
+  const drainingLabel = t("topbar.drainingShort", {
+    running: runningCount,
+    max: maxConcurrency,
+  });
+  const drainingTooltip = t("topbar.drainingTooltip", {
+    max: maxConcurrency,
+    running: runningCount,
+  });
 
   const applyConcurrency = async (nextValue: number) => {
     const next = clampConcurrency(nextValue);
@@ -138,32 +167,46 @@ export function TopBar({
   const connectionDetail =
     connectionPhase === "catching_up"
       ? [
-          catchUpPercent !== undefined ? `${catchUpPercent}% replayed` : "Replaying frames",
-          formatSeq(info.latest_seq ?? info.last_event_id),
+          catchUpPercent !== undefined
+            ? t("conn.replayedPercent", { percent: catchUpPercent })
+            : t("conn.replayingFrames"),
+          formatSeq(info.latest_seq ?? info.last_event_id, locale),
         ]
           .filter(Boolean)
           .join(" · ")
       : connectionPhase === "reconnecting"
         ? [
             typeof info.retry_in_ms === "number"
-              ? `Retry in ${Math.max(0, Math.ceil(info.retry_in_ms / 1_000))}s`
-              : "Reconnecting",
-            formatSeq(info.last_event_id),
+              ? t("conn.retryIn", {
+                  sec: Math.max(0, Math.ceil(info.retry_in_ms / 1_000)),
+                })
+              : t("conn.reconnecting"),
+            formatSeq(info.last_event_id, locale),
           ]
             .filter(Boolean)
             .join(" · ")
         : connectionPhase === "disconnected"
           ? info.gap_exceeded
-            ? `Gap exceeded · snapshot required · ${formatSeq(info.last_event_id)}`
-            : `Offline · ${formatSeq(info.last_event_id)}`
-          : [formatSeq(info.latest_seq ?? info.last_event_id), formatAge(info.last_event_age_ms)]
+            ? t("conn.gapExceeded", {
+                seq: formatSeq(info.last_event_id, locale),
+              })
+            : t("conn.offline", {
+                seq: formatSeq(info.last_event_id, locale),
+              })
+          : [
+              formatSeq(info.latest_seq ?? info.last_event_id, locale),
+              typeof info.last_event_age_ms === "number" &&
+              Number.isFinite(info.last_event_age_ms)
+                ? formatRelativeTime(Math.max(0, info.last_event_age_ms), locale)
+                : "",
+            ]
               .filter(Boolean)
               .join(" · ");
 
   return (
     <header
       className={`dsn-topbar${className ? ` ${className}` : ""}`}
-      aria-label="Global console controls"
+      aria-label={t("topbar.controlsAria")}
       data-density={density}
     >
       <style>{`
@@ -172,13 +215,14 @@ export function TopBar({
           align-items: center;
           gap: var(--space-3, 12px);
           box-sizing: border-box;
+          flex: 0 0 var(--header-height, 48px);
           height: var(--header-height, 48px);
           min-height: var(--header-height, 48px);
           padding: 0 var(--space-3, 12px);
           background: var(--bg-surface, #111720);
           border-bottom: 1px solid var(--border-default, #2D3B4E);
           color: var(--text-primary, #E6EDF5);
-          font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif);
+          font-family: var(--font-sans);
           font-size: var(--text-sm, 0.8125rem);
           white-space: nowrap;
           overflow: hidden;
@@ -256,7 +300,7 @@ export function TopBar({
           border-radius: var(--radius-xs, 2px);
           background: var(--signal-amber, #FBBF24);
           color: var(--text-inverse, #080C10);
-          font-family: var(--font-mono, ui-monospace, monospace);
+          font-family: var(--font-mono);
           font-size: var(--text-xs, 0.75rem);
           font-weight: 700;
           line-height: 1.3;
@@ -300,7 +344,7 @@ export function TopBar({
           background: transparent;
           color: var(--text-primary, #E6EDF5);
           text-align: center;
-          font-family: var(--font-mono, ui-monospace, monospace);
+          font-family: var(--font-mono);
           font-variant-numeric: tabular-nums;
           -moz-appearance: textfield;
           appearance: textfield;
@@ -318,6 +362,7 @@ export function TopBar({
           color: var(--signal-amber, #FBBF24);
           font-size: var(--text-xs, 0.75rem);
           font-variant-numeric: tabular-nums;
+          white-space: nowrap;
         }
         .dsn-topbar__density { display: inline-flex; gap: 2px; flex: 0 0 auto; }
         .dsn-topbar__density button { padding: 0 7px; font-size: var(--text-xs, 0.75rem); }
@@ -332,6 +377,33 @@ export function TopBar({
           color: var(--signal-cyan-text, #7DD3FC);
         }
         .dsn-topbar__focus { display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; flex: 0 0 auto; }
+        .dsn-topbar__locale { gap: 0; padding: 1px; flex: 0 0 auto; }
+        .dsn-topbar button.dsn-topbar__locale-button {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 27px;
+          min-width: 27px;
+          height: 26px;
+          min-height: 26px;
+          padding: 0;
+          border: 0;
+          border-radius: 0;
+          font-family: var(--font-mono);
+          font-size: 11px;
+          font-weight: 600;
+          line-height: 1;
+          letter-spacing: 0;
+          font-variant-numeric: tabular-nums;
+        }
+        .dsn-topbar button.dsn-topbar__locale-button + .dsn-topbar__locale-button {
+          border-left: 1px solid var(--border-subtle, #1F2A37);
+        }
+        .dsn-topbar button.dsn-topbar__locale-button[aria-pressed="true"] {
+          background: var(--bg-surface-elevated, #17202C);
+          color: var(--signal-cyan-text, #7DD3FC);
+          box-shadow: inset 0 -1px 0 var(--signal-cyan, #38BDF8);
+        }
         .dsn-topbar__connection {
           display: inline-flex;
           align-items: center;
@@ -346,7 +418,7 @@ export function TopBar({
         .dsn-topbar__connection-label { color: var(--dsn-connection-color, #34D399); font-weight: 600; }
         .dsn-topbar__connection-detail {
           color: var(--text-muted, #8A9DB2);
-          font-family: var(--font-mono, ui-monospace, monospace);
+          font-family: var(--font-mono);
           font-size: var(--text-xs, 0.75rem);
           overflow: hidden;
           text-overflow: ellipsis;
@@ -363,7 +435,7 @@ export function TopBar({
           border: 1px solid var(--border-control, #5A718F);
           border-radius: var(--radius-xs, 2px);
           color: var(--text-muted, #8A9DB2);
-          font-family: var(--font-mono, ui-monospace, monospace);
+          font-family: var(--font-mono);
           font-size: 10px;
           line-height: 1;
           background: var(--bg-surface-inset, #080C10);
@@ -374,9 +446,11 @@ export function TopBar({
           0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
           50% { box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.16); }
         }
+        @media (max-width: 1380px) {
+          .dsn-topbar__label { display: none; }
+        }
         @media (max-width: 1279px) {
           .dsn-topbar__brand-text { display: none; }
-          .dsn-topbar__label { display: none; }
           .dsn-topbar__connection-detail { max-width: 180px; }
         }
         @media (max-width: 1023px) {
@@ -391,29 +465,31 @@ export function TopBar({
 
       <div className="dsn-topbar__brand">
         <LogoIcon size={20} aria-hidden="true" />
-        <span className="dsn-topbar__brand-text">{gatewayLabel}</span>
+        <span className="dsn-topbar__brand-text">{gatewayLabel ?? t("app.brand")}</span>
       </div>
 
-      <div className="dsn-topbar__group" role="group" aria-label="Primary view">
+      <div className="dsn-topbar__group" role="group" aria-label={t("nav.primaryAria")}>
         <button
           type="button"
           className="dsn-topbar__mode-button"
           aria-pressed={mode === "live"}
+          aria-label={t("nav.live")}
           onClick={() => onModeChange("live")}
-          title="Live Operations"
+          title={t("nav.live")}
         >
           <LiveIcon size={14} aria-hidden="true" />
-          <span>Live Operations</span>
+          <span className="dsn-topbar__mode-label">{t("nav.live")}</span>
         </button>
         <button
           type="button"
           className="dsn-topbar__mode-button"
           aria-pressed={mode === "history"}
+          aria-label={t("nav.history")}
           onClick={() => onModeChange("history")}
-          title="History & Replay"
+          title={t("nav.history")}
         >
           <HistoryIcon size={14} aria-hidden="true" />
-          <span className="dsn-topbar__mode-label">History &amp; Replay</span>
+          <span className="dsn-topbar__mode-label">{t("nav.history")}</span>
         </button>
       </div>
 
@@ -421,20 +497,21 @@ export function TopBar({
         type="button"
         className={`dsn-topbar__approval${pendingApprovalCount > 0 ? " is-alert" : ""}`}
         onClick={onOpenApprovals}
-        aria-label={`${approvalLabel}. Open approval queue. Shortcut A`}
+        aria-label={approvalAria}
       >
         <AwaitingApprovalIcon size={15} aria-hidden="true" />
         <span className="dsn-topbar__approval-count" aria-hidden="true">{pendingApprovalCount}</span>
-        <span>Approvals</span>
+        <span>{t("topbar.approvals")}</span>
         <kbd className="dsn-kbd" aria-hidden="true">A</kbd>
       </button>
 
       <div className="dsn-topbar__concurrency">
-        <label className="dsn-topbar__label" htmlFor={concurrencyInputId}>Max concurrency</label>
+        <label className="dsn-topbar__label" htmlFor={concurrencyInputId}>{t("topbar.maxConcurrency")}</label>
         <div className="dsn-topbar__stepper">
           <button
             type="button"
-            aria-label="Decrease max concurrency"
+            aria-label={t("topbar.maxConcurrencyDecreaseAria")}
+            title={t("topbar.maxConcurrencyDecreaseAria")}
             onClick={() => { void applyConcurrency(maxConcurrency - 1); }}
             disabled={maxConcurrency <= 1 || savingConcurrency}
           >
@@ -447,7 +524,8 @@ export function TopBar({
             max={32}
             step={1}
             inputMode="numeric"
-            aria-label="Max concurrency, 1 to 32"
+            aria-label={t("topbar.maxConcurrencyInputAria")}
+            title={t("topbar.maxConcurrencyInputAria")}
             value={draftConcurrency}
             onChange={(event) => setDraftConcurrency(event.target.value)}
             onBlur={commitDraft}
@@ -466,43 +544,47 @@ export function TopBar({
           />
           <button
             type="button"
-            aria-label="Increase max concurrency"
+            aria-label={t("topbar.maxConcurrencyIncreaseAria")}
+            title={t("topbar.maxConcurrencyIncreaseAria")}
             onClick={() => { void applyConcurrency(maxConcurrency + 1); }}
             disabled={maxConcurrency >= 32 || savingConcurrency}
           >
             <PlusIcon size={12} aria-hidden="true" />
           </button>
         </div>
-        {savingConcurrency ? <SpinnerIcon size={13} className="dsn-spin" aria-label="Saving concurrency" /> : null}
+        {savingConcurrency ? <SpinnerIcon size={13} className="dsn-spin" aria-label={t("topbar.concurrencySaving")} /> : null}
         {isDraining ? (
           <span
             className="dsn-topbar__draining"
             role="status"
             aria-atomic="true"
-            title={`Target max ${maxConcurrency}; ${runningCount} workers are draining naturally`}
+            aria-label={drainingTooltip}
+            title={drainingTooltip}
           >
             <WarningIcon size={12} aria-hidden="true" />
-            Draining · {runningCount} running / {maxConcurrency} target
+            {drainingLabel}
           </span>
         ) : null}
       </div>
 
-      <div className="dsn-topbar__density" role="group" aria-label="Information density">
+      <div className="dsn-topbar__density" role="group" aria-label={t("topbar.density.aria")}>
         <button
           type="button"
           aria-pressed={density === "compact"}
+          aria-label={t("topbar.density.compact")}
           onClick={() => onDensityChange("compact")}
-          title="Compact density"
+          title={t("topbar.density.compactTitle")}
         >
-          Compact
+          {t("topbar.density.compact")}
         </button>
         <button
           type="button"
           aria-pressed={density === "comfortable"}
+          aria-label={t("topbar.density.comfortable")}
           onClick={() => onDensityChange("comfortable")}
-          title="Comfortable density"
+          title={t("topbar.density.comfortableTitle")}
         >
-          Comfortable
+          {t("topbar.density.comfortable")}
         </button>
       </div>
 
@@ -510,13 +592,42 @@ export function TopBar({
         type="button"
         className="dsn-topbar__focus"
         aria-pressed={focusMode}
+        aria-label={t("topbar.focus")}
         onClick={() => onFocusModeChange(!focusMode)}
-        title="Focus mode: hide health strip and topology bar (F)"
+        title={t("topbar.focusTooltip")}
       >
         <FocusIcon size={14} aria-hidden="true" />
-        <span>Focus</span>
+        <span>{t("topbar.focus")}</span>
         <kbd className="dsn-kbd" aria-hidden="true">F</kbd>
       </button>
+
+      <div
+        className="dsn-topbar__group dsn-topbar__locale"
+        role="group"
+        aria-label={t("topbar.locale.aria")}
+        data-locale={locale}
+      >
+        <button
+          type="button"
+          className="dsn-topbar__locale-button"
+          aria-pressed={locale === "en"}
+          aria-label={t("topbar.locale.switchToEn")}
+          title={t("topbar.locale.switchToEn")}
+          onClick={() => setLocale("en")}
+        >
+          {t("topbar.locale.en")}
+        </button>
+        <button
+          type="button"
+          className="dsn-topbar__locale-button"
+          aria-pressed={locale === "zh-CN"}
+          aria-label={t("topbar.locale.switchToZh")}
+          title={t("topbar.locale.switchToZh")}
+          onClick={() => setLocale("zh-CN")}
+        >
+          {t("topbar.locale.zh")}
+        </button>
+      </div>
 
       <div className="dsn-topbar__spacer" aria-hidden="true" />
 
@@ -534,7 +645,7 @@ export function TopBar({
           aria-live="polite"
           aria-atomic="true"
         >
-          {statusMeta.label}
+          {t(statusMeta.key)}
         </span>
         <span
           className="dsn-topbar__connection-detail"
@@ -546,7 +657,7 @@ export function TopBar({
         {connectionPhase === "disconnected" && onReconnect ? (
           <button type="button" className="dsn-topbar__reconnect" onClick={onReconnect}>
             <ReconnectIcon size={12} aria-hidden="true" />
-            Reconnect
+            {t("topbar.reconnect")}
           </button>
         ) : null}
       </div>

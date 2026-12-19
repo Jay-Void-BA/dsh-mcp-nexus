@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,12 +13,23 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::GRACEFUL_SIGTERM_WAIT_MS;
-use crate::pool::sanitize_error_message;
+use crate::pool::{sanitize_error_line, sanitize_error_message};
 
 const ACP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_NATURAL_WAIT_MS: u64 = 250;
 const SHUTDOWN_POLL_INTERVAL_MS: u64 = 25;
 const STDERR_DEBUG_LINE_LIMIT: u64 = 64;
+const STDERR_TAIL_MAX_LINES: usize = 40;
+const STDERR_TAIL_MAX_CHARS: usize = 8_192;
+const STDERR_TAIL_SETTLE_MS: u64 = 250;
+
+/// Maximum time to keep the `session/prompt` request pending after sending
+/// `session/cancel`, so DSH can finish the active tool call and persist
+/// `turn_end` before the worker is shut down.
+const CANCEL_ACK_GRACE_MS: u64 = 5_000;
+/// A worker that has stopped reading stdin must not be able to block the
+/// cancellation path before the acknowledgement grace window even starts.
+const CANCEL_SEND_TIMEOUT_MS: u64 = 500;
 
 /// Configuration used to spawn one isolated DSH ACP worker process group.
 #[derive(Debug, Clone)]
@@ -35,6 +46,11 @@ pub struct AcpSpawnConfig {
 pub enum AcpError {
     #[error("failed to spawn ACP worker: {0}")]
     Spawn(String),
+    #[error("ACP worker handshake failed: {message}")]
+    SpawnWithStderr {
+        message: String,
+        stderr_tail: Option<String>,
+    },
     #[error("ACP protocol error: {0}")]
     Protocol(String),
     #[error("ACP RPC error {code}: {message}")]
@@ -49,6 +65,29 @@ pub enum AcpError {
     Closed,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl AcpError {
+    /// Stable, low-cardinality code for session diagnostics and UI grouping.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Spawn(_) | Self::SpawnWithStderr { .. } => "spawn_failed",
+            Self::Protocol(_) => "protocol_error",
+            Self::Rpc { .. } => "rpc_error",
+            Self::ProcessExited => "worker_exited",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timeout",
+            Self::Closed | Self::Io(_) => "io_error",
+        }
+    }
+
+    /// Best-effort worker stderr captured by the handshake-failure path.
+    pub fn stderr_tail(&self) -> Option<&str> {
+        match self {
+            Self::SpawnWithStderr { stderr_tail, .. } => stderr_tail.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Structured ACP session/update event consumed by the pool and the UI stream.
@@ -173,9 +212,7 @@ impl AcpEvent {
                 }
             }
             "usage_update" => {
-                let usage = lookup_value(scope, &["usage"])
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let usage = lookup_nested_usage(scope).cloned().unwrap_or_else(|| scope.clone());
                 let (context_tokens, context_limit, output_tokens) = extract_usage_counts(scope);
                 Self::UsageUpdate {
                     usage,
@@ -325,6 +362,7 @@ pub struct AcpWorker {
     next_request_id: AtomicU64,
     event_sink: Arc<Mutex<Option<mpsc::UnboundedSender<AcpIncoming>>>>,
     turn_accumulator: Arc<Mutex<TurnAccumulator>>,
+    stderr_buf: Arc<Mutex<VecDeque<String>>>,
     exit_tx: watch::Sender<bool>,
     shutdown_lock: tokio::sync::Mutex<()>,
     shutdown_complete: AtomicBool,
@@ -372,6 +410,7 @@ impl AcpWorker {
         let pending_requests = Arc::new(Mutex::new(HashMap::new()));
         let event_sink = Arc::new(Mutex::new(None));
         let turn_accumulator = Arc::new(Mutex::new(TurnAccumulator::default()));
+        let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
         let (exit_tx, _exit_rx) = watch::channel(false);
 
         tokio::spawn(read_stdout(
@@ -382,7 +421,7 @@ impl AcpWorker {
             exit_tx.clone(),
             pid,
         ));
-        tokio::spawn(read_stderr(stderr, pid));
+        tokio::spawn(read_stderr(stderr, pid, stderr_buf.clone()));
 
         let mut worker = Self {
             child: tokio::sync::Mutex::new(child),
@@ -391,6 +430,7 @@ impl AcpWorker {
             next_request_id: AtomicU64::new(1),
             event_sink,
             turn_accumulator,
+            stderr_buf,
             exit_tx,
             shutdown_lock: tokio::sync::Mutex::new(()),
             shutdown_complete: AtomicBool::new(false),
@@ -405,14 +445,19 @@ impl AcpWorker {
                 Ok(worker)
             }
             Err(err) => {
+                let stderr_tail = worker.wait_for_stderr_tail().await;
                 let safe_error = sanitize_error_message(&err.to_string());
                 tracing::warn!(
                     worker_pid = ?worker.pid,
                     error = %safe_error,
+                    stderr_tail = ?stderr_tail.as_deref(),
                     "acp worker handshake failed"
                 );
                 let _ = worker.shutdown().await;
-                Err(err)
+                Err(AcpError::SpawnWithStderr {
+                    message: err.to_string(),
+                    stderr_tail,
+                })
             }
         }
     }
@@ -427,6 +472,27 @@ impl AcpWorker {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    /// Sanitized tail of the worker's recent stderr output, if any.
+    pub fn stderr_tail(&self) -> Option<String> {
+        stderr_tail_from_buffer(&self.stderr_buf)
+    }
+
+    pub(crate) async fn wait_for_stderr_tail(&self) -> Option<String> {
+        if let Some(tail) = self.stderr_tail() {
+            return Some(tail);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(STDERR_TAIL_SETTLE_MS);
+        loop {
+            if let Some(tail) = self.stderr_tail() {
+                return Some(tail);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub fn is_exited(&self) -> bool {
@@ -608,7 +674,11 @@ impl AcpWorker {
             *accumulator = TurnAccumulator::default();
         }
         if *cancel_rx.borrow() {
-            let _ = self.send_cancel(acp_session_id).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(CANCEL_SEND_TIMEOUT_MS),
+                self.send_cancel(acp_session_id),
+            )
+            .await;
             return Err(AcpError::Cancelled);
         }
 
@@ -627,9 +697,16 @@ impl AcpWorker {
         let mut exit_rx = self.exit_tx.subscribe();
 
         if *cancel_rx.borrow() {
-            self.remove_pending(request_id);
-            let _ = self.send_cancel(acp_session_id).await;
-            return Err(AcpError::Cancelled);
+            return self
+                .await_cancel_ack(
+                    acp_session_id,
+                    turn_id,
+                    request_id,
+                    &mut response_rx,
+                    &mut exit_rx,
+                    false,
+                )
+                .await;
         }
         if *exit_rx.borrow() {
             self.remove_pending(request_id);
@@ -640,22 +717,48 @@ impl AcpWorker {
             biased;
             response = &mut response_rx => {
                 match response {
-                    Ok(Ok(result)) => self.finish_prompt_result(result),
+                    Ok(Ok(result)) => {
+                        let stop_reason = extract_stop_reason(&result);
+                        if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
+                            tracing::info!(
+                                session_id = %acp_session_id,
+                                turn_id = %turn_id,
+                                worker_pid = ?self.pid,
+                                request_id,
+                                stop_reason = ?stop_reason,
+                                graceful_ack = true,
+                                "acp prompt ended cancelled by worker"
+                            );
+                        }
+                        self.finish_prompt_result(result)
+                    }
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(AcpError::ProcessExited),
                 }
             }
             _ = &mut timeout_sleep => {
                 tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
-                self.remove_pending(request_id);
-                let _ = self.send_cancel(acp_session_id).await;
-                Err(AcpError::TimedOut)
+                self.await_cancel_ack(
+                    acp_session_id,
+                    turn_id,
+                    request_id,
+                    &mut response_rx,
+                    &mut exit_rx,
+                    true,
+                )
+                .await
             }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
-                self.remove_pending(request_id);
-                let _ = self.send_cancel(acp_session_id).await;
-                Err(AcpError::Cancelled)
+                self.await_cancel_ack(
+                    acp_session_id,
+                    turn_id,
+                    request_id,
+                    &mut response_rx,
+                    &mut exit_rx,
+                    false,
+                )
+                .await
             }
             _ = wait_for_exit(&mut exit_rx) => {
                 self.remove_pending(request_id);
@@ -664,12 +767,117 @@ impl AcpWorker {
         }
     }
 
+    /// Sends `session/cancel` and keeps the prompt request pending until DSH
+    /// acknowledges the cancellation (normally `stopReason: "cancelled"`) or
+    /// exits, bounded by [`CANCEL_ACK_GRACE_MS`]. Keeping the request pending is
+    /// what gives the worker time to finish its active tool call and persist
+    /// `turn_end`; only the grace-expired and process-exit paths drop it.
+    async fn await_cancel_ack(
+        &self,
+        acp_session_id: &str,
+        turn_id: &str,
+        request_id: u64,
+        response_rx: &mut oneshot::Receiver<Result<Value, AcpError>>,
+        exit_rx: &mut watch::Receiver<bool>,
+        timed_out: bool,
+    ) -> Result<AcpTurnResult, AcpError> {
+        let cancel_kind = if timed_out { "timeout" } else { "cancelled" };
+        match tokio::time::timeout(
+            Duration::from_millis(CANCEL_SEND_TIMEOUT_MS),
+            self.send_cancel(acp_session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let safe_error = sanitize_error_message(&err.to_string());
+                tracing::warn!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    cancel_kind,
+                    error = %safe_error,
+                    "failed to send session/cancel; waiting for worker acknowledgement anyway"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    cancel_kind,
+                    timeout_ms = CANCEL_SEND_TIMEOUT_MS,
+                    "timed out sending session/cancel; waiting for worker acknowledgement anyway"
+                );
+            }
+        }
+
+        match wait_for_cancel_ack(response_rx, exit_rx, CANCEL_ACK_GRACE_MS).await {
+            CancelAck::Response(Ok(result)) => {
+                let stop_reason = extract_stop_reason(&result);
+                tracing::info!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    cancel_kind,
+                    stop_reason = ?stop_reason,
+                    graceful_ack = true,
+                    "acp prompt cancel acknowledged; worker can persist turn_end"
+                );
+                Err(cancelled_error(timed_out))
+            }
+            CancelAck::Response(Err(err)) => {
+                self.remove_pending(request_id);
+                let safe_error = sanitize_error_message(&err.to_string());
+                tracing::warn!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    cancel_kind,
+                    graceful_ack = true,
+                    rpc_error = %safe_error,
+                    "acp prompt cancel was answered with an rpc error"
+                );
+                Err(cancelled_error(timed_out))
+            }
+            CancelAck::Exited => {
+                self.remove_pending(request_id);
+                tracing::warn!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    cancel_kind,
+                    graceful_ack = false,
+                    ack_failure = "worker_exited",
+                    "acp worker exited before acknowledging cancellation"
+                );
+                Err(cancelled_error(timed_out))
+            }
+            CancelAck::GraceExpired => {
+                self.remove_pending(request_id);
+                tracing::warn!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    cancel_kind,
+                    graceful_ack = false,
+                    ack_failure = "grace_expired",
+                    grace_ms = CANCEL_ACK_GRACE_MS,
+                    "acp worker did not acknowledge cancellation within grace window"
+                );
+                Err(cancelled_error(timed_out))
+            }
+        }
+    }
+
     fn finish_prompt_result(&self, result: Value) -> Result<AcpTurnResult, AcpError> {
-        let stop_reason = result
-            .get("stopReason")
-            .or_else(|| result.get("stop_reason"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let stop_reason = extract_stop_reason(&result);
         if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
             return Err(AcpError::Cancelled);
         }
@@ -718,9 +926,11 @@ impl AcpWorker {
         }
 
         if !self.session_id.is_empty() {
-            let _ = self
-                .send_notification("session/close", json!({"sessionId": self.session_id}))
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(CANCEL_SEND_TIMEOUT_MS),
+                self.send_notification("session/close", json!({"sessionId": self.session_id})),
+            )
+            .await;
         }
         {
             let mut stdin_guard = self.stdin.lock().await;
@@ -920,6 +1130,14 @@ fn lookup_tool_string(scope: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+fn extract_stop_reason(result: &Value) -> Option<String> {
+    result
+        .get("stopReason")
+        .or_else(|| result.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn parse_tool_call(scope: &Value) -> (String, String, String, Value, Option<Value>) {
     let tool_call_id = lookup_tool_string(
         scope,
@@ -936,8 +1154,174 @@ fn parse_tool_call(scope: &Value) -> (String, String, String, Value, Option<Valu
     )
     .cloned()
     .unwrap_or(Value::Null);
-    let result = lookup_tool_value(scope, &["result", "output"]).cloned();
+    let result = parse_tool_result(
+        scope,
+        &[
+            "result",
+            "output",
+            "rawOutput",
+            "raw_output",
+            "content",
+            "response",
+        ],
+    );
     (tool_call_id, tool_name, tool_status, args, result)
+}
+
+/// Finds the first non-empty, readable tool result. Each candidate is normalized
+/// before deciding it is usable, so an empty `content` placeholder cannot mask a
+/// later populated `response`/`rawOutput` field.
+fn parse_tool_result(scope: &Value, keys: &[&str]) -> Option<Value> {
+    for nested_key in ["toolCall", "tool_call"] {
+        if let Some(nested) = scope.get(nested_key) {
+            if let Some(value) = normalized_tool_result_in_scope(nested, keys) {
+                return Some(value);
+            }
+        }
+    }
+    normalized_tool_result_in_scope(scope, keys)
+}
+
+fn normalized_tool_result_in_scope(scope: &Value, keys: &[&str]) -> Option<Value> {
+    let object = scope.as_object()?;
+    for key in keys {
+        let Some(value) = object.get(*key) else {
+            continue;
+        };
+        if !is_meaningful_value(value) {
+            continue;
+        }
+        if let Some(normalized) = normalize_tool_result(value) {
+            if is_meaningful_value(&normalized) {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
+fn is_meaningful_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty() && items.iter().any(is_meaningful_value),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+enum ContentText {
+    Pure(String),
+    Empty,
+    Structured,
+}
+
+fn normalize_tool_result(value: &Value) -> Option<Value> {
+    match classify_content_text(value) {
+        ContentText::Pure(text) => Some(Value::String(text)),
+        ContentText::Empty => None,
+        ContentText::Structured => Some(value.clone()),
+    }
+}
+
+/// Classifies an ACP content block. Pure text blocks (including nested
+/// `{"type":"content","content":{"type":"text",...}}` wrappers) are merged into
+/// one newline-separated string, while diff/resource/unknown blocks stay
+/// structured so the UI can still render paths and before/after text.
+fn classify_content_text(value: &Value) -> ContentText {
+    match value {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                ContentText::Empty
+            } else {
+                ContentText::Pure(text.clone())
+            }
+        }
+        Value::Array(items) => classify_content_array(items),
+        Value::Object(map) => classify_content_object(map),
+        Value::Null => ContentText::Empty,
+        Value::Bool(_) | Value::Number(_) => ContentText::Structured,
+    }
+}
+
+fn classify_content_array(items: &[Value]) -> ContentText {
+    if items.is_empty() {
+        return ContentText::Empty;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for item in items {
+        match classify_content_text(item) {
+            ContentText::Pure(text) => {
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            ContentText::Empty => {}
+            ContentText::Structured => return ContentText::Structured,
+        }
+    }
+    if parts.is_empty() {
+        ContentText::Empty
+    } else {
+        ContentText::Pure(parts.join("\n"))
+    }
+}
+
+fn classify_content_object(map: &Map<String, Value>) -> ContentText {
+    if let Some(kind) = map.get("type").and_then(Value::as_str) {
+        return match kind.trim() {
+            "text" => map
+                .get("text")
+                .or_else(|| map.get("content"))
+                .map(classify_text_payload)
+                .unwrap_or(ContentText::Empty),
+            "content" => map
+                .get("content")
+                .map(classify_content_text)
+                .unwrap_or(ContentText::Empty),
+            _ => ContentText::Structured,
+        };
+    }
+
+    // A bare wrapper is only flattened when it carries nothing but text. Any
+    // extra metadata (`path`, `oldText`, `newText`, `truncated`, ...) means the
+    // caller should keep the structured value instead of losing those fields.
+    let plain_text_container = map
+        .keys()
+        .all(|key| matches!(key.as_str(), "text" | "content" | "annotations" | "_meta"));
+    if !plain_text_container {
+        return ContentText::Structured;
+    }
+
+    if let Some(content) = map.get("content") {
+        match classify_content_text(content) {
+            ContentText::Structured => return ContentText::Structured,
+            ContentText::Pure(text) => return ContentText::Pure(text),
+            ContentText::Empty => {}
+        }
+    }
+    if let Some(text) = map.get("text") {
+        return classify_text_payload(text);
+    }
+    if map.is_empty() {
+        ContentText::Empty
+    } else {
+        ContentText::Structured
+    }
+}
+
+fn classify_text_payload(value: &Value) -> ContentText {
+    match value {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                ContentText::Empty
+            } else {
+                ContentText::Pure(text.clone())
+            }
+        }
+        Value::Array(items) => classify_content_array(items),
+        other => classify_content_text(other),
+    }
 }
 
 fn extract_text(value: Option<&Value>) -> Option<String> {
@@ -990,81 +1374,75 @@ fn lookup_u64(scope: &Value, keys: &[&str]) -> Option<u64> {
     lookup_value(scope, keys).and_then(value_to_u64)
 }
 
+fn lookup_nested_usage(scope: &Value) -> Option<&Value> {
+    let object = scope.as_object()?;
+    for key in ["usage", "tokenUsage", "token_usage", "tokens"] {
+        if let Some(value) = object.get(key) {
+            if value.is_object() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 fn extract_usage_counts(scope: &Value) -> (u64, u64, u64) {
-    let usage = lookup_value(scope, &["usage"]).filter(|value| value.is_object());
-    let source = usage.unwrap_or(scope);
-    let context_tokens = lookup_u64(
-        source,
+    let nested = lookup_nested_usage(scope);
+    let context_tokens = lookup_usage_u64(
+        nested,
+        scope,
         &[
+            "used",
+            "usedTokens",
+            "used_tokens",
             "contextTokens",
             "context_tokens",
             "inputTokens",
             "input_tokens",
+            "promptTokens",
+            "prompt_tokens",
             "totalTokens",
             "total_tokens",
         ],
-    )
-    .or_else(|| {
-        lookup_u64(
-            scope,
-            &[
-                "contextTokens",
-                "context_tokens",
-                "inputTokens",
-                "input_tokens",
-                "totalTokens",
-                "total_tokens",
-            ],
-        )
-    })
-    .unwrap_or(0);
-    let context_limit = lookup_u64(
-        source,
+    );
+    let context_limit = lookup_usage_u64(
+        nested,
+        scope,
         &[
+            "size",
+            "contextSize",
+            "context_size",
             "contextLimit",
             "context_limit",
             "maxTokens",
             "max_tokens",
             "contextWindow",
             "context_window",
+            "windowSize",
+            "window_size",
+            "limit",
         ],
-    )
-    .or_else(|| {
-        lookup_u64(
-            scope,
-            &[
-                "contextLimit",
-                "context_limit",
-                "maxTokens",
-                "max_tokens",
-                "contextWindow",
-                "context_window",
-            ],
-        )
-    })
-    .unwrap_or(0);
-    let output_tokens = lookup_u64(
-        source,
+    );
+    let output_tokens = lookup_usage_u64(
+        nested,
+        scope,
         &[
             "outputTokens",
             "output_tokens",
             "completionTokens",
             "completion_tokens",
+            "generatedTokens",
+            "generated_tokens",
         ],
-    )
-    .or_else(|| {
-        lookup_u64(
-            scope,
-            &[
-                "outputTokens",
-                "output_tokens",
-                "completionTokens",
-                "completion_tokens",
-            ],
-        )
-    })
-    .unwrap_or(0);
+    );
     (context_tokens, context_limit, output_tokens)
+}
+
+fn lookup_usage_u64(nested: Option<&Value>, scope: &Value, keys: &[&str]) -> u64 {
+    nested
+        .and_then(|usage| lookup_u64(usage, keys))
+        .or_else(|| lookup_u64(scope, keys))
+        .unwrap_or(0)
 }
 
 fn json_id_to_u64(value: &Value) -> Option<u64> {
@@ -1263,7 +1641,11 @@ async fn read_stdout(
     fail_pending(&pending_requests);
 }
 
-async fn read_stderr(stderr: ChildStderr, worker_pid: Option<u32>) {
+async fn read_stderr(
+    stderr: ChildStderr,
+    worker_pid: Option<u32>,
+    stderr_buf: Arc<Mutex<VecDeque<String>>>,
+) {
     let mut reader = BufReader::new(stderr);
     let mut line = String::new();
     let mut line_count: u64 = 0;
@@ -1279,6 +1661,10 @@ async fn read_stderr(stderr: ChildStderr, worker_pid: Option<u32>) {
                         "acp worker stderr line content suppressed"
                     );
                 }
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    append_stderr_line(&stderr_buf, trimmed);
+                }
                 line.clear();
             }
             Err(_) => break,
@@ -1290,6 +1676,91 @@ async fn read_stderr(stderr: ChildStderr, worker_pid: Option<u32>) {
             suppressed_lines = line_count - STDERR_DEBUG_LINE_LIMIT,
             "acp worker emitted additional stderr lines"
         );
+    }
+}
+
+fn append_stderr_line(buffer: &Mutex<VecDeque<String>>, raw: &str) {
+    let sanitized = sanitize_error_line(raw.trim_end());
+    if sanitized.trim().is_empty() {
+        return;
+    }
+    let mut lines = lock_unpoison(buffer);
+    lines.push_back(tail_chars(&sanitized, STDERR_TAIL_MAX_CHARS));
+    while lines.len() > STDERR_TAIL_MAX_LINES {
+        lines.pop_front();
+    }
+    while stderr_lines_chars(&lines) > STDERR_TAIL_MAX_CHARS {
+        if lines.len() > 1 {
+            lines.pop_front();
+            continue;
+        }
+        if let Some(line) = lines.front_mut() {
+            *line = tail_chars(line, STDERR_TAIL_MAX_CHARS);
+        }
+        break;
+    }
+}
+
+fn stderr_lines_chars(lines: &VecDeque<String>) -> usize {
+    let chars: usize = lines.iter().map(|line| line.chars().count()).sum();
+    chars.saturating_add(lines.len().saturating_sub(1))
+}
+
+fn stderr_tail_from_buffer(buffer: &Mutex<VecDeque<String>>) -> Option<String> {
+    let lines = lock_unpoison(buffer);
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.iter().cloned().collect::<Vec<_>>().join("\n");
+    let tail = tail_chars(&joined, STDERR_TAIL_MAX_CHARS);
+    if tail.trim().is_empty() {
+        None
+    } else {
+        Some(tail)
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    chars[chars.len() - max_chars..].iter().collect()
+}
+
+#[derive(Debug)]
+enum CancelAck {
+    Response(Result<Value, AcpError>),
+    Exited,
+    GraceExpired,
+}
+
+/// Waits for the worker to answer a cancelled `session/prompt` request. The
+/// response future is polled before the exit watch so a graceful `turn_end`
+/// acknowledgement wins a tie against process teardown.
+async fn wait_for_cancel_ack(
+    response_rx: &mut oneshot::Receiver<Result<Value, AcpError>>,
+    exit_rx: &mut watch::Receiver<bool>,
+    grace_ms: u64,
+) -> CancelAck {
+    let grace = tokio::time::sleep(Duration::from_millis(grace_ms));
+    tokio::pin!(grace);
+    tokio::select! {
+        biased;
+        response = &mut *response_rx => match response {
+            Ok(result) => CancelAck::Response(result),
+            Err(_) => CancelAck::Exited,
+        },
+        _ = wait_for_exit(exit_rx) => CancelAck::Exited,
+        _ = &mut grace => CancelAck::GraceExpired,
+    }
+}
+
+fn cancelled_error(timed_out: bool) -> AcpError {
+    if timed_out {
+        AcpError::TimedOut
+    } else {
+        AcpError::Cancelled
     }
 }
 
@@ -1327,5 +1798,542 @@ fn signal_process_group(pid: u32, signal: i32) {
         if raw_pid > 0 {
             let _ = unsafe { libc::kill(-raw_pid, signal) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool_result(scope: &Value) -> Option<Value> {
+        parse_tool_call(scope).4
+    }
+
+    #[test]
+    fn parse_tool_call_reads_raw_output_and_response_aliases() {
+        let raw_output = json!({
+            "toolCallId": "call-1",
+            "toolName": "read",
+            "rawOutput": "raw output text",
+        });
+        assert_eq!(tool_result(&raw_output), Some(json!("raw output text")));
+
+        let raw_output_snake = json!({
+            "toolCallId": "call-2",
+            "toolName": "read",
+            "raw_output": "snake output text",
+        });
+        assert_eq!(tool_result(&raw_output_snake), Some(json!("snake output text")));
+
+        let response = json!({
+            "toolCallId": "call-3",
+            "toolName": "read",
+            "response": "response text",
+        });
+        assert_eq!(tool_result(&response), Some(json!("response text")));
+    }
+
+    #[test]
+    fn parse_tool_call_merges_text_content_blocks() {
+        let scope = json!({
+            "toolCallId": "call-4",
+            "toolName": "read",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "first line"}
+                },
+                {"type": "text", "text": "second line"}
+            ],
+        });
+        assert_eq!(tool_result(&scope), Some(json!("first line\nsecond line")));
+    }
+
+    #[test]
+    fn parse_tool_call_preserves_structured_content() {
+        let diff = json!([{
+            "type": "diff",
+            "path": "src/main.rs",
+            "oldText": "old",
+            "newText": "new",
+        }]);
+        let scope = json!({
+            "toolCallId": "call-5",
+            "toolName": "edit_file",
+            "content": diff.clone(),
+        });
+        assert_eq!(tool_result(&scope), Some(diff));
+
+        let structured = json!({
+            "path": "src/lib.rs",
+            "oldText": "before",
+            "newText": "after",
+        });
+        let object_scope = json!({
+            "toolCallId": "call-6",
+            "toolName": "edit_file",
+            "rawOutput": structured.clone(),
+        });
+        assert_eq!(tool_result(&object_scope), Some(structured));
+
+        let mixed = json!({
+            "content": [{"type": "text", "text": "preview"}],
+            "path": "src/lib.rs",
+        });
+        let mixed_scope = json!({
+            "toolCallId": "call-6b",
+            "toolName": "edit_file",
+            "rawOutput": mixed.clone(),
+        });
+        assert_eq!(tool_result(&mixed_scope), Some(mixed));
+    }
+
+    #[test]
+    fn parse_tool_call_skips_empty_output_placeholders() {
+        let scope = json!({
+            "toolCallId": "call-7",
+            "toolName": "read",
+            "result": "",
+            "output": [],
+            "rawOutput": {},
+            "content": "   ",
+            "response": "fallback output",
+        });
+        assert_eq!(tool_result(&scope), Some(json!("fallback output")));
+
+        let empty_text_block = json!({
+            "toolCallId": "call-8",
+            "toolName": "read",
+            "content": [{"type": "text", "text": ""}],
+            "response": "later output",
+        });
+        assert_eq!(tool_result(&empty_text_block), Some(json!("later output")));
+    }
+
+    #[test]
+    fn parse_tool_call_reads_nested_tool_call_payloads() {
+        let scope = json!({
+            "tool_call": {
+                "toolCallId": "call-9",
+                "toolName": "read",
+                "rawOutput": "nested output",
+            },
+        });
+        assert_eq!(tool_result(&scope), Some(json!("nested output")));
+
+        let wrapped = json!({
+            "content": {"type": "text", "text": "wrapped text"},
+        });
+        assert_eq!(tool_result(&wrapped), Some(json!("wrapped text")));
+    }
+
+    #[test]
+    fn tool_call_payloads_serialize_missing_results_as_null() {
+        let call = AcpEvent::from_params(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-null-call",
+            "toolName": "read",
+        }));
+        assert!(matches!(
+            call.to_payload("turn-null").get("result"),
+            Some(Value::Null)
+        ));
+
+        let update = AcpEvent::from_params(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-null-update",
+            "status": "completed",
+        }));
+        assert!(matches!(
+            update.to_payload("turn-null").get("result"),
+            Some(Value::Null)
+        ));
+    }
+
+    #[test]
+    fn extract_usage_counts_reads_used_and_size() {
+        let scope = json!({
+            "sessionUpdate": "usage_update",
+            "used": 1_234,
+            "size": 200_000,
+        });
+        assert_eq!(extract_usage_counts(&scope), (1_234, 200_000, 0));
+    }
+
+    #[test]
+    fn extract_usage_counts_reads_context_and_prompt_token_aliases() {
+        let context_size = json!({
+            "contextSize": 100_000,
+            "promptTokens": 321,
+            "completionTokens": 45,
+        });
+        assert_eq!(extract_usage_counts(&context_size), (321, 100_000, 45));
+
+        let snake = json!({
+            "input_tokens": 12,
+            "output_tokens": 34,
+            "context_limit": 56,
+        });
+        assert_eq!(extract_usage_counts(&snake), (12, 56, 34));
+    }
+
+    #[test]
+    fn extract_usage_counts_prefers_nested_usage_objects() {
+        let token_usage = json!({
+            "used": 7,
+            "size": 70,
+            "completionTokens": 9,
+        });
+        assert_eq!(
+            extract_usage_counts(&json!({
+                "sessionUpdate": "usage_update",
+                "tokenUsage": token_usage,
+            })),
+            (7, 70, 9)
+        );
+
+        let tokens = json!({
+            "input_tokens": 11,
+            "context_limit": 22,
+            "output_tokens": 33,
+        });
+        assert_eq!(extract_usage_counts(&json!({"tokens": tokens})), (11, 22, 33));
+
+        assert_eq!(
+            extract_usage_counts(&json!({
+                "used": 1,
+                "size": 2,
+                "usage": {"used": 3, "size": 4, "outputTokens": 5},
+            })),
+            (3, 4, 5)
+        );
+    }
+
+    #[test]
+    fn usage_update_keeps_raw_scope_when_no_nested_usage_exists() {
+        let params = json!({
+            "sessionUpdate": "usage_update",
+            "used": 42,
+            "size": 4_200,
+            "output_tokens": 7,
+        });
+        match AcpEvent::from_params(&params) {
+            AcpEvent::UsageUpdate {
+                usage,
+                context_tokens,
+                context_limit,
+                output_tokens,
+            } => {
+                assert_eq!(usage, params);
+                assert_eq!(context_tokens, 42);
+                assert_eq!(context_limit, 4_200);
+                assert_eq!(output_tokens, 7);
+            }
+            other => panic!("expected usage_update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn usage_update_uses_nested_usage_as_raw_payload() {
+        let nested = json!({"used": 3, "size": 30, "outputTokens": 4});
+        let params = json!({
+            "sessionUpdate": "usage_update",
+            "used": 1,
+            "size": 10,
+            "usage": nested.clone(),
+        });
+        match AcpEvent::from_params(&params) {
+            AcpEvent::UsageUpdate {
+                usage,
+                context_tokens,
+                context_limit,
+                output_tokens,
+            } => {
+                assert_eq!(usage, nested);
+                assert_eq!(context_tokens, 3);
+                assert_eq!(context_limit, 30);
+                assert_eq!(output_tokens, 4);
+            }
+            other => panic!("expected usage_update, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_ack_waits_for_worker_response() {
+        let (response_tx, mut response_rx) = oneshot::channel();
+        let (_exit_tx, mut exit_rx) = watch::channel(false);
+        let responder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = response_tx.send(Ok(json!({"stopReason": "cancelled"})));
+        });
+
+        let started = tokio::time::Instant::now();
+        let ack = wait_for_cancel_ack(&mut response_rx, &mut exit_rx, 500).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "ack gate returned before the worker response arrived"
+        );
+        match ack {
+            CancelAck::Response(Ok(result)) => assert_eq!(
+                extract_stop_reason(&result).as_deref(),
+                Some("cancelled")
+            ),
+            other => panic!("expected a cancel acknowledgement, got {other:?}"),
+        }
+        responder.await.expect("join responder task");
+    }
+
+    #[tokio::test]
+    async fn cancel_ack_reports_exit_and_grace_expiry() {
+        let (_response_tx, mut response_rx) = oneshot::channel();
+        let (exit_tx, mut exit_rx) = watch::channel(false);
+        let _ = exit_tx.send_replace(true);
+        assert!(matches!(
+            wait_for_cancel_ack(&mut response_rx, &mut exit_rx, 500).await,
+            CancelAck::Exited
+        ));
+
+        let (_pending_tx, mut pending_rx) = oneshot::channel();
+        let (_exit_tx, mut exit_rx) = watch::channel(false);
+        assert!(matches!(
+            wait_for_cancel_ack(&mut pending_rx, &mut exit_rx, 80).await,
+            CancelAck::GraceExpired
+        ));
+    }
+
+    #[cfg(unix)]
+    const MOCK_CANCEL_WORKER: &str = r#"#!/usr/bin/env python3
+import json
+import sys
+import time
+
+SESSION_ID = "mock-cancel-session"
+prompt_id = None
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+for raw_line in sys.stdin:
+    try:
+        message = json.loads(raw_line)
+    except ValueError:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "result": {
+                "protocolVersion": 1,
+                "capabilities": {},
+                "agentInfo": {"name": "mock-cancel", "version": "1.0"},
+            },
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "result": {"sessionId": SESSION_ID},
+        })
+    elif method == "session/prompt":
+        prompt_id = message.get("id")
+    elif method == "session/cancel":
+        time.sleep(0.15)
+        if prompt_id is not None:
+            send({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": {"stopReason": "cancelled"},
+            })
+            prompt_id = None
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_prompt_waits_for_cancelled_stop_reason_ack() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let script = dir.path().join("mock_cancel_worker.py");
+        std::fs::write(&script, MOCK_CANCEL_WORKER).expect("write mock worker");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("read mock worker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions)
+            .expect("make mock worker executable");
+
+        let config = AcpSpawnConfig {
+            dsh_bin: script.to_string_lossy().into_owned(),
+            cwd: dir.path().to_path_buf(),
+            overlay_path: None,
+            session_id: None,
+            provider: None,
+            model: None,
+        };
+        let worker = AcpWorker::spawn(config).await.expect("spawn mock worker");
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let prompt = worker.run_prompt(
+            worker.acp_session_id(),
+            "hello",
+            "turn-cancel-ack",
+            cancel_rx,
+            Duration::from_secs(5),
+            event_tx,
+        );
+        tokio::pin!(prompt);
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            result = &mut prompt => {
+                panic!("run_prompt returned before cancellation: {result:?}");
+            }
+        }
+
+        let cancel_started = tokio::time::Instant::now();
+        let _ = cancel_tx.send_replace(true);
+        let result = tokio::time::timeout(Duration::from_secs(3), prompt)
+            .await
+            .expect("cancelled prompt did not finish");
+        assert!(
+            matches!(&result, Err(AcpError::Cancelled)),
+            "expected cancellation, got {result:?}"
+        );
+        assert!(
+            cancel_started.elapsed() >= Duration::from_millis(100),
+            "run_prompt returned before the worker acknowledged session/cancel"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker.shutdown()).await;
+    }
+
+    #[test]
+    fn acp_error_codes_are_stable_and_low_cardinality() {
+        assert_eq!(AcpError::Spawn("x".to_string()).error_code(), "spawn_failed");
+        assert_eq!(
+            AcpError::Protocol("x".to_string()).error_code(),
+            "protocol_error"
+        );
+        assert_eq!(
+            AcpError::Rpc {
+                code: -32_000,
+                message: "x".to_string(),
+            }
+            .error_code(),
+            "rpc_error"
+        );
+        assert_eq!(AcpError::ProcessExited.error_code(), "worker_exited");
+        assert_eq!(AcpError::Cancelled.error_code(), "cancelled");
+        assert_eq!(AcpError::TimedOut.error_code(), "timeout");
+        assert_eq!(AcpError::Closed.error_code(), "io_error");
+        assert_eq!(
+            AcpError::Io(std::io::Error::other("x")).error_code(),
+            "io_error"
+        );
+    }
+
+    #[test]
+    fn stderr_buffer_sanitizes_trims_and_bounds_lines() {
+        let buffer = Mutex::new(VecDeque::new());
+        append_stderr_line(&buffer, "worker failed");
+        append_stderr_line(&buffer, "api_key=supersecret");
+        append_stderr_line(&buffer, "Authorization: Bearer abc123");
+        append_stderr_line(&buffer, "fetch https://user:pass@example.test/x");
+
+        let tail = stderr_tail_from_buffer(&buffer).expect("stderr tail");
+        assert!(tail.contains("worker failed"));
+        assert!(tail.contains("api_key=[redacted]"));
+        assert!(!tail.contains("supersecret"));
+        assert!(!tail.contains("abc123"));
+        assert!(!tail.contains("user:pass"));
+
+        for index in 0..60 {
+            append_stderr_line(&buffer, &format!("line {index}"));
+        }
+        assert_eq!(
+            lock_unpoison(&buffer).len(),
+            STDERR_TAIL_MAX_LINES,
+            "ring buffer must evict the oldest lines"
+        );
+        append_stderr_line(&buffer, &"y".repeat(STDERR_TAIL_MAX_CHARS + 100));
+        let bounded = stderr_tail_from_buffer(&buffer).expect("bounded stderr tail");
+        assert!(bounded.chars().count() <= STDERR_TAIL_MAX_CHARS);
+    }
+
+    #[cfg(unix)]
+    const MOCK_STDERR_WORKER: &str = r#"#!/usr/bin/env python3
+import json
+import sys
+
+sys.stderr.write("worker failure: api_key=supersecret\n")
+sys.stderr.write("Authorization: Bearer abc123\n")
+sys.stderr.write("target=https://user:pass@example.test/x\n")
+sys.stderr.flush()
+
+for raw_line in sys.stdin:
+    try:
+        message = json.loads(raw_line)
+    except ValueError:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "result": {"protocolVersion": 1, "capabilities": {}},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "result": {"sessionId": "stderr-capture-session"},
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_worker_exposes_sanitized_stderr_tail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let script = dir.path().join("mock_stderr_worker.py");
+        std::fs::write(&script, MOCK_STDERR_WORKER).expect("write mock worker");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("read mock worker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions)
+            .expect("make mock worker executable");
+
+        let config = AcpSpawnConfig {
+            dsh_bin: script.to_string_lossy().into_owned(),
+            cwd: dir.path().to_path_buf(),
+            overlay_path: None,
+            session_id: None,
+            provider: None,
+            model: None,
+        };
+        let worker = AcpWorker::spawn(config).await.expect("spawn mock worker");
+        let mut tail = None;
+        for _ in 0..100 {
+            tail = worker.stderr_tail();
+            if tail.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let tail = tail.expect("worker stderr tail");
+        assert!(tail.contains("worker failure"));
+        assert!(tail.contains("[redacted]"));
+        assert!(!tail.contains("supersecret"));
+        assert!(!tail.contains("abc123"));
+        assert!(!tail.contains("user:pass"));
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker.shutdown()).await;
     }
 }

@@ -12,6 +12,7 @@ use axum::http::{header, Request, StatusCode};
 use dsh_mcp_nexus::build_app;
 use dsh_mcp_nexus::config::{RuntimeConfig, DEFAULT_TIMEOUT_MS};
 use dsh_mcp_nexus::events::EventBus;
+use dsh_mcp_nexus::mcp::DEFAULT_PROTOCOL_VERSION;
 use dsh_mcp_nexus::metrics::MetricsCollector;
 use dsh_mcp_nexus::pool::WorkerPool;
 use dsh_mcp_nexus::storage::Storage;
@@ -170,6 +171,13 @@ def start_prompt(request_id, params):
             "rawInput": {"path": "shared.txt", "content": "test"},
         })
         return
+
+    if text.startswith("FAIL:"):
+        detail = text.split(":", 1)[1].strip()
+        sys.stderr.write("fatal: " + detail + "\n")
+        sys.stderr.flush()
+        time.sleep(0.25)
+        raise SystemExit(2)
 
     if text.startswith("NEED_APPROVAL:"):
         tool_name = text.split(":", 1)[1].strip() or "run_command"
@@ -357,6 +365,14 @@ async fn spawn_test_server(
     max_concurrency: usize,
     ring_capacity: usize,
 ) -> (String, String, WorkerPool, TempDir) {
+    spawn_test_server_with(max_concurrency, ring_capacity, None).await
+}
+
+async fn spawn_test_server_with(
+    max_concurrency: usize,
+    ring_capacity: usize,
+    auth_token: Option<String>,
+) -> (String, String, WorkerPool, TempDir) {
     let tmpdir = tempfile::tempdir().expect("create test tempdir");
     let script_path = tmpdir.path().join("mock_acp_worker.py");
     std::fs::write(&script_path, MOCK_ACP_PY).expect("write mock ACP script");
@@ -375,6 +391,8 @@ async fn spawn_test_server(
     config.spawn_jitter_ms = 0;
     config.max_live_workers = config.max_live_workers.max(max_concurrency + 4);
     config.dsh_bin = script_path.to_string_lossy().to_string();
+    config.auth_token = auth_token;
+    config.exports_path = Some(tmpdir.path().join("exports.json"));
 
     let db_path = tmpdir.path().join("nexus-test.db");
     let storage = Storage::open(&db_path).expect("open test storage");
@@ -435,6 +453,71 @@ async fn mcp_tool(client: &reqwest::Client, base_url: &str, name: &str, argument
     body.get("result")
         .cloned()
         .unwrap_or_else(|| panic!("MCP tools/call {name} returned no result: {body}"))
+}
+
+async fn scoped_mcp_tool(
+    client: &reqwest::Client,
+    base_url: &str,
+    session_id: &str,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let id = NEXT_RPC_ID.fetch_add(1, Ordering::SeqCst);
+    let response = client
+        .post(format!("{base_url}/mcp/dsh/{session_id}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }))
+        .send()
+        .await
+        .expect("send scoped MCP request");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "unexpected scoped MCP HTTP status for tool {name}"
+    );
+    let body: Value = response.json().await.expect("decode scoped MCP response");
+    assert!(
+        body.get("error").is_none(),
+        "scoped MCP request returned a JSON-RPC error: {body}"
+    );
+    body.get("result").cloned().unwrap_or_else(|| {
+        panic!("scoped MCP tools/call {name} returned no result: {body}")
+    })
+}
+
+async fn scoped_mcp_json(
+    client: &reqwest::Client,
+    base_url: &str,
+    session_id: &str,
+    request: Value,
+) -> Value {
+    let response = client
+        .post(format!("{base_url}/mcp/dsh/{session_id}"))
+        .json(&request)
+        .send()
+        .await
+        .expect("send scoped MCP JSON request");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "unexpected scoped MCP HTTP status for request {request}"
+    );
+    response
+        .json()
+        .await
+        .expect("decode scoped MCP response")
+}
+
+fn total_sessions(snapshot: &Value) -> usize {
+    ["sessions_active", "sessions_queued", "sessions_recent"]
+        .iter()
+        .filter_map(|key| snapshot.get(*key).and_then(Value::as_array))
+        .map(Vec::len)
+        .sum()
 }
 
 fn tool_result_json(result: &Value) -> Value {
@@ -1569,6 +1652,739 @@ async fn test_same_cwd_write_conflict_detection() {
         .as_str()
         .unwrap_or_default()
         .contains("SLEEP-TOKEN"));
+
+    pool.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spawn_batch_wait_modes_none_any_all() {
+    let (base_url, _ws_url, pool, tmpdir) = spawn_test_server(4, 128).await;
+    let client = reqwest::Client::new();
+    let cwd = test_workspace(&tmpdir);
+
+    let before_invalid = get_snapshot(&client, &base_url).await;
+    let invalid = mcp_tool(
+        &client,
+        &base_url,
+        "dsh_spawn_batch",
+        json!({
+            "wait_mode": "sometimes",
+            "tasks": [{"prompt": "ECHO INVALID-MODE", "cwd": cwd.clone()}],
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"].as_bool(), Some(true));
+    assert!(
+        invalid["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid wait_mode"),
+        "invalid wait_mode error was not descriptive: {invalid}"
+    );
+    let after_invalid = get_snapshot(&client, &base_url).await;
+    assert_eq!(
+        total_sessions(&after_invalid),
+        total_sessions(&before_invalid),
+        "an invalid wait_mode must not spawn any session"
+    );
+
+    let none = tool_result_json(
+        &mcp_tool(
+            &client,
+            &base_url,
+            "dsh_spawn_batch",
+            json!({
+                "tasks": [
+                    {"prompt": "ECHO NONE-0", "cwd": cwd.clone()},
+                    {"prompt": "SLEEP:40 NONE-1", "cwd": cwd.clone()},
+                ],
+            }),
+        )
+        .await,
+    );
+    assert!(
+        none.get("wait_mode").is_none(),
+        "wait_mode=none must stay backward compatible: {none}"
+    );
+    assert_eq!(none["total"].as_u64(), Some(2));
+    assert_eq!(none["session_ids"].as_array().map(Vec::len), Some(2));
+
+    let any = tool_result_json(
+        &mcp_tool(
+            &client,
+            &base_url,
+            "dsh_spawn_batch",
+            json!({
+                "wait_mode": "any",
+                "wait_timeout_ms": 20_000,
+                "tasks": [
+                    {"prompt": "SLEEP:80 ANY-FAST", "cwd": cwd.clone()},
+                    {"prompt": "SLEEP:1500 ANY-SLOW", "cwd": cwd.clone()},
+                ],
+            }),
+        )
+        .await,
+    );
+    assert_eq!(any["wait_mode"].as_str(), Some("any"));
+    assert_eq!(any["timed_out"].as_bool(), Some(false));
+    assert_eq!(any["total"].as_u64(), Some(2));
+    assert_eq!(any["session_ids"].as_array().map(Vec::len), Some(2));
+    assert!(
+        any["ready"]
+            .as_array()
+            .map(|items| !items.is_empty())
+            .unwrap_or(false),
+        "wait_mode=any returned no ready sessions: {any}"
+    );
+    assert!(
+        any["completed"].as_u64().unwrap_or(0) >= 1,
+        "wait_mode=any did not report a completed session: {any}"
+    );
+
+    let tokens = ["ALL-TOKEN-0", "ALL-TOKEN-1", "ALL-TOKEN-2"];
+    let all = tool_result_json(
+        &mcp_tool(
+            &client,
+            &base_url,
+            "dsh_spawn_batch",
+            json!({
+                "wait_mode": "all",
+                "wait_timeout_ms": 20_000,
+                "tasks": [
+                    {"prompt": "ECHO ALL-TOKEN-0", "cwd": cwd.clone()},
+                    {"prompt": "SLEEP:60 ALL-TOKEN-1", "cwd": cwd.clone()},
+                    {"prompt": "SLEEP:120 ALL-TOKEN-2", "cwd": cwd.clone()},
+                ],
+            }),
+        )
+        .await,
+    );
+    assert_eq!(all["wait_mode"].as_str(), Some("all"));
+    assert_eq!(all["timed_out"].as_bool(), Some(false));
+    assert_eq!(all["total"].as_u64(), Some(3));
+    assert_eq!(all["completed"].as_u64(), Some(3));
+    assert_eq!(all["failed"].as_u64(), Some(0));
+    assert_eq!(all["cancelled"].as_u64(), Some(0));
+    assert_eq!(all["running"].as_u64(), Some(0));
+    assert_eq!(all["session_ids"].as_array().map(Vec::len), Some(3));
+    let results = all["results"].as_array().expect("wait_mode=all results");
+    assert_eq!(results.len(), 3);
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result["status"].as_str(), Some("completed"));
+        assert_eq!(result["turns"].as_u64(), Some(1));
+        assert_eq!(result["tool_calls"].as_u64(), Some(0));
+        assert!(result["duration_ms"].as_i64().unwrap_or(-1) >= 0);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(tokens[index]),
+            "missing {} in batch result: {result}",
+            tokens[index]
+        );
+        assert!(!result["cwd"].as_str().unwrap_or_default().is_empty());
+    }
+
+    pool.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_export_control_plane_and_scoped_session_endpoint() {
+    let (base_url, _ws_url, pool, tmpdir) = spawn_test_server(4, 128).await;
+    let client = reqwest::Client::new();
+    let cwd = test_workspace(&tmpdir);
+    let exports_path = tmpdir.path().join("exports.json");
+
+    let run = tool_result_json(
+        &mcp_tool(
+            &client,
+            &base_url,
+            "dsh_run",
+            json!({"prompt": "ECHO-EXPORTED", "cwd": cwd.clone()}),
+        )
+        .await,
+    );
+    let session_id = run["session_id"]
+        .as_str()
+        .expect("exported session id")
+        .to_string();
+
+    let denied = client
+        .post(format!("{base_url}/mcp/dsh/{session_id}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 401, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("POST unexported session endpoint");
+    assert_eq!(
+        denied.status().as_u16(),
+        404,
+        "unexported session must return 404"
+    );
+    let denied_body: Value = denied.json().await.expect("decode 404 body");
+    assert_eq!(denied_body["error"]["code"].as_i64(), Some(-32004));
+    assert_eq!(
+        denied_body["error"]["message"].as_str(),
+        Some("session is not exported")
+    );
+
+    let export = client
+        .post(format!("{base_url}/mcp/dsh/api"))
+        .json(&json!({"action": "export", "session_id": session_id}))
+        .send()
+        .await
+        .expect("POST export");
+    assert_eq!(export.status().as_u16(), 200);
+    let export_body: Value = export.json().await.expect("decode export response");
+    assert_eq!(export_body["ok"].as_bool(), Some(true));
+    assert_eq!(export_body["action"].as_str(), Some("export"));
+    assert_eq!(export_body["exported"].as_bool(), Some(true));
+    let expected_endpoint = format!("/mcp/dsh/{session_id}");
+    assert_eq!(
+        export_body["endpoint"].as_str(),
+        Some(expected_endpoint.as_str())
+    );
+
+    assert!(exports_path.exists(), "exports.json must be persisted");
+    let persisted = std::fs::read_to_string(&exports_path).expect("read exports.json");
+    assert!(persisted.contains(&session_id));
+    let persisted_json: Value =
+        serde_json::from_str(&persisted).expect("exports.json must be valid JSON");
+    assert!(persisted_json["exports"]
+        .as_array()
+        .map(|items| items
+            .iter()
+            .any(|item| item["session_id"].as_str() == Some(session_id.as_str())))
+        .unwrap_or(false));
+
+    let listing = client
+        .get(format!("{base_url}/mcp/dsh/api"))
+        .send()
+        .await
+        .expect("GET export api");
+    assert_eq!(listing.status().as_u16(), 200);
+    let listing_body: Value = listing.json().await.expect("decode export listing");
+    assert!(listing_body["exports"]
+        .as_array()
+        .map(|items| items
+            .iter()
+            .any(|item| item["endpoint"].as_str() == Some(expected_endpoint.as_str())))
+        .unwrap_or(false));
+    assert!(listing_body["recent_sessions"]
+        .as_array()
+        .map(|items| !items.is_empty())
+        .unwrap_or(false));
+
+    let scoped_tools = scoped_mcp_json(
+        &client,
+        &base_url,
+        &session_id,
+        json!({"jsonrpc": "2.0", "id": 402, "method": "tools/list"}),
+    )
+    .await;
+    let scoped_tools = scoped_tools["result"]["tools"]
+        .as_array()
+        .expect("scoped tools/list result");
+    assert_eq!(scoped_tools.len(), 4);
+    let names: Vec<&str> = scoped_tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for expected in ["dsh_run", "dsh_history", "dsh_cancel", "dsh_info"] {
+        assert!(
+            names.contains(&expected),
+            "missing scoped tool {expected}: {names:?}"
+        );
+    }
+    for tool in scoped_tools {
+        assert!(
+            tool["inputSchema"]["properties"].get("session_id").is_none(),
+            "scoped tool must not accept session_id: {tool}"
+        );
+    }
+
+    let info = tool_result_json(
+        &scoped_mcp_tool(&client, &base_url, &session_id, "dsh_info", json!({})).await,
+    );
+    assert_eq!(info["session_id"].as_str(), Some(session_id.as_str()));
+    assert_eq!(info["exported"].as_bool(), Some(true));
+    assert_eq!(info["status"].as_str(), Some("completed"));
+    assert_eq!(info["turns"].as_u64(), Some(1));
+    assert_eq!(info["tool_call_count"].as_u64(), Some(0));
+    assert!(!info["cwd"].as_str().unwrap_or_default().is_empty());
+
+    let scoped_run = tool_result_json(
+        &scoped_mcp_tool(
+            &client,
+            &base_url,
+            &session_id,
+            "dsh_run",
+            json!({
+                "prompt": "ECHO-SCOPED-BOUND",
+                "session_id": "attacker-session",
+                "cwd": cwd,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(scoped_run["session_id"].as_str(), Some(session_id.as_str()));
+    assert!(scoped_run["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("ECHO-SCOPED-BOUND"));
+    assert!(
+        pool.session_snapshot("attacker-session").is_none(),
+        "scoped dsh_run must ignore an overriding session_id"
+    );
+    assert!(!pool.exports().is_exported("attacker-session"));
+
+    let history = tool_result_json(
+        &scoped_mcp_tool(
+            &client,
+            &base_url,
+            &session_id,
+            "dsh_history",
+            json!({"limit": 200, "session_id": "attacker-session"}),
+        )
+        .await,
+    );
+    assert_eq!(history["session_id"].as_str(), Some(session_id.as_str()));
+    let events = history["events"].as_array().expect("scoped history events");
+    assert!(message_deltas(events).contains("ECHO-SCOPED-BOUND"));
+
+    let cancel_spawn = tool_result_json(
+        &mcp_tool(
+            &client,
+            &base_url,
+            "dsh_spawn_batch",
+            json!({
+                "tasks": [{
+                    "prompt": "SLEEP:5000 CANCEL-SCOPED",
+                    "cwd": test_workspace(&tmpdir),
+                }],
+            }),
+        )
+        .await,
+    );
+    let cancel_session_id = cancel_spawn["session_ids"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(Value::as_str)
+        .expect("scoped cancel session id")
+        .to_string();
+    let cancel_export = client
+        .post(format!("{base_url}/mcp/dsh/api"))
+        .json(&json!({"action": "export", "session_id": cancel_session_id}))
+        .send()
+        .await
+        .expect("POST export for cancel session");
+    assert_eq!(cancel_export.status().as_u16(), 200);
+    let cancel_result = tool_result_json(
+        &scoped_mcp_tool(
+            &client,
+            &base_url,
+            &cancel_session_id,
+            "dsh_cancel",
+            json!({"reason": "scoped-cancel"}),
+        )
+        .await,
+    );
+    assert!(
+        matches!(
+            cancel_result["status"].as_str(),
+            Some("cancelling" | "cancelled")
+        ),
+        "unexpected scoped dsh_cancel status: {cancel_result}"
+    );
+    wait_for_snapshot(&client, &base_url, Duration::from_secs(10), |snapshot| {
+        is_terminal_status(session_status(snapshot, &cancel_session_id).as_deref())
+    })
+    .await;
+
+    let invalid_action = client
+        .post(format!("{base_url}/mcp/dsh/api"))
+        .json(&json!({"action": "drop", "session_id": session_id}))
+        .send()
+        .await
+        .expect("POST invalid export action");
+    assert_eq!(invalid_action.status().as_u16(), 400);
+
+    let empty_session = client
+        .post(format!("{base_url}/mcp/dsh/api"))
+        .json(&json!({"action": "export", "session_id": "   "}))
+        .send()
+        .await
+        .expect("POST empty export session id");
+    assert_eq!(empty_session.status().as_u16(), 400);
+
+    let traversal_session = client
+        .post(format!("{base_url}/mcp/dsh/api"))
+        .json(&json!({"action": "export", "session_id": "../escape"}))
+        .send()
+        .await
+        .expect("POST path traversal export session id");
+    assert_eq!(traversal_session.status().as_u16(), 400);
+
+    let revoke = client
+        .post(format!("{base_url}/mcp/dsh/api"))
+        .json(&json!({"action": "revoke", "session_id": session_id}))
+        .send()
+        .await
+        .expect("POST revoke");
+    assert_eq!(revoke.status().as_u16(), 200);
+    let revoke_body: Value = revoke.json().await.expect("decode revoke response");
+    assert_eq!(revoke_body["ok"].as_bool(), Some(true));
+    assert_eq!(revoke_body["action"].as_str(), Some("revoke"));
+    assert_eq!(revoke_body["exported"].as_bool(), Some(false));
+
+    let denied_after = client
+        .post(format!("{base_url}/mcp/dsh/{session_id}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 403, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("POST revoked session endpoint");
+    assert_eq!(
+        denied_after.status().as_u16(),
+        404,
+        "revoked session must return 404"
+    );
+
+    let persisted_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&exports_path).expect("read exports.json"))
+            .expect("exports.json must stay valid JSON");
+    assert!(persisted_after["exports"]
+        .as_array()
+        .map(|items| items
+            .iter()
+            .all(|item| item["session_id"].as_str() != Some(session_id.as_str())))
+        .unwrap_or(false));
+
+    let delete_response = client
+        .delete(format!("{base_url}/mcp/dsh/{session_id}"))
+        .send()
+        .await
+        .expect("DELETE scoped session endpoint");
+    assert_eq!(delete_response.status().as_u16(), 204);
+
+    pool.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mcp_token_auth_and_secret_redaction() {
+    let token = "nexus-secret-token";
+    let (base_url, _ws_url, pool, _tmpdir) =
+        spawn_test_server_with(2, 16, Some(token.to_string())).await;
+    let client = reqwest::Client::new();
+    let tools_request = json!({"jsonrpc": "2.0", "id": 501, "method": "tools/list"});
+
+    let unauth = client
+        .post(format!("{base_url}/mcp/dsh"))
+        .json(&tools_request)
+        .send()
+        .await
+        .expect("POST unauthenticated MCP request");
+    assert_eq!(unauth.status().as_u16(), 401);
+    let unauth_body: Value = unauth.json().await.expect("decode 401 body");
+    assert_eq!(unauth_body["error"]["code"].as_i64(), Some(-32001));
+    assert_eq!(unauth_body["error"]["message"].as_str(), Some("Unauthorized"));
+    assert_eq!(unauth_body["id"], Value::Null);
+
+    let wrong = client
+        .post(format!("{base_url}/mcp/dsh"))
+        .header(header::AUTHORIZATION, "Bearer wrong-token")
+        .json(&tools_request)
+        .send()
+        .await
+        .expect("POST wrong-token MCP request");
+    assert_eq!(wrong.status().as_u16(), 401);
+
+    let bearer = client
+        .post(format!("{base_url}/mcp/dsh"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .json(&tools_request)
+        .send()
+        .await
+        .expect("POST bearer MCP request");
+    assert_eq!(bearer.status().as_u16(), 200);
+    let bearer_body: Value = bearer.json().await.expect("decode bearer response");
+    assert_eq!(
+        bearer_body["result"]["tools"].as_array().map(Vec::len),
+        Some(10)
+    );
+
+    let lowercase = client
+        .post(format!("{base_url}/mcp/dsh"))
+        .header(header::AUTHORIZATION, format!("bearer {token}"))
+        .json(&tools_request)
+        .send()
+        .await
+        .expect("POST lowercase bearer MCP request");
+    assert_eq!(lowercase.status().as_u16(), 200);
+
+    let query = client
+        .post(format!("{base_url}/mcp/dsh?token={token}"))
+        .json(&tools_request)
+        .send()
+        .await
+        .expect("POST query-token MCP request");
+    assert_eq!(query.status().as_u16(), 200);
+
+    let bad_query = client
+        .post(format!("{base_url}/mcp/dsh?token=wrong"))
+        .json(&tools_request)
+        .send()
+        .await
+        .expect("POST wrong query-token MCP request");
+    assert_eq!(bad_query.status().as_u16(), 401);
+
+    let api_unauth = client
+        .get(format!("{base_url}/mcp/dsh/api"))
+        .send()
+        .await
+        .expect("GET unauthenticated export api");
+    assert_eq!(api_unauth.status().as_u16(), 401);
+    let api_auth = client
+        .get(format!("{base_url}/mcp/dsh/api"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("GET authenticated export api");
+    assert_eq!(api_auth.status().as_u16(), 200);
+
+    let status_response = client
+        .post(format!("{base_url}/mcp/dsh"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 502,
+            "method": "tools/call",
+            "params": {"name": "dsh_status", "arguments": {}},
+        }))
+        .send()
+        .await
+        .expect("POST dsh_status with token");
+    assert_eq!(status_response.status().as_u16(), 200);
+    let status_body: Value = status_response.json().await.expect("decode dsh_status");
+    let status = tool_result_json(&status_body["result"]);
+    assert_eq!(status["auth"].as_str(), Some("token"));
+    assert!(!status.to_string().contains(token));
+
+    let snapshot = client
+        .get(format!("{base_url}/api/snapshot"))
+        .send()
+        .await
+        .expect("GET snapshot");
+    assert_eq!(snapshot.status().as_u16(), 200);
+    let snapshot_text = snapshot.text().await.expect("read snapshot body");
+    assert!(
+        !snapshot_text.contains(token),
+        "snapshot leaked the auth token"
+    );
+    let snapshot_json: Value = serde_json::from_str(&snapshot_text).expect("decode snapshot");
+    assert!(snapshot_json["config"].get("auth_token").is_none());
+
+    let config_patch = client
+        .patch(format!("{base_url}/api/config"))
+        .json(&json!({"max_concurrency": 2}))
+        .send()
+        .await
+        .expect("PATCH config");
+    assert_eq!(config_patch.status().as_u16(), 200);
+    let config_text = config_patch.text().await.expect("read config patch body");
+    assert!(!config_text.contains(token), "config patch leaked the token");
+
+    pool.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mcp_protocol_negotiation_and_standard_methods() {
+    let (base_url, _ws_url, pool, _tmpdir) = spawn_test_server(2, 16).await;
+    let client = reqwest::Client::new();
+
+    let cases = [
+        ("2025-11-25", "2025-11-25"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-03-26", "2025-03-26"),
+        ("2024-11-05", "2024-11-05"),
+        ("1999-01-01", DEFAULT_PROTOCOL_VERSION),
+    ];
+    for (requested, expected) in cases {
+        let body = post_mcp(
+            &client,
+            &base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": requested,
+                    "capabilities": {},
+                    "clientInfo": {"name": "integration", "version": "1"},
+                },
+            }),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["protocolVersion"].as_str(),
+            Some(expected),
+            "protocol negotiation mismatch for {requested}"
+        );
+    }
+
+    let default_init = post_mcp(
+        &client,
+        &base_url,
+        json!({"jsonrpc": "2.0", "id": 602, "method": "initialize"}),
+    )
+    .await;
+    assert_eq!(
+        default_init["result"]["protocolVersion"].as_str(),
+        Some(DEFAULT_PROTOCOL_VERSION)
+    );
+
+    let ping = post_mcp(
+        &client,
+        &base_url,
+        json!({"jsonrpc": "2.0", "id": 603, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(ping["result"], json!({}));
+
+    let resources = post_mcp(
+        &client,
+        &base_url,
+        json!({"jsonrpc": "2.0", "id": 604, "method": "resources/list"}),
+    )
+    .await;
+    assert!(resources["result"]["resources"]
+        .as_array()
+        .map(|items| items.is_empty())
+        .unwrap_or(false));
+
+    let templates = post_mcp(
+        &client,
+        &base_url,
+        json!({"jsonrpc": "2.0", "id": 605, "method": "resources/templates/list"}),
+    )
+    .await;
+    assert!(templates["result"]["resourceTemplates"]
+        .as_array()
+        .map(|items| items.is_empty())
+        .unwrap_or(false));
+
+    let prompts = post_mcp(
+        &client,
+        &base_url,
+        json!({"jsonrpc": "2.0", "id": 606, "method": "prompts/list"}),
+    )
+    .await;
+    assert!(prompts["result"]["prompts"]
+        .as_array()
+        .map(|items| items.is_empty())
+        .unwrap_or(false));
+
+    let notification = client
+        .post(format!("{base_url}/mcp/dsh"))
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .send()
+        .await
+        .expect("POST initialized notification");
+    assert_eq!(notification.status().as_u16(), 202);
+    assert!(notification.text().await.unwrap_or_default().is_empty());
+
+    let tools = post_mcp(
+        &client,
+        &base_url,
+        json!({"jsonrpc": "2.0", "id": 607, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(10));
+
+    let status = tool_result_json(&mcp_tool(&client, &base_url, "dsh_status", json!({})).await);
+    assert_eq!(status["auth"].as_str(), Some("loopback-only"));
+
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn failed_runs_expose_sanitized_diagnostics_across_mcp_and_rest() {
+    let (base_url, _ws_url, pool, tmpdir) = spawn_test_server(2, 64).await;
+    let client = reqwest::Client::new();
+    let cwd = test_workspace(&tmpdir);
+    let result = mcp_tool(
+        &client,
+        &base_url,
+        "dsh_run",
+        json!({
+            "prompt": "FAIL:api_key=supersecret Bearer abc123 https://user:pass@example.test/x",
+            "cwd": cwd,
+            "timeout_ms": 10_000,
+        }),
+    )
+    .await;
+    assert_eq!(result["isError"].as_bool(), Some(true));
+    let run: Value = serde_json::from_str(
+        result["content"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("text").and_then(Value::as_str))
+            .expect("failed run result text"),
+    )
+    .expect("decode failed run result");
+    assert_eq!(run["status"].as_str(), Some("error"));
+    assert_eq!(run["error_code"].as_str(), Some("worker_exited"));
+    let stderr_tail = run["stderr_tail"]
+        .as_str()
+        .expect("run result stderr_tail");
+    assert!(stderr_tail.contains("[redacted]"));
+    assert!(!stderr_tail.contains("supersecret"));
+    assert!(!stderr_tail.contains("abc123"));
+    assert!(!stderr_tail.contains("user:pass"));
+    let session_id = run["session_id"]
+        .as_str()
+        .expect("failed run session_id")
+        .to_string();
+
+    let response = client
+        .get(format!("{base_url}/api/sessions?status=error"))
+        .send()
+        .await
+        .expect("GET failed sessions");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("decode failed sessions");
+    let sessions = body["items"].as_array().expect("session items");
+    let session = sessions
+        .iter()
+        .find(|item| item["session_id"].as_str() == Some(session_id.as_str()))
+        .expect("failed session in REST response");
+    assert_eq!(session["error_code"].as_str(), Some("worker_exited"));
+    assert!(session["error_message"]
+        .as_str()
+        .is_some_and(|message| !message.trim().is_empty()));
+    assert!(session["stderr_tail"]
+        .as_str()
+        .is_some_and(|tail| tail.contains("[redacted]")));
+
+    let snapshot = get_snapshot(&client, &base_url).await;
+    let mut snapshot_session = None;
+    for key in ["sessions_active", "sessions_queued", "sessions_recent"] {
+        if let Some(items) = snapshot[key].as_array() {
+            if let Some(item) = items
+                .iter()
+                .find(|item| item["session_id"].as_str() == Some(session_id.as_str()))
+            {
+                snapshot_session = Some(item);
+                break;
+            }
+        }
+    }
+    let snapshot_session = snapshot_session.expect("failed session in snapshot");
+    assert_eq!(
+        snapshot_session["error_code"].as_str(),
+        Some("worker_exited")
+    );
+    assert!(snapshot_session["stderr_tail"]
+        .as_str()
+        .is_some_and(|tail| tail.contains("[redacted]")));
 
     pool.shutdown_all().await;
 }

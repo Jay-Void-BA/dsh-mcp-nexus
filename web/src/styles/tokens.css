@@ -68,7 +68,8 @@
 
   /* === 5. Offline-First Typography Stack (零外网 / 零华为生态依赖) === */
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
-               "PingFang SC", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif;
+               "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC",
+               "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
                Consolas, "Liberation Mono", "Courier New", monospace;
 

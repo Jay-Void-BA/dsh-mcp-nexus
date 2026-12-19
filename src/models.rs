@@ -69,6 +69,12 @@ pub struct SessionSummary {
     pub context_limit: u64,
     pub output_tokens: u64,
     pub exit_reason: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Option<String>,
     pub cancelling: bool,
     pub pending_approval_count: u32,
     pub pid: Option<u32>,

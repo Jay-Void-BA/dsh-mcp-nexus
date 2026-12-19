@@ -17,7 +17,10 @@ use tokio::sync::broadcast;
 
 use crate::config::ApprovalPolicy;
 use crate::events::{EventBus, ReplayResult};
-use crate::mcp::{mcp_dsh_delete_handler, mcp_dsh_handler};
+use crate::mcp::{
+    mcp_dsh_delete_handler, mcp_dsh_handler, mcp_dsh_session_delete_handler,
+    mcp_dsh_session_handler, mcp_expose_api_get_handler, mcp_expose_api_post_handler,
+};
 use crate::models::{
     BatchCancelRequest, CancelRequest, ConcurrencyPatchRequest, ConfigPatchRequest, EventsQuery,
     HealthResponse, ResolveApprovalRequest, SessionMode, SessionsQuery, SystemSnapshot,
@@ -48,11 +51,26 @@ impl FromRef<AppState> for WorkerPool {
 /// The loopback security middleware is applied to every route, including the
 /// static-asset fallback.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let mcp_routes: Router<AppState> = Router::new()
         .route(
             "/mcp/dsh",
             post(mcp_dsh_handler).delete(mcp_dsh_delete_handler),
         )
+        .route(
+            "/mcp/dsh/api",
+            get(mcp_expose_api_get_handler).post(mcp_expose_api_post_handler),
+        )
+        .route(
+            "/mcp/dsh/:session_id",
+            post(mcp_dsh_session_handler).delete(mcp_dsh_session_delete_handler),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.pool.clone(),
+            crate::security::require_mcp_token,
+        ));
+
+    Router::new()
+        .merge(mcp_routes)
         .route("/api/ws", get(ws_handler))
         .route("/ws/events", get(ws_handler))
         .route("/api/snapshot", get(snapshot_handler))

@@ -46,6 +46,211 @@ body {
   isolation: isolate;
 }
 
+/* ----------------------------------------------------------------------------
+   Dark-mode CJK readability (html[lang="zh-CN"])
+   Natural-language microcopy never drops below 11px; explanatory copy uses the
+   12px token. Numeric telemetry stays tabular so live counters do not jitter.
+   -------------------------------------------------------------------------- */
+
+html[lang="zh-CN"] {
+  --leading-normal: 1.62;
+  --leading-tight: 1.38;
+}
+
+html[lang="zh-CN"] :is(
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6
+) {
+  font-weight: 600;
+}
+
+html[lang="zh-CN"] :is(
+  .dsn-app__search-label,
+  .dsn-topbar__label,
+  .dsn-topbar__draining,
+  .dsh-health__eyebrow,
+  .dsh-health__drain,
+  .dsn-lane__badge,
+  .dsn-lane__status-button,
+  .dsn-lane__conflict-button,
+  .dsn-stream__tag,
+  .dsn-stream__event-label,
+  .dsn-empty__check-status,
+  .dsn-approval-card__tag,
+  .dsn-approval-card__conflict,
+  .dsn-approval-card__policy,
+  .dsn-approval-section-title,
+  .dsn-history__mode,
+  [class*="__eyebrow"]
+) {
+  font-weight: 500;
+}
+
+/* Clear Latin-only uppercase emphasis and excessive tracking under CJK. */
+html[lang="zh-CN"] :is(
+  .dsn-app__search-label,
+  .dsn-approval-section-title,
+  [class*="__eyebrow"],
+  [class*="__label"]
+) {
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+/* 11px floor for natural-language badges, tags, status chips and microcopy. */
+html[lang="zh-CN"] :is(
+  .status-badge,
+  .dsn-app__search-label,
+  .dsn-topbar__label,
+  .dsn-topbar__draining,
+  .dsn-topbar__approval-count,
+  .dsn-kbd,
+  .dsh-health__eyebrow,
+  .dsh-health__drain,
+  .dsh-health__process,
+  .dsh-health__telemetry-head,
+  .dsh-health__upstream-url,
+  .dsh-health__upstream-state,
+  .dsh-health__chart-button,
+  .dsh-health__summary,
+  .dsh-health__conflict-cwd,
+  .dsh-health__detail-title,
+  .dsh-health__detail-line,
+  .dsh-health__conflict-row,
+  .dsn-topology__flow-metrics,
+  .dsn-topology__group-head,
+  .dsn-topology__group-progress,
+  .dsn-topology__batch-cancel,
+  .dsn-topology__filter-button,
+  .dsn-lane__status-button,
+  .dsn-lane__meta,
+  .dsn-lane__badge,
+  .dsn-lane__cwd-path,
+  .dsn-lane__cwd-branch,
+  .dsn-lane__conflict-button,
+  .dsn-lane__context-text,
+  .dsn-lane__duration,
+  .dsn-lane__duration small,
+  .dsn-stream__tag,
+  .dsn-stream__context-text,
+  .dsn-stream__event-label,
+  .dsn-stream__event-seq,
+  .dsn-stream__raw-button,
+  .dsn-stream__raw-head,
+  .dsn-stream__raw-copy,
+  .dsn-stream__thought-summary,
+  .dsn-stream__tool-status,
+  .dsn-stream__tool-duration,
+  .dsn-stream__tool-stats,
+  .dsn-stream__expand,
+  .dsn-stream__usage-line,
+  .dsn-stream__divider,
+  .dsn-stream__approval-meta,
+  .dsn-stream__approval-locked,
+  .dsn-stream__approval-button,
+  .dsn-empty__check-meta,
+  .dsn-empty__retry,
+  .dsn-empty__check-status,
+  .dsn-empty__check-summary,
+  .dsn-empty__check-detail,
+  .dsn-empty__tab,
+  .dsn-empty__copy,
+  .dsn-empty__code,
+  .dsn-batch-dialog__item,
+  .dsn-approval-card__tag,
+  .dsn-approval-card__wait,
+  .dsn-approval-card__args,
+  .dsn-approval-card__args-empty,
+  .dsn-approval-card__meta,
+  .dsn-approval-card__conflict,
+  .dsn-approval-card__policy,
+  .dsn-approval-card__expired-note,
+  .dsn-approval-card__error,
+  .dsn-approval-card__locked,
+  .dsn-approval-section-title,
+  .dsn-history__count,
+  .dsn-history__table-head,
+  .dsn-history__sort,
+  .dsn-history__status,
+  .dsn-history__id-main,
+  .dsn-history__id-sub,
+  .dsn-history__mode,
+  .dsn-history__cwd-main,
+  .dsn-history__cwd-sub,
+  .dsn-history__mono,
+  .dsn-history__tokens,
+  .dsn-history__tokens small,
+  .dsn-history__replay-status,
+  .dsn-history__icon-button,
+  .dsn-history__control-label,
+  .dsn-history__replay-button,
+  .dsn-history__jump input,
+  .dsn-history__go,
+  .dsn-app__toast-close,
+  .dsn-app__shortcut,
+  .dsn-app__help-note
+) {
+  font-size: 11px;
+}
+
+/* 12px floor for explanatory copy, subtitles and policy notes. */
+html[lang="zh-CN"] :is(
+  .dsn-app__help-note,
+  .dsn-empty__subtitle,
+  .dsn-empty__note,
+  .dsn-approval-subtitle,
+  .dsn-approval-footer,
+  .dsn-approval-policy,
+  .dsn-batch-dialog__subtitle
+) {
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+}
+
+/* Live counters, timers, sequence ids and percentages never wobble. */
+html[lang="zh-CN"] :is(
+  code,
+  kbd,
+  time,
+  [data-numeric],
+  .mono,
+  .tabular-nums,
+  .numeric,
+  [class*="__duration"],
+  [class*="__count"],
+  [class*="__seq"],
+  [class*="__progress"],
+  [class*="__metric"],
+  [class*="__tokens"],
+  [class*="__pool-values"],
+  [class*="__summary"],
+  [class*="__context-text"],
+  [class*="__wait"]
+) {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Reusable CJK guards for Stage 2 components. */
+.dsn-cjk-micro {
+  font-size: 11px;
+  line-height: var(--leading-tight);
+}
+
+.dsn-cjk-note {
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+}
+
+.dsn-numeric {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
 h1, h2, h3, h4, h5, h6 {
   margin: 0;
   color: var(--text-primary);
@@ -540,6 +745,175 @@ dialog[open] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ----------------------------------------------------------------------------
+   7b. Detailed error diagnostics
+   -------------------------------------------------------------------------- */
+
+.dsn-error-banner {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(50vh, 540px);
+  padding: var(--space-2) var(--space-3);
+  overflow: auto;
+  border-bottom: 1px solid var(--signal-red);
+  border-left: 3px solid var(--signal-red);
+  background: var(--signal-red-tint);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+.dsn-error-banner-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.dsn-error-banner-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: var(--signal-red);
+}
+
+.dsn-error-banner-title {
+  flex: 0 0 auto;
+  color: var(--signal-red-text);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+
+.dsn-error-banner-code {
+  min-width: 0;
+  max-width: 40%;
+  padding: 1px 5px;
+  overflow: hidden;
+  border: 1px solid var(--signal-red);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-inset);
+  color: var(--signal-red-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsn-error-banner-spacer {
+  flex: 1 1 auto;
+  min-width: var(--space-2);
+}
+
+.dsn-error-banner-copy,
+.dsn-error-banner-stderr-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--signal-red);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--signal-red-text);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.dsn-error-banner-copy:hover,
+.dsn-error-banner-stderr-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.dsn-error-banner-copy:focus-visible,
+.dsn-error-banner-stderr-toggle:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.dsn-error-banner-pre,
+.dsn-error-banner-stderr {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-inset);
+  color: var(--signal-red-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: var(--leading-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  tab-size: 4;
+}
+
+.dsn-error-banner-stderr-section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.dsn-error-banner-stderr {
+  width: 100%;
+  color: var(--text-secondary);
+}
+
+.dsn-tool-error-raw {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid var(--signal-red);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--signal-red-tint);
+  color: var(--signal-red-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: var(--leading-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  tab-size: 4;
+}
+
+.dsn-tree-node-error {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--signal-red-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsn-error-banner-copy,
+  .dsn-error-banner-stderr-toggle {
+    transition: none;
+  }
 }
 
 /* ----------------------------------------------------------------------------

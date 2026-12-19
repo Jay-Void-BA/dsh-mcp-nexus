@@ -27,6 +27,14 @@ import {
 } from "./Icons";
 import { SessionDetailStream } from "./SessionDetailStream";
 import {
+  formatCompactTokens,
+  formatDuration,
+  normalizeToolStatus,
+  translate,
+  useI18n,
+  type Locale,
+} from "../i18n";
+import {
   TOKENS,
   WORKER_STATUS_META,
   WORKER_STATUS_ORDER,
@@ -87,24 +95,10 @@ const EVENT_FILTER_KINDS: Record<Exclude<ReplayEventFilter, "all">, readonly Ses
   usage: ["usage_update"],
 };
 
-function formatDuration(ms: number | undefined): string {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
-  if (ms < 1_000) return "<1s";
-  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
-  return `${Math.floor(ms / 60_000)}m ${String(Math.floor((ms % 60_000) / 1_000)).padStart(2, "0")}s`;
-}
-
-function formatTokens(value: number | undefined): string {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "—";
-  if (value < 1_000) return String(Math.round(value));
-  if (value < 1_000_000) return `${(value / 1_000).toFixed(1)}k`;
-  return `${(value / 1_000_000).toFixed(2)}m`;
-}
-
-function formatStarted(ts: number): string {
+function formatStarted(ts: number, locale: Locale): string {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString("en-GB", {
+  return date.toLocaleString(locale, {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -117,6 +111,18 @@ function totalTokens(session: HistorySession): number {
   return (session.tokens_in ?? 0) + sessionOutputTokens(session);
 }
 
+/**
+ * Index the raw backend enum plus both localized status names, so typing
+ * "completed", "已完成" or "error"/"异常" all match the same row.
+ */
+function statusSearchText(status: HistorySession["status"]): string {
+  return [
+    status,
+    translate("en", `status.${status}`),
+    translate("zh-CN", `status.${status}`),
+  ].join(" ");
+}
+
 function searchableText(session: HistorySession): string {
   return [
     session.session_id,
@@ -126,10 +132,12 @@ function searchableText(session: HistorySession): string {
     session.worktree_branch,
     session.model,
     session.batch_id,
+    session.mode,
     sessionPromptText(session),
     sessionSummaryText(session),
     sessionToolName(session),
     WORKER_STATUS_META[session.status].label,
+    statusSearchText(session.status),
   ]
     .filter(Boolean)
     .join(" ")
@@ -166,18 +174,27 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     // Use the legacy path below.
   }
+  const activeElement =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  let textarea: HTMLTextAreaElement | null = null;
   try {
-    const textarea = document.createElement("textarea");
+    textarea = document.createElement("textarea");
     textarea.value = text;
+    textarea.readOnly = true;
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
     document.body.appendChild(textarea);
+    textarea.focus();
     textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea?.remove();
+    activeElement?.focus();
   }
 }
 
@@ -192,6 +209,7 @@ export function HistoryReplay({
   onQueryChange,
   className,
 }: HistoryReplayProps) {
+  const { t, locale } = useI18n();
   const [filters, setFilters] = useState<HistoryFilters>(DEFAULT_FILTERS);
   const [listScrollTop, setListScrollTop] = useState(0);
   const [listViewportHeight, setListViewportHeight] = useState(360);
@@ -306,11 +324,17 @@ export function HistoryReplay({
   };
 
   const goToNextError = () => {
+    // Structured classification only: never regex-match the localized divider
+    // text, which changes with the active language.
     const seq = findEvent(
       (event) =>
-        (event.kind === "session_lifecycle" && (event.status === "error" || event.status === "cancelled")) ||
-        (event.kind === "tool_call" && ["failed", "error"].includes((event.tool_status ?? "").toLowerCase())) ||
-        (event.kind === "system_divider" && /error|failed|disconnected/i.test(event.text ?? "")),
+        (event.kind === "session_lifecycle" &&
+          (event.status === "error" || event.status === "cancelled")) ||
+        ((event.kind === "tool_call" || event.kind === "tool_call_update") &&
+          normalizeToolStatus(event.tool_status) === "failed") ||
+        (event.kind === "system_divider" &&
+          (event.tone === "warning" || event.code === "gap_exceeded")) ||
+        (event.kind === "permission_audit" && event.decision === "expired_cancelled"),
       1,
     );
     if (seq !== null) {
@@ -371,7 +395,7 @@ export function HistoryReplay({
           updateFilter("sort", target);
         }
       }}
-      aria-label={`Sort by ${label}`}
+      aria-label={t("history.sortByAria", { label })}
     >
       {label}
       <ArrowUpDownIcon size={10} aria-hidden="true" />
@@ -381,11 +405,11 @@ export function HistoryReplay({
   return (
     <section
       className={`dsn-history${className ? ` ${className}` : ""}`}
-      aria-label="History and replay"
+      aria-label={t("history.aria")}
       data-density={density}
     >
       <style>{`
-        .dsn-history { display: flex; flex-direction: column; min-height: 0; height: 100%; background: var(--bg-canvas, #0B0F14); color: var(--text-primary, #E6EDF5); font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif); }
+        .dsn-history { display: flex; flex-direction: column; min-height: 0; height: 100%; background: var(--bg-canvas, #0B0F14); color: var(--text-primary, #E6EDF5); font-family: var(--font-sans); }
         .dsn-history * { box-sizing: border-box; }
         .dsn-history__filters { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px var(--space-3, 12px); border-bottom: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); }
         .dsn-history__search { display: flex; align-items: center; gap: 5px; min-width: 250px; flex: 1 1 280px; max-width: 460px; height: 28px; padding: 0 7px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-sm, 4px); background: var(--bg-surface-inset, #080C10); color: var(--text-muted, #8A9DB2); }
@@ -396,13 +420,13 @@ export function HistoryReplay({
         .dsn-history__select:focus-visible, .dsn-history__filter-button:focus-visible, .dsn-history__sort:focus-visible, .dsn-history__icon-button:focus-visible, .dsn-history__replay-button:focus-visible, .dsn-history__go:focus-visible, .dsn-history__row:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: var(--focus-ring-offset, 2px); }
         .dsn-history__filter-button { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer; }
         .dsn-history__filter-button:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
-        .dsn-history__count { margin-left: auto; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .dsn-history__count { margin-left: auto; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .dsn-history__body { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(430px, 0.92fr) minmax(480px, 1.08fr); gap: 0; }
         .dsn-history__list-panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); }
         .dsn-history__table { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
-        .dsn-history__table-head { flex: 0 0 auto; display: grid; grid-template-columns: minmax(100px, 0.9fr) minmax(130px, 1.1fr) minmax(92px, 0.78fr) minmax(120px, 1.55fr) 68px 68px 84px; gap: 6px; padding: 0 var(--space-3, 12px); height: 30px; align-items: center; border-bottom: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); color: var(--text-muted, #8A9DB2); font-size: 10px; position: sticky; top: 0; z-index: var(--z-sticky, 10); }
+        .dsn-history__table-head { flex: 0 0 auto; display: grid; grid-template-columns: minmax(100px, 0.9fr) minmax(130px, 1.1fr) minmax(92px, 0.78fr) minmax(120px, 1.55fr) 68px 68px 84px; gap: 6px; padding: 0 var(--space-3, 12px); height: 30px; align-items: center; border-bottom: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); color: var(--text-muted, #8A9DB2); font-size: 11px; position: sticky; top: 0; z-index: var(--z-sticky, 10); }
         .dsn-history__column { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .dsn-history__sort { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 10px; cursor: pointer; }
+        .dsn-history__sort { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 11px; cursor: pointer; }
         .dsn-history__sort:hover, .dsn-history__sort.is-active { color: var(--text-primary, #E6EDF5); }
         .dsn-history__viewport { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; scrollbar-color: var(--border-control, #5A718F) transparent; scrollbar-width: thin; }
         .dsn-history__rows { position: relative; width: 100%; }
@@ -410,36 +434,36 @@ export function HistoryReplay({
         .dsn-history__row:hover { background: var(--bg-hover, #1D2836); }
         .dsn-history__row.is-selected { background: var(--bg-surface-elevated, #17202C); box-shadow: inset 2px 0 0 var(--signal-cyan, #38BDF8); }
         .dsn-history__cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .dsn-history__status { display: inline-flex; align-items: center; gap: 4px; color: var(--dsn-status-color, #9FB0C4); font-size: 10px; }
+        .dsn-history__status { display: inline-flex; align-items: center; gap: 4px; color: var(--dsn-status-color, #9FB0C4); font-size: 11px; }
         .dsn-history__status-text { overflow: hidden; text-overflow: ellipsis; }
         .dsn-history__id { display: flex; flex-direction: column; gap: 1px; }
-        .dsn-history__id-main { color: var(--text-primary, #E6EDF5); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
-        .dsn-history__id-sub { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; overflow: hidden; text-overflow: ellipsis; }
-        .dsn-history__mode { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 9px; line-height: 16px; }
+        .dsn-history__id-main { color: var(--text-primary, #E6EDF5); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-history__id-sub { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-history__mode { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 11px; line-height: 16px; }
         .dsn-history__mode--sync { color: var(--signal-cyan-text, #7DD3FC); border-color: var(--signal-cyan-tint, #0C2538); background: var(--signal-cyan-tint, #0C2538); }
         .dsn-history__cwd { display: flex; flex-direction: column; gap: 1px; }
-        .dsn-history__cwd-main { color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; overflow: hidden; text-overflow: ellipsis; }
-        .dsn-history__cwd-sub { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 8px; overflow: hidden; text-overflow: ellipsis; }
-        .dsn-history__mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; font-variant-numeric: tabular-nums; }
-        .dsn-history__tokens { display: flex; flex-direction: column; gap: 1px; font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; font-variant-numeric: tabular-nums; }
-        .dsn-history__tokens small { color: var(--text-muted, #8A9DB2); font-size: 8px; }
+        .dsn-history__cwd-main { color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-history__cwd-sub { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-history__mono { font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+        .dsn-history__tokens { display: flex; flex-direction: column; gap: 1px; font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+        .dsn-history__tokens small { color: var(--text-muted, #8A9DB2); font-size: 11px; }
         .dsn-history__empty { padding: 34px 16px; text-align: center; color: var(--text-muted, #8A9DB2); font-size: var(--text-sm, 0.8125rem); }
         .dsn-history__loading { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 18px; color: var(--text-muted, #8A9DB2); font-size: var(--text-xs, 0.75rem); }
         .dsn-history__spin { animation: dsn-history-spin 0.9s linear infinite; }
         .dsn-history__replay { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg-surface, #111720); }
         .dsn-history__replay-head { flex: 0 0 auto; display: flex; align-items: center; gap: 7px; padding: 7px var(--space-3, 12px); border-bottom: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); }
-        .dsn-history__replay-title { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1 1 auto; color: var(--text-primary, #E6EDF5); font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .dsn-history__replay-status { color: var(--dsn-status-color, #9FB0C4); font-family: var(--font-sans, "IBM Plex Sans", sans-serif); font-size: 10px; display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; }
-        .dsn-history__icon-button { display: inline-flex; align-items: center; gap: 4px; min-height: 25px; padding: 0 7px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: 10px; cursor: pointer; }
+        .dsn-history__replay-title { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1 1 auto; color: var(--text-primary, #E6EDF5); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .dsn-history__replay-status { color: var(--dsn-status-color, #9FB0C4); font-family: var(--font-sans); font-size: 11px; display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+        .dsn-history__icon-button { display: inline-flex; align-items: center; gap: 4px; min-height: 25px; padding: 0 7px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: 11px; cursor: pointer; }
         .dsn-history__icon-button:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
         .dsn-history__controls { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px var(--space-3, 12px); border-bottom: 1px solid var(--border-subtle, #1F2A37); background: var(--bg-surface-inset, #080C10); }
-        .dsn-history__control-label { display: inline-flex; align-items: center; gap: 3px; color: var(--text-muted, #8A9DB2); font-size: 9px; }
-        .dsn-history__replay-button { display: inline-flex; align-items: center; gap: 3px; min-height: 24px; padding: 0 6px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: 9px; cursor: pointer; }
+        .dsn-history__control-label { display: inline-flex; align-items: center; gap: 3px; color: var(--text-muted, #8A9DB2); font-size: 11px; }
+        .dsn-history__replay-button { display: inline-flex; align-items: center; gap: 3px; min-height: 24px; padding: 0 6px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: 11px; cursor: pointer; }
         .dsn-history__replay-button:hover:not(:disabled) { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
         .dsn-history__replay-button:disabled { opacity: 0.45; cursor: not-allowed; }
         .dsn-history__jump { display: inline-flex; align-items: center; gap: 3px; }
-        .dsn-history__jump input { width: 62px; height: 24px; padding: 0 4px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-xs, 2px); background: var(--bg-surface, #111720); color: var(--text-primary, #E6EDF5); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; }
-        .dsn-history__go { height: 24px; padding: 0 6px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: 9px; cursor: pointer; }
+        .dsn-history__jump input { width: 62px; height: 24px; padding: 0 4px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-xs, 2px); background: var(--bg-surface, #111720); color: var(--text-primary, #E6EDF5); font-family: var(--font-mono); font-size: 11px; }
+        .dsn-history__go { height: 24px; padding: 0 6px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: 11px; cursor: pointer; }
         .dsn-history__go:hover { background: var(--bg-hover, #1D2836); }
         .dsn-history__stream-wrap { position: relative; flex: 1 1 auto; min-height: 0; }
         .dsn-history__stream-loading { position: absolute; inset: 0; z-index: var(--z-sticky, 10); display: flex; align-items: center; justify-content: center; gap: 6px; background: color-mix(in srgb, var(--bg-surface, #111720) 82%, transparent); color: var(--text-muted, #8A9DB2); font-size: var(--text-xs, 0.75rem); }
@@ -461,75 +485,75 @@ export function HistoryReplay({
         }
       `}</style>
 
-      <div className="dsn-history__filters" role="search" aria-label="History session filters">
+      <div className="dsn-history__filters" role="search" aria-label={t("history.filtersAria")}>
         <label className="dsn-history__search">
           <SearchIcon size={13} aria-hidden="true" />
           <input
             type="search"
             value={filters.query}
             onChange={(event) => updateFilter("query", event.target.value)}
-            placeholder="Search prompts, tools, output, cwd, session ID"
-            aria-label="Search historical sessions"
+            placeholder={t("history.searchPlaceholder")}
+            aria-label={t("history.searchAria")}
           />
         </label>
         <select
           className="dsn-history__select"
           value={filters.status}
           onChange={(event) => updateFilter("status", event.target.value as HistoryStatusFilter)}
-          aria-label="Filter by status"
+          aria-label={t("history.statusFilterAria")}
         >
-          <option value="all">All statuses</option>
+          <option value="all">{t("history.allStatuses")}</option>
           {WORKER_STATUS_ORDER.map((status) => (
-            <option key={status} value={status}>{WORKER_STATUS_META[status].label}</option>
+            <option key={status} value={status}>{t(`status.${status}`)}</option>
           ))}
         </select>
         <select
           className="dsn-history__select"
           value={filters.mode}
           onChange={(event) => updateFilter("mode", event.target.value as HistoryModeFilter)}
-          aria-label="Filter by mode"
+          aria-label={t("history.modeFilterAria")}
         >
-          <option value="all">All modes</option>
-          <option value="batch">Batch</option>
-          <option value="sync">Sync</option>
+          <option value="all">{t("history.allModes")}</option>
+          <option value="batch">{t("mode.batch")}</option>
+          <option value="sync">{t("mode.sync")}</option>
         </select>
         <select
           className="dsn-history__select"
           value={filters.timeRange}
           onChange={(event) => updateFilter("timeRange", event.target.value as HistoryTimeRange)}
-          aria-label="Filter by time range"
+          aria-label={t("history.timeFilterAria")}
         >
-          <option value="all">All time</option>
-          <option value="1h">Last hour</option>
-          <option value="24h">Last 24 hours</option>
-          <option value="7d">Last 7 days</option>
+          <option value="all">{t("history.allTime")}</option>
+          <option value="1h">{t("history.lastHour")}</option>
+          <option value="24h">{t("history.last24Hours")}</option>
+          <option value="7d">{t("history.last7Days")}</option>
         </select>
         <select
           className="dsn-history__select"
           value={filters.sort}
           onChange={(event) => updateFilter("sort", event.target.value as HistorySort)}
-          aria-label="Sort sessions"
+          aria-label={t("history.sortAria")}
         >
-          <option value="newest">Newest first</option>
-          <option value="oldest">Oldest first</option>
-          <option value="duration">Longest duration</option>
-          <option value="tokens">Most tokens</option>
+          <option value="newest">{t("history.newestFirst")}</option>
+          <option value="oldest">{t("history.oldestFirst")}</option>
+          <option value="duration">{t("history.longestDuration")}</option>
+          <option value="tokens">{t("history.mostTokens")}</option>
         </select>
         <FilterIcon size={13} aria-hidden="true" style={{ color: TOKENS.textMuted }} />
-        <span className="dsn-history__count">{filteredSessions.length} / {sessions.length} sessions</span>
+        <span className="dsn-history__count">{t("history.count", { shown: filteredSessions.length, total: sessions.length })}</span>
       </div>
 
       <div className="dsn-history__body">
         <div className="dsn-history__list-panel">
-          <div className="dsn-history__table" role="table" aria-label="Historical sessions" aria-rowcount={filteredSessions.length + 1}>
+          <div className="dsn-history__table" role="table" aria-label={t("history.tableAria")} aria-rowcount={filteredSessions.length + 1}>
             <div className="dsn-history__table-head" role="row">
-              <div className="dsn-history__column" role="columnheader">Status</div>
-              <div className="dsn-history__column" role="columnheader">Session ID</div>
-              <div className="dsn-history__column" role="columnheader">Mode / Batch</div>
-              <div className="dsn-history__column" role="columnheader">cwd / Worktree</div>
-              <div className="dsn-history__column" role="columnheader" aria-sort={filters.sort === "oldest" ? "ascending" : filters.sort === "newest" ? "descending" : "none"}>{sortButton("oldest", "Started")}</div>
-              <div className="dsn-history__column" role="columnheader" aria-sort={sortAriaValue(filters.sort, "duration")}>{sortButton("duration", "Duration")}</div>
-              <div className="dsn-history__column dsn-history__cell--tokens" role="columnheader" aria-sort={sortAriaValue(filters.sort, "tokens")}>{sortButton("tokens", "Tokens")}</div>
+              <div className="dsn-history__column" role="columnheader">{t("history.col.status")}</div>
+              <div className="dsn-history__column" role="columnheader">{t("history.col.sessionId")}</div>
+              <div className="dsn-history__column" role="columnheader">{t("history.col.modeBatch")}</div>
+              <div className="dsn-history__column" role="columnheader">{t("history.col.cwdWorktree")}</div>
+              <div className="dsn-history__column" role="columnheader" aria-sort={filters.sort === "oldest" ? "ascending" : filters.sort === "newest" ? "descending" : "none"}>{sortButton("oldest", t("history.col.started"))}</div>
+              <div className="dsn-history__column" role="columnheader" aria-sort={sortAriaValue(filters.sort, "duration")}>{sortButton("duration", t("history.col.duration"))}</div>
+              <div className="dsn-history__column dsn-history__cell--tokens" role="columnheader" aria-sort={sortAriaValue(filters.sort, "tokens")}>{sortButton("tokens", t("history.col.tokens"))}</div>
             </div>
             <div className="dsn-history__viewport" ref={listRef} onScroll={handleListScroll} role="rowgroup">
               <div className="dsn-history__rows" style={{ height: Math.max(filteredSessions.length * ROW_HEIGHT, listViewportHeight) }}>
@@ -561,7 +585,7 @@ export function HistoryReplay({
                       <div className="dsn-history__cell">
                         <span className="dsn-history__status" style={{ "--dsn-status-color": workerStatusColor(session.status) } as CSSProperties}>
                           <WorkerStatusIcon status={session.status} size={13} aria-hidden="true" />
-                          <span className="dsn-history__status-text">{WORKER_STATUS_META[session.status].label}</span>
+                          <span className="dsn-history__status-text">{t(`status.${session.status}`)}</span>
                         </span>
                       </div>
                       <div className="dsn-history__cell dsn-history__id">
@@ -570,20 +594,24 @@ export function HistoryReplay({
                       </div>
                       <div className="dsn-history__cell">
                         {session.mode === "sync" ? (
-                          <span className="dsn-history__mode dsn-history__mode--sync"><SyncIcon size={9} aria-hidden="true" />Sync</span>
+                          <span className="dsn-history__mode dsn-history__mode--sync"><SyncIcon size={9} aria-hidden="true" />{t("mode.sync")}</span>
                         ) : (
-                          <span className="dsn-history__mode"><BatchIcon size={9} aria-hidden="true" />{session.batch_id ?? "Batch"}</span>
+                          <span className="dsn-history__mode"><BatchIcon size={9} aria-hidden="true" />{session.batch_id ?? t("mode.batch")}</span>
                         )}
                       </div>
                       <div className="dsn-history__cell dsn-history__cwd">
                         <span className="dsn-history__cwd-main" title={session.cwd}>{session.cwd}</span>
                         <span className="dsn-history__cwd-sub">{session.worktree_branch ? `wt:${session.worktree_branch}` : session.workspace_key ?? ""}</span>
                       </div>
-                      <div className="dsn-history__cell dsn-history__mono" title={formatStarted(session.started_at_ms)}>{formatStarted(session.started_at_ms)}</div>
-                      <div className="dsn-history__cell dsn-history__mono">{formatDuration(session.duration_ms)}</div>
-                      <div className="dsn-history__cell dsn-history__tokens dsn-history__cell--tokens" title={`${tokens.toLocaleString("en-US")} total tokens`}>
-                        <span>{formatTokens(tokens)}</span>
-                        {contextPercent !== null ? <small>{contextPercent.toFixed(1)}% ctx</small> : <small>{formatTokens(sessionContextUsed(session))} ctx</small>}
+                      <div className="dsn-history__cell dsn-history__mono" title={formatStarted(session.started_at_ms, locale)}>{formatStarted(session.started_at_ms, locale)}</div>
+                      <div className="dsn-history__cell dsn-history__mono">{formatDuration(session.duration_ms, locale)}</div>
+                      <div className="dsn-history__cell dsn-history__tokens dsn-history__cell--tokens" title={t("history.totalTokens", { count: new Intl.NumberFormat(locale).format(tokens) })}>
+                        <span>{formatCompactTokens(tokens)}</span>
+                        {contextPercent !== null ? (
+                          <small>{t("history.ctxPercent", { percent: contextPercent.toFixed(1) })}</small>
+                        ) : (
+                          <small>{t("history.ctxTokens", { count: formatCompactTokens(sessionContextUsed(session)) })}</small>
+                        )}
                       </div>
                     </div>
                   );
@@ -591,13 +619,13 @@ export function HistoryReplay({
                 {filteredSessions.length === 0 && !loading ? (
                   <div className="dsn-history__empty">
                     <HistoryIcon size={24} aria-hidden="true" />
-                    <div>No sessions match this query.</div>
+                    <div>{t("history.empty")}</div>
                   </div>
                 ) : null}
                 {loading ? (
                   <div className="dsn-history__loading">
                     <SpinnerIcon size={13} className="dsn-history__spin" aria-hidden="true" />
-                    Loading history from SQLite WAL...
+                    {t("history.loading")}
                   </div>
                 ) : null}
               </div>
@@ -611,48 +639,48 @@ export function HistoryReplay({
               <div className="dsn-history__replay-head">
                 <span className="dsn-history__replay-title" title={selectedSession.session_id}>
                   <HistoryIcon size={13} aria-hidden="true" />
-                  {selectedSession.session_id}
+                  {selectedSession.label ?? selectedSession.session_id}
                 </span>
                 <span className="dsn-history__replay-status" style={{ "--dsn-status-color": workerStatusColor(selectedSession.status) } as CSSProperties}>
                   <WorkerStatusIcon status={selectedSession.status} size={12} aria-hidden="true" />
-                  {WORKER_STATUS_META[selectedSession.status].label}
+                  {t(`status.${selectedSession.status}`)}
                 </span>
                 <button type="button" className="dsn-history__icon-button" onClick={() => { void handleCopySessionId(); }}>
                   {copiedSessionId ? <CopiedIcon size={11} aria-hidden="true" /> : <CopyIcon size={11} aria-hidden="true" />}
-                  {copiedSessionId ? "Copied" : "Copy ID"}
+                  {copiedSessionId ? t("history.copiedId") : t("history.copyId")}
                 </button>
                 <button type="button" className="dsn-history__icon-button" onClick={handleExport} disabled={events.length === 0}>
                   <DownloadIcon size={11} aria-hidden="true" />
-                  Export JSONL
+                  {t("history.replay.exportJsonl")}
                 </button>
               </div>
               <div className="dsn-history__controls">
                 <label className="dsn-history__control-label">
-                  Event filter
+                  {t("history.eventFilter")}
                   <select
                     className="dsn-history__select"
                     value={eventFilter}
                     onChange={(event) => setEventFilter(event.target.value as ReplayEventFilter)}
-                    aria-label="Filter replay events"
+                    aria-label={t("history.eventFilter")}
                   >
-                    <option value="all">All events</option>
-                    <option value="prompt">Prompts</option>
-                    <option value="thinking">Thinking</option>
-                    <option value="assistant">Assistant</option>
-                    <option value="tools">Tools</option>
-                    <option value="usage">Usage</option>
+                    <option value="all">{t("history.filter.all")}</option>
+                    <option value="prompt">{t("history.filter.prompts")}</option>
+                    <option value="thinking">{t("history.filter.thinking")}</option>
+                    <option value="assistant">{t("history.filter.assistant")}</option>
+                    <option value="tools">{t("history.filter.tools")}</option>
+                    <option value="usage">{t("history.filter.usage")}</option>
                   </select>
                 </label>
                 <button type="button" className="dsn-history__replay-button" onClick={goToPrevTool} disabled={events.length === 0}>
                   <ChevronLeftIcon size={10} aria-hidden="true" />
-                  Prev tool
+                  {t("history.replay.prevTool")}
                 </button>
                 <button type="button" className="dsn-history__replay-button" onClick={goToNextError} disabled={events.length === 0}>
                   <ErrorIcon size={10} aria-hidden="true" />
-                  Next error
+                  {t("history.replay.nextError")}
                 </button>
                 <span className="dsn-history__jump">
-                  <label className="dsn-history__control-label" htmlFor="dsn-history-jump">Jump to seq</label>
+                  <label className="dsn-history__control-label" htmlFor="dsn-history-jump">{t("history.replay.jumpSeq")}</label>
                   <input
                     id="dsn-history-jump"
                     type="number"
@@ -666,11 +694,11 @@ export function HistoryReplay({
                         handleJumpInput();
                       }
                     }}
-                    aria-label="Jump to sequence number"
+                    aria-label={t("history.jumpAria")}
                   />
                   <button type="button" className="dsn-history__go" onClick={handleJumpInput}>
                     <ArrowRightIcon size={10} aria-hidden="true" />
-                    Go
+                    {t("history.replay.go")}
                   </button>
                 </span>
               </div>
@@ -682,12 +710,12 @@ export function HistoryReplay({
                   readOnly
                   jumpToSeq={jumpRequest?.seq ?? null}
                   onJumpComplete={handleJumpComplete}
-                  emptyMessage="No events match this replay filter."
+                  emptyMessage={t("history.emptyFilter")}
                 />
                 {eventsLoading ? (
                   <div className="dsn-history__stream-loading">
                     <SpinnerIcon size={14} className="dsn-history__spin" aria-hidden="true" />
-                    Loading event history...
+                    {t("history.eventsLoading")}
                   </div>
                 ) : null}
               </div>
@@ -695,7 +723,7 @@ export function HistoryReplay({
           ) : (
             <div className="dsn-history__replay-empty">
               <ToolRunningIcon size={28} aria-hidden="true" />
-              <span>Select a historical session to replay its read-only event stream.</span>
+              <span>{t("history.selectSession")}</span>
             </div>
           )}
         </div>

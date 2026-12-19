@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useI18n, type TranslationKey } from "../i18n";
 import {
   ApproveIcon,
   AwaitingApprovalIcon,
@@ -62,28 +63,24 @@ function requestTone(request: ApprovalRequest): string {
   return TOKENS.textSecondary;
 }
 
-function policyHint(request: ApprovalRequest): string {
-  if (request.policy_hint) return request.policy_hint;
+/** Structured policy copy: keyed so locale switches re-render instantly. */
+function policyHintKey(request: ApprovalRequest): TranslationKey {
   if (request.is_read_only || request.tool_risk === "read_only" || !request.is_mutating) {
-    return "Read-only policy hint · this tool cannot mutate the workspace, but this approval still covers one request only.";
+    return "approval.policy.readOnly";
   }
-  if (request.tool_risk === "shell") {
-    return "Shell request · review the exact command and cwd. Allow once grants one execution only.";
-  }
-  if (request.is_mutating || request.tool_risk === "mutating") {
-    return "Mutating request · writes to the workspace. Review the cwd and parameters before allowing once.";
-  }
-  return "Ask policy · this request requires an explicit single-use decision.";
+  if (request.tool_risk === "shell") return "approval.policy.shell";
+  if (request.is_mutating || request.tool_risk === "mutating") return "approval.policy.mutating";
+  return "approval.policy.ask";
 }
 
-function decisionLabel(request: ApprovalRequest): string {
-  if (isExpired(request)) return "Expired";
+function decisionKey(request: ApprovalRequest): TranslationKey {
+  if (isExpired(request)) return "approval.decision.expired";
   if (request.status === "resolved" && request.decision) {
-    if (request.decision === "allow_once") return "Allowed once";
-    if (request.decision === "reject_once") return "Rejected once";
-    if (request.decision === "policy_allow") return "Allowed by policy";
+    if (request.decision === "allow_once") return "approval.decision.allowedOnce";
+    if (request.decision === "reject_once") return "approval.decision.rejectedOnce";
+    if (request.decision === "policy_allow") return "approval.decision.allowedByPolicy";
   }
-  return "Pending";
+  return "approval.decision.pending";
 }
 
 export function ApprovalDrawer({
@@ -97,6 +94,7 @@ export function ApprovalDrawer({
   cancellingSessionIds = [],
   className,
 }: ApprovalDrawerProps) {
+  const { t } = useI18n();
   const drawerRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -104,11 +102,11 @@ export function ApprovalDrawer({
   const rejectDialogRef = useRef<HTMLDialogElement | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busyAction, setBusyAction] = useState<{ requestId: string; decision: "allow_once" | "reject_once" } | null>(null);
-  const [resolveError, setResolveError] = useState<{ requestId: string; message: string } | null>(null);
+  const [resolveError, setResolveError] = useState<{ requestId: string; key: TranslationKey } | null>(null);
   const [expandedArgs, setExpandedArgs] = useState<ReadonlySet<string>>(() => new Set());
   const [rejectAllOpen, setRejectAllOpen] = useState(false);
   const [rejectAllBusy, setRejectAllBusy] = useState(false);
-  const [rejectAllError, setRejectAllError] = useState<string | null>(null);
+  const [rejectAllError, setRejectAllError] = useState<TranslationKey | null>(null);
 
   const sorted = useMemo(() => {
     return [...approvals].sort((left, right) => {
@@ -120,7 +118,6 @@ export function ApprovalDrawer({
   }, [approvals]);
 
   const cancellingIds = useMemo(() => new Set(cancellingSessionIds), [cancellingSessionIds]);
-  const lockLabel = "Session is cancelling; approvals are locked";
 
   const pending = sorted.filter((request) => !isExpired(request) && request.status !== "resolved");
   const expired = sorted.filter((request) => isExpired(request));
@@ -206,7 +203,7 @@ export function ApprovalDrawer({
     } catch {
       setResolveError({
         requestId: request.request_id,
-        message: "Could not resolve this approval. The queue was not changed; retry once.",
+        key: "errors.resolveApproval",
       });
     } finally {
       setBusyAction(null);
@@ -221,7 +218,7 @@ export function ApprovalDrawer({
       await onRejectAll();
       setRejectAllOpen(false);
     } catch {
-      setRejectAllError("Could not reject all pending approvals. Retry after checking the gateway connection.");
+      setRejectAllError("errors.rejectAll");
     } finally {
       setRejectAllBusy(false);
     }
@@ -243,7 +240,7 @@ export function ApprovalDrawer({
           position: fixed; inset: 0; z-index: var(--z-drawer, 100);
           display: flex; justify-content: flex-end;
           background: var(--bg-backdrop, rgba(8, 12, 16, 0.72));
-          font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif);
+          font-family: var(--font-sans);
         }
         .dsn-approval-layer * { box-sizing: border-box; }
         .dsn-approval-drawer {
@@ -266,18 +263,18 @@ export function ApprovalDrawer({
         .dsn-approval-title-wrap { flex: 1 1 auto; min-width: 0; }
         .dsn-approval-title { display: flex; align-items: center; gap: 7px; margin: 0; font-size: var(--text-md, 1rem); font-weight: 600; }
         .dsn-approval-title-icon { color: var(--signal-amber, #FBBF24); display: inline-flex; }
-        .dsn-approval-count { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 20px; padding: 0 6px; border-radius: var(--radius-xs, 2px); background: var(--signal-amber, #FBBF24); color: var(--text-inverse, #080C10); font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+        .dsn-approval-count { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 20px; padding: 0 6px; border-radius: var(--radius-xs, 2px); background: var(--signal-amber, #FBBF24); color: var(--text-inverse, #080C10); font-family: var(--font-mono); font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
         .dsn-approval-subtitle { margin: 4px 0 0; color: var(--text-muted, #8A9DB2); font-size: var(--text-xs, 0.75rem); line-height: 1.45; }
         .dsn-approval-close { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-muted, #8A9DB2); cursor: pointer; flex: 0 0 auto; }
         .dsn-approval-close:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
-        .dsn-approval-policy { display: flex; align-items: flex-start; gap: 6px; margin-top: 9px; padding: 6px 8px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-size: 10px; line-height: 1.45; }
+        .dsn-approval-policy { display: flex; align-items: flex-start; gap: 6px; margin-top: 9px; padding: 6px 8px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-size: var(--text-xs, 0.75rem); line-height: 1.45; }
         .dsn-approval-policy svg { flex: 0 0 auto; margin-top: 1px; color: var(--signal-jade, #34D399); }
         .dsn-approval-head-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; justify-content: flex-end; }
-        .dsn-approval-reject-all { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 7px; border: 1px solid var(--signal-red, #F87171); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--signal-red-text, #FCA5A5); font-size: var(--text-xs, 0.75rem); cursor: pointer; }
+        .dsn-approval-reject-all { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 7px; border: 1px solid var(--signal-red, #F87171); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--signal-red-text, #FCA5A5); font-size: var(--text-xs, 0.75rem); cursor: pointer; white-space: nowrap; flex-shrink: 0; }
         .dsn-approval-reject-all:hover { background: var(--signal-red-tint, #3B1219); }
         .dsn-approval-reject-all:disabled { opacity: 0.55; cursor: not-allowed; }
         .dsn-approval-list { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px 12px 16px; scrollbar-color: var(--border-control, #5A718F) transparent; scrollbar-width: thin; }
-        .dsn-approval-section-title { display: flex; align-items: center; gap: 6px; margin: 2px 0 7px; color: var(--text-muted, #8A9DB2); font-size: 10px; text-transform: none; letter-spacing: 0.02em; }
+        .dsn-approval-section-title { display: flex; align-items: center; gap: 6px; margin: 2px 0 7px; color: var(--text-muted, #8A9DB2); font-size: 11px; text-transform: none; letter-spacing: 0.02em; }
         .dsn-approval-section-title::after { content: ""; height: 1px; flex: 1 1 auto; background: var(--border-subtle, #1F2A37); }
         .dsn-approval-card { margin-bottom: 9px; border: 1px solid var(--border-default, #2D3B4E); border-radius: var(--radius-md, 6px); background: var(--bg-surface, #111720); overflow: hidden; }
         .dsn-approval-card.is-expired { border-color: var(--border-subtle, #1F2A37); opacity: 0.82; background: var(--bg-surface-inset, #080C10); }
@@ -285,21 +282,21 @@ export function ApprovalDrawer({
         .dsn-approval-card__icon { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: var(--bg-surface-inset, #080C10); color: var(--dsn-request-tone, #FBBF24); flex: 0 0 auto; }
         .dsn-approval-card__main { min-width: 0; flex: 1 1 auto; }
         .dsn-approval-card__idline { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-        .dsn-approval-card__worker { color: var(--text-primary, #E6EDF5); font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; font-weight: 700; }
-        .dsn-approval-card__tag { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 9px; line-height: 15px; }
-        .dsn-approval-card__tool { margin-top: 2px; color: var(--signal-amber, #FBBF24); font-family: var(--font-mono, ui-monospace, monospace); font-size: var(--text-xs, 0.75rem); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .dsn-approval-card__wait { display: inline-flex; align-items: center; gap: 3px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; white-space: nowrap; flex: 0 0 auto; }
+        .dsn-approval-card__worker { color: var(--text-primary, #E6EDF5); font-family: var(--font-mono); font-size: 11px; font-weight: 700; }
+        .dsn-approval-card__tag { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 11px; line-height: 15px; }
+        .dsn-approval-card__tool { margin-top: 2px; color: var(--signal-amber, #FBBF24); font-family: var(--font-mono); font-size: var(--text-xs, 0.75rem); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .dsn-approval-card__wait { display: inline-flex; align-items: center; gap: 3px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
         .dsn-approval-card__body { padding: 7px 9px 8px; display: flex; flex-direction: column; gap: 6px; }
-        .dsn-approval-card__args { margin: 0; padding: 5px 6px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 62px; overflow: hidden; }
+        .dsn-approval-card__args { margin: 0; padding: 5px 6px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 62px; overflow: hidden; }
         .dsn-approval-card__args.is-expanded { max-height: 240px; overflow: auto; }
-        .dsn-approval-card__args-empty { color: var(--text-muted, #8A9DB2); font-size: 10px; font-style: normal; }
-        .dsn-approval-card__meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; }
+        .dsn-approval-card__args-empty { color: var(--text-muted, #8A9DB2); font-size: 11px; font-style: normal; }
+        .dsn-approval-card__meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; }
         .dsn-approval-card__cwd { color: var(--text-secondary, #9FB0C4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-        .dsn-approval-card__conflict { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid var(--signal-orange, #FB923C); border-radius: var(--radius-xs, 2px); color: var(--signal-orange, #FB923C); background: var(--signal-orange-tint, #361E0D); font-family: var(--font-sans, "IBM Plex Sans", sans-serif); font-size: 9px; }
-        .dsn-approval-card__policy { display: flex; align-items: flex-start; gap: 4px; color: var(--text-muted, #8A9DB2); font-size: 9px; line-height: 1.4; }
+        .dsn-approval-card__conflict { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid var(--signal-orange, #FB923C); border-radius: var(--radius-xs, 2px); color: var(--signal-orange, #FB923C); background: var(--signal-orange-tint, #361E0D); font-family: var(--font-sans); font-size: 11px; }
+        .dsn-approval-card__policy { display: flex; align-items: flex-start; gap: 4px; color: var(--text-muted, #8A9DB2); font-size: var(--text-xs, 0.75rem); line-height: 1.4; }
         .dsn-approval-card__policy svg { flex: 0 0 auto; margin-top: 1px; color: var(--dsn-request-tone, #FBBF24); }
         .dsn-approval-card__actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 7px 9px; border-top: 1px solid var(--border-subtle, #1F2A37); background: var(--bg-surface, #111720); }
-        .dsn-approval-button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 27px; padding: 0 8px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-secondary, #9FB0C4); font-size: var(--text-xs, 0.75rem); cursor: pointer; transition: background var(--dur-fast, 140ms) ease, border-color var(--dur-fast, 140ms) ease, color var(--dur-fast, 140ms) ease; }
+        .dsn-approval-button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 27px; padding: 0 8px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-secondary, #9FB0C4); font-size: var(--text-xs, 0.75rem); cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: background var(--dur-fast, 140ms) ease, border-color var(--dur-fast, 140ms) ease, color var(--dur-fast, 140ms) ease; }
         .dsn-approval-button:hover:not(:disabled) { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
         .dsn-approval-button--allow { background: var(--action-approve-bg, #047857); border-color: var(--action-approve-bg, #047857); color: var(--text-primary, #FFFFFF); }
         .dsn-approval-button--allow:hover:not(:disabled) { background: var(--action-approve-hover, #059669); }
@@ -309,13 +306,13 @@ export function ApprovalDrawer({
         .dsn-approval-button--ghost:hover:not(:disabled) { border-color: var(--border-subtle, #1F2A37); }
         .dsn-approval-button:disabled { opacity: 0.46; cursor: not-allowed; }
         .dsn-approval-button--remove { margin-left: auto; color: var(--text-secondary, #9FB0C4); }
-        .dsn-approval-card__expired-note { display: flex; align-items: flex-start; gap: 5px; color: var(--text-muted, #8A9DB2); font-size: 10px; line-height: 1.45; }
-        .dsn-approval-card__error { margin: 0 9px 7px; color: var(--signal-red-text, #FCA5A5); font-size: 10px; line-height: 1.4; }
-        .dsn-approval-card__locked { display: flex; align-items: center; gap: 4px; padding: 6px 9px 0; color: var(--signal-amber, #FBBF24); font-size: 10px; line-height: 1.4; }
+        .dsn-approval-card__expired-note { display: flex; align-items: flex-start; gap: 5px; color: var(--text-muted, #8A9DB2); font-size: var(--text-xs, 0.75rem); line-height: 1.45; }
+        .dsn-approval-card__error { margin: 0 9px 7px; color: var(--signal-red-text, #FCA5A5); font-size: var(--text-xs, 0.75rem); line-height: 1.4; }
+        .dsn-approval-card__locked { display: flex; align-items: center; gap: 4px; padding: 6px 9px 0; color: var(--signal-amber, #FBBF24); font-size: var(--text-xs, 0.75rem); line-height: 1.4; }
         .dsn-approval-empty { padding: 34px 16px; text-align: center; color: var(--text-muted, #8A9DB2); font-size: var(--text-sm, 0.8125rem); }
         .dsn-approval-empty-icon { display: flex; justify-content: center; margin-bottom: 8px; color: var(--signal-jade, #34D399); }
         .dsn-approval-spin { animation: dsn-approval-spin 0.9s linear infinite; }
-        .dsn-approval-footer { flex: 0 0 auto; padding: 8px 14px; border-top: 1px solid var(--border-default, #2D3B4E); color: var(--text-muted, #8A9DB2); font-size: 9px; line-height: 1.4; }
+        .dsn-approval-footer { flex: 0 0 auto; padding: 8px 14px; border-top: 1px solid var(--border-default, #2D3B4E); color: var(--text-muted, #8A9DB2); font-size: var(--text-xs, 0.75rem); line-height: 1.4; }
         .dsn-approval-reject-dialog { width: min(420px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-md, 6px); background: var(--bg-surface-elevated, #17202C); color: var(--text-primary, #E6EDF5); }
         .dsn-approval-reject-dialog::backdrop { background: var(--bg-backdrop, rgba(8, 12, 16, 0.72)); }
         .dsn-approval-reject-dialog__body { padding: 14px; }
@@ -344,20 +341,22 @@ export function ApprovalDrawer({
             <div className="dsn-approval-title-wrap">
               <h2 className="dsn-approval-title" id={titleId}>
                 <span className="dsn-approval-title-icon"><AwaitingApprovalIcon size={18} aria-hidden="true" /></span>
-                Approval queue
+                {t("approval.title")}
                 <span className="dsn-approval-count" aria-hidden="true">{pendingCount}</span>
               </h2>
               <p className="dsn-approval-subtitle">
-                {pendingCount === 0 ? "No permission requests waiting." : `${pendingCount} request${pendingCount === 1 ? "" : "s"} awaiting a single-use decision.`}
+                {pendingCount === 0
+                  ? t("approval.subtitle.none")
+                  : t(pendingCount === 1 ? "approval.subtitle.one" : "approval.subtitle.other", { count: pendingCount })}
               </p>
             </div>
-            <button ref={closeButtonRef} type="button" className="dsn-approval-close" onClick={onClose} aria-label="Close approval queue">
+            <button ref={closeButtonRef} type="button" className="dsn-approval-close" onClick={onClose} aria-label={t("approval.closeAria")}>
               <CloseIcon size={16} aria-hidden="true" />
             </button>
           </div>
           <div className="dsn-approval-policy">
             <LockIcon size={12} aria-hidden="true" />
-            <span>Least privilege · each decision applies to one request in one session. Bulk allow is intentionally unavailable.</span>
+            <span>{t("approval.policyGuard")}</span>
           </div>
           {onRejectAll ? (
             <div className="dsn-approval-head-actions">
@@ -368,7 +367,7 @@ export function ApprovalDrawer({
                 disabled={pendingCount === 0 || rejectAllBusy}
               >
                 <RejectIcon size={11} aria-hidden="true" />
-                Reject all pending
+                {t("approval.rejectAll")}
               </button>
             </div>
           ) : null}
@@ -378,13 +377,13 @@ export function ApprovalDrawer({
           {pendingCount === 0 && expired.length === 0 ? (
             <div className="dsn-approval-empty">
               <span className="dsn-approval-empty-icon"><ShieldIcon size={26} aria-hidden="true" /></span>
-              Nothing needs review. Pending permission requests arrive here without interrupting the current view.
+              {t("approval.empty")}
             </div>
           ) : null}
 
           {pending.length > 0 ? (
             <>
-              <div className="dsn-approval-section-title">Pending queue · {pending.length}</div>
+              <div className="dsn-approval-section-title">{t("approval.pendingSection", { count: pending.length })}</div>
               {pending.map((request) => {
                 const waitMs = Math.max(0, nowMs - request.created_at_ms);
                 const argsText = request.args_summary ?? stringifyArgs(request.args);
@@ -399,7 +398,7 @@ export function ApprovalDrawer({
                     key={request.request_id}
                     className="dsn-approval-card"
                     style={{ "--dsn-request-tone": requestTone(request) } as CSSProperties}
-                    aria-label={`Approval request from ${request.worker_id ?? request.session_id} for ${request.tool_name}`}
+                    aria-label={t("approval.requestAria", { id: request.worker_id ?? request.session_id, tool: request.tool_name })}
                   >
                     <div className="dsn-approval-card__head">
                       <span className="dsn-approval-card__icon" aria-hidden="true">
@@ -411,12 +410,12 @@ export function ApprovalDrawer({
                           {request.batch_id ? (
                             <span className="dsn-approval-card__tag"><BatchIcon size={9} aria-hidden="true" />{request.batch_id}</span>
                           ) : (
-                            <span className="dsn-approval-card__tag">Sync</span>
+                            <span className="dsn-approval-card__tag">{t("mode.sync")}</span>
                           )}
                         </div>
                         <div className="dsn-approval-card__tool">{request.tool_name}</div>
                       </div>
-                      <span className="dsn-approval-card__wait" title="Waiting time">
+                      <span className="dsn-approval-card__wait" title={t("approval.waitingTime")}>
                         <ClockIcon size={10} aria-hidden="true" />
                         {formatWait(waitMs)}
                       </span>
@@ -424,38 +423,38 @@ export function ApprovalDrawer({
                     <div className="dsn-approval-card__body">
                       {argsText ? (
                         <>
-                          <pre className={`dsn-approval-card__args${argsExpanded ? " is-expanded" : ""}`} aria-label="Tool arguments summary">{argsText}</pre>
+                          <pre className={`dsn-approval-card__args${argsExpanded ? " is-expanded" : ""}`} aria-label={t("approval.argsSummaryAria")}>{argsText}</pre>
                           {isLong ? (
                             <button type="button" className="dsn-approval-button dsn-approval-button--ghost" onClick={() => toggleArgs(request.request_id)} aria-expanded={argsExpanded}>
                               {argsExpanded ? <ChevronUpIcon size={10} aria-hidden="true" /> : <ChevronDownIcon size={10} aria-hidden="true" />}
-                              {argsExpanded ? "Collapse arguments" : "Show full arguments"}
+                              {argsExpanded ? t("action.collapseArguments") : t("action.showFullArguments")}
                             </button>
                           ) : null}
                         </>
                       ) : (
-                        <span className="dsn-approval-card__args-empty">No parameter preview provided.</span>
+                        <span className="dsn-approval-card__args-empty">{t("approval.noPreview")}</span>
                       )}
                       <div className="dsn-approval-card__meta">
                         <span className="dsn-approval-card__cwd" title={request.cwd}>cwd: {request.cwd}</span>
                         {request.workspace_conflict ? (
                           <span className="dsn-approval-card__conflict">
                             <WriteConflictShieldIcon size={10} aria-hidden="true" />
-                            Write conflict
+                            {t("conflict.writeRisk")}
                           </span>
                         ) : null}
                       </div>
                       <div className="dsn-approval-card__policy">
                         {readOnly ? <ReadOnlyLockIcon size={11} aria-hidden="true" /> : request.workspace_conflict ? <WriteConflictShieldIcon size={11} aria-hidden="true" /> : <WarningIcon size={11} aria-hidden="true" />}
-                        <span>{policyHint(request)}</span>
+                        <span>{request.policy_hint ?? t(policyHintKey(request))}</span>
                       </div>
                     </div>
                     {resolveError?.requestId === request.request_id ? (
-                      <div className="dsn-approval-card__error" role="alert">{resolveError.message}</div>
+                      <div className="dsn-approval-card__error" role="alert">{t(resolveError.key)}</div>
                     ) : null}
                     {approvalLocked ? (
                       <div className="dsn-approval-card__locked" role="note">
                         <LockIcon size={10} aria-hidden="true" />
-                        <span>{lockLabel}</span>
+                        <span>{t("approval.locked")}</span>
                       </div>
                     ) : null}
                     <div className="dsn-approval-card__actions">
@@ -464,25 +463,25 @@ export function ApprovalDrawer({
                         className="dsn-approval-button dsn-approval-button--allow"
                         onClick={() => { void handleResolve(request, "allow_once"); }}
                         disabled={busyAction !== null || approvalLocked}
-                        aria-label={approvalLocked ? `${lockLabel} (allow once disabled)` : `Allow once for ${request.worker_id ?? request.session_id}`}
+                        aria-label={approvalLocked ? t("approval.allowUnavailableAria") : t("approval.allowOnceForAria", { id: request.worker_id ?? request.session_id })}
                       >
                         {busyDecision === "allow_once" ? <SpinnerIcon size={11} className="dsn-approval-spin" aria-hidden="true" /> : <ApproveIcon size={11} aria-hidden="true" />}
-                        {busyDecision === "allow_once" ? "Allowing..." : "Allow once"}
+                        {busyDecision === "allow_once" ? t("approval.allowing") : t("approval.allowOnce")}
                       </button>
                       <button
                         type="button"
                         className="dsn-approval-button dsn-approval-button--reject"
                         onClick={() => { void handleResolve(request, "reject_once"); }}
                         disabled={busyAction !== null || approvalLocked}
-                        aria-label={approvalLocked ? `${lockLabel} (reject once disabled)` : `Reject once for ${request.worker_id ?? request.session_id}`}
+                        aria-label={approvalLocked ? t("approval.rejectUnavailableAria") : t("approval.rejectOnceForAria", { id: request.worker_id ?? request.session_id })}
                       >
                         {busyDecision === "reject_once" ? <SpinnerIcon size={11} className="dsn-approval-spin" aria-hidden="true" /> : <RejectIcon size={11} aria-hidden="true" />}
-                        {busyDecision === "reject_once" ? "Rejecting..." : "Reject once"}
+                        {busyDecision === "reject_once" ? t("approval.rejecting") : t("approval.rejectOnce")}
                       </button>
                       {onInspect ? (
                         <button type="button" className="dsn-approval-button dsn-approval-button--ghost" onClick={() => onInspect(request.request_id)}>
                           <EyeIcon size={11} aria-hidden="true" />
-                          Inspect
+                          {t("approval.inspect")}
                         </button>
                       ) : null}
                     </div>
@@ -494,15 +493,15 @@ export function ApprovalDrawer({
 
           {expired.length > 0 ? (
             <>
-              <div className="dsn-approval-section-title">Closed · {expired.length}</div>
+              <div className="dsn-approval-section-title">{t("approval.closedSection", { count: expired.length })}</div>
               {expired.map((request) => (
-                <article key={request.request_id} className="dsn-approval-card is-expired" aria-label="Expired approval request">
+                <article key={request.request_id} className="dsn-approval-card is-expired" aria-label={t("approval.expiredAria")}>
                   <div className="dsn-approval-card__head">
                     <span className="dsn-approval-card__icon" aria-hidden="true"><InfoIcon size={14} /></span>
                     <div className="dsn-approval-card__main">
                       <div className="dsn-approval-card__idline">
                         <span className="dsn-approval-card__worker">{request.worker_id ?? request.session_id}</span>
-                        <span className="dsn-approval-card__tag">{decisionLabel(request)}</span>
+                        <span className="dsn-approval-card__tag">{t(decisionKey(request))}</span>
                       </div>
                       <div className="dsn-approval-card__tool" style={{ color: TOKENS.textMuted }}>{request.tool_name}</div>
                     </div>
@@ -510,18 +509,18 @@ export function ApprovalDrawer({
                   <div className="dsn-approval-card__body">
                     <div className="dsn-approval-card__expired-note">
                       <InfoIcon size={11} aria-hidden="true" />
-                      <span>{request.close_reason ?? "Approval closed because the session was cancelled or the request timed out. No decision was sent."}</span>
+                      <span>{request.close_reason ?? t("approval.expiredNote")}</span>
                     </div>
                     <div className="dsn-approval-card__meta">
                       <span className="dsn-approval-card__cwd" title={request.cwd}>cwd: {request.cwd}</span>
                     </div>
                   </div>
                   <div className="dsn-approval-card__actions">
-                    <button type="button" className="dsn-approval-button dsn-approval-button--allow" disabled aria-label="Allow once unavailable for expired request">Allow once</button>
-                    <button type="button" className="dsn-approval-button dsn-approval-button--reject" disabled aria-label="Reject once unavailable for expired request">Reject once</button>
+                    <button type="button" className="dsn-approval-button dsn-approval-button--allow" disabled aria-label={t("approval.allowUnavailableAria")}>{t("approval.allowOnce")}</button>
+                    <button type="button" className="dsn-approval-button dsn-approval-button--reject" disabled aria-label={t("approval.rejectUnavailableAria")}>{t("approval.rejectOnce")}</button>
                     <button type="button" className="dsn-approval-button dsn-approval-button--remove" onClick={() => onDismiss(request.request_id)}>
                       <CloseIcon size={11} aria-hidden="true" />
-                      Remove
+                      {t("approval.remove")}
                     </button>
                   </div>
                 </article>
@@ -531,7 +530,7 @@ export function ApprovalDrawer({
         </div>
 
         <footer className="dsn-approval-footer">
-          Single-request approvals only. Cancel has priority: a cancelled session automatically expires its pending approvals without an error.
+          {t("approval.footer")}
         </footer>
       </aside>
 
@@ -549,17 +548,17 @@ export function ApprovalDrawer({
         }}
       >
         <div className="dsn-approval-reject-dialog__body">
-          <h2 className="dsn-approval-reject-dialog__title" id="dsn-reject-all-title">Reject all pending approvals?</h2>
+          <h2 className="dsn-approval-reject-dialog__title" id="dsn-reject-all-title">{t("approval.rejectAll.title")}</h2>
           <p className="dsn-approval-reject-dialog__text">
-            This sends reject-once for all {pendingCount} pending requests across every worker. It does not change the approval policy or allow any tool.
+            {t("approval.rejectAll.body", { count: pendingCount })}
           </p>
-          {rejectAllError ? <p className="dsn-approval-card__error" role="alert">{rejectAllError}</p> : null}
+          {rejectAllError ? <p className="dsn-approval-card__error" role="alert">{t(rejectAllError)}</p> : null}
         </div>
         <div className="dsn-approval-reject-dialog__actions">
-          <button type="button" className="dsn-approval-button" onClick={() => setRejectAllOpen(false)} disabled={rejectAllBusy}>Keep pending</button>
+          <button type="button" className="dsn-approval-button" onClick={() => setRejectAllOpen(false)} disabled={rejectAllBusy}>{t("approval.keepPending")}</button>
           <button type="button" className="dsn-approval-button dsn-approval-button--reject" onClick={() => { void handleRejectAll(); }} disabled={rejectAllBusy}>
             {rejectAllBusy ? <SpinnerIcon size={11} className="dsn-approval-spin" aria-hidden="true" /> : <RejectIcon size={11} aria-hidden="true" />}
-            {rejectAllBusy ? "Rejecting..." : "Reject all pending"}
+            {rejectAllBusy ? t("approval.rejecting") : t("approval.rejectAll")}
           </button>
         </div>
       </dialog>

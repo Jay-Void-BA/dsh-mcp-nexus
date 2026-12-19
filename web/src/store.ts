@@ -30,6 +30,12 @@ import {
   patchConfig,
   resolveApproval as apiResolveApproval,
 } from './api';
+import { translate } from './i18n';
+import type {
+  I18nRef,
+  TranslationKey,
+  TranslationParams,
+} from './i18n';
 import type {
   ApprovalPolicy,
   BatchSummary,
@@ -113,6 +119,8 @@ export interface ConsoleState {
   sessionEvents: Record<string, ConsoleEvent[]>;
   eventsLoading: Record<string, boolean>;
   eventsHasMore: Record<string, boolean>;
+  /** Batch ids explicitly collapsed in the Antigravity → DSH tree. */
+  collapsedBatches: Record<string, boolean>;
 
   filter: SessionFilter;
   density: DensityMode;
@@ -122,6 +130,8 @@ export interface ConsoleState {
   toasts: Toast[];
   /** Polite aria-atomic announcement for approval count / reconnect recovery. */
   liveAnnouncement: string;
+  /** Structured copy for instant locale re-rendering of the live region. */
+  liveAnnouncementRef?: I18nRef | null;
   systemNotices: SystemNotice[];
   resolvingApprovals: Record<string, boolean>;
   cancellingSessions: Record<string, boolean>;
@@ -140,6 +150,12 @@ export interface ConsoleActions {
   reconnect(): void;
   refreshSnapshot(): Promise<SnapshotResponse | null>;
   selectSession(sessionId: string | null): void;
+  /** Expand a collapsed parent batch when locating/selecting a session. */
+  ensureSessionVisible(sessionId: string): void;
+  toggleBatchCollapsed(batchId: string): void;
+  setBatchCollapsed(batchId: string, collapsed: boolean): void;
+  expandAllBatches(): void;
+  collapseAllBatches(batchIds: string[]): void;
   loadSessionEvents(sessionId: string, options?: LoadSessionEventsOptions): Promise<void>;
   /** Transparent backwards pagination via before_seq. */
   loadOlderEvents(sessionId: string): Promise<void>;
@@ -219,6 +235,17 @@ export function shallowEqual<T>(left: T, right: T): boolean {
   return leftKeys.every((key) => Object.is(leftRecord[key], rightRecord[key]));
 }
 
+function i18nRef(
+  key: TranslationKey,
+  params?: TranslationParams,
+): I18nRef {
+  return params ? { key, params } : { key };
+}
+
+function englishText(key: TranslationKey, params?: TranslationParams): string {
+  return translate('en', key, params);
+}
+
 function createToast(input: ToastInput): Toast {
   const tone: Toast['tone'] =
     input.kind === 'success'
@@ -228,25 +255,47 @@ function createToast(input: ToastInput): Toast {
         : input.kind === 'error'
           ? 'danger'
           : 'neutral';
+  // Structured refs win when present so the legacy text fields always carry an
+  // English fallback, even if a caller passes copy in a different language.
+  const title = input.titleRef
+    ? englishText(input.titleRef.key, input.titleRef.params)
+    : input.title;
+  const message = input.messageRef
+    ? englishText(input.messageRef.key, input.messageRef.params)
+    : input.message;
   return {
     id: input.id ?? uid('toast'),
     tone,
-    text: input.message ? input.title + ' · ' + input.message : input.title,
+    text: message ? title + ' · ' + message : title,
     kind: input.kind,
-    title: input.title,
-    message: input.message,
+    title,
+    message,
+    titleRef: input.titleRef,
+    messageRef: input.messageRef,
     createdAt: input.createdAt ?? Date.now(),
     timeoutMs: input.timeoutMs ?? 5000,
   };
 }
 
-function createNotice(kind: SystemNotice['kind'], message: string, sessionId?: string): SystemNotice {
+interface NoticeSeed {
+  kind: SystemNotice['kind'];
+  message: string;
+  title?: string;
+  titleRef?: I18nRef;
+  messageRef?: I18nRef;
+  sessionId?: string;
+}
+
+function createNotice(seed: NoticeSeed): SystemNotice {
   return {
     id: uid('notice'),
-    kind,
-    message,
+    kind: seed.kind,
+    message: seed.message,
+    title: seed.title,
+    titleRef: seed.titleRef,
+    messageRef: seed.messageRef,
     createdAt: Date.now(),
-    sessionId,
+    sessionId: seed.sessionId,
   };
 }
 
@@ -263,6 +312,14 @@ function mergeLifecycleSession(
   tsMs: number,
   existing: SessionSummary | undefined,
 ): SessionSummary {
+  const isError = payload.status === 'error';
+  // A successful/active lifecycle transition retires stale diagnostics.
+  const clearsDiagnostics =
+    payload.status === 'queued' ||
+    payload.status === 'thinking' ||
+    payload.status === 'tool-running' ||
+    payload.status === 'completed' ||
+    payload.status === 'cancelled';
   return {
     session_id: payload.session_id,
     batch_id: payload.batch_id,
@@ -291,6 +348,22 @@ function mergeLifecycleSession(
     context_limit: existing?.context_limit ?? 0,
     output_tokens: existing?.output_tokens ?? 0,
     exit_reason: payload.exit_reason,
+    error_code:
+      clearsDiagnostics
+        ? null
+        : payload.error_code ??
+          (isError
+            ? existing?.error_code ?? payload.exit_reason ?? null
+            : existing?.error_code ?? null),
+    error_message:
+      clearsDiagnostics
+        ? null
+        : payload.error_message ??
+          payload.error ??
+          existing?.error_message ??
+          null,
+    stderr_tail:
+      clearsDiagnostics ? null : payload.stderr_tail ?? existing?.stderr_tail ?? null,
     cancelling: payload.cancelling,
     pending_approval_count: payload.pending_approval_count,
     pid: payload.pid,
@@ -325,16 +398,50 @@ function applyUpdateToSession(
       }
       break;
     }
-    case 'usage_update':
-      updated.context_tokens = payload.context_tokens ?? current.context_tokens;
-      updated.context_limit = payload.context_limit ?? current.context_limit;
-      updated.output_tokens = payload.output_tokens ?? current.output_tokens;
+    case 'usage_update': {
+      // Bug 5: ACP may emit missing/zero counters before the first real usage
+      // frame. Never let a zero overwrite a positive value already observed.
+      const contextTokens = payload.context_tokens ?? 0;
+      const contextLimit = payload.context_limit ?? 0;
+      const outputTokens = payload.output_tokens ?? 0;
+      if (contextTokens > 0) updated.context_tokens = contextTokens;
+      if (contextLimit > 0) updated.context_limit = contextLimit;
+      if (outputTokens > 0) updated.output_tokens = outputTokens;
       break;
+    }
     default:
       break;
   }
 
   return updated;
+}
+
+/**
+ * Snapshot payloads can legitimately omit usage for older rows. Keep positive
+ * counters already observed instead of replacing them with zero values.
+ */
+function preservePositiveUsage(
+  incoming: SessionSummary,
+  existing: SessionSummary | undefined,
+): SessionSummary {
+  if (!existing) return incoming;
+  return {
+    ...incoming,
+    context_tokens:
+      incoming.context_tokens > 0 ? incoming.context_tokens : existing.context_tokens,
+    context_limit:
+      incoming.context_limit > 0 ? incoming.context_limit : existing.context_limit,
+    output_tokens:
+      incoming.output_tokens > 0 ? incoming.output_tokens : existing.output_tokens,
+    error_code:
+      incoming.error_code ?? (incoming.status === 'error' ? existing.error_code ?? null : null),
+    error_message:
+      incoming.error_message ??
+      (incoming.status === 'error' ? existing.error_message ?? null : null),
+    stderr_tail:
+      incoming.stderr_tail ??
+      (incoming.status === 'error' ? existing.stderr_tail ?? null : null),
+  };
 }
 
 function buildWsUrl(lastSeq: number): string {
@@ -454,12 +561,14 @@ function createInitialState(): ConsoleState {
     sessionEvents: {},
     eventsLoading: {},
     eventsHasMore: {},
+    collapsedBatches: {},
     filter: { ...DEFAULT_FILTER, statuses: [] },
     density: readStoredDensity(),
     focusMode: false,
     cancelConfirm: null,
     toasts: [],
     liveAnnouncement: '',
+    liveAnnouncementRef: null,
     systemNotices: [],
     resolvingApprovals: {},
     cancellingSessions: {},
@@ -580,7 +689,14 @@ export class ConsoleStore implements ConsoleActions {
       this.applySnapshot(snapshot, false);
     } catch (error) {
       if (!this.shouldRun) return;
-      this.addNotice('error', 'Snapshot failed: ' + describeError(error));
+      const detail = describeError(error);
+      this.addNotice({
+        kind: 'error',
+        message: 'Snapshot failed: ' + detail,
+        title: 'Gateway error',
+        titleRef: i18nRef('banner.gatewayError'),
+        messageRef: i18nRef('notice.snapshotFailed', { error: detail }),
+      });
     }
     if (!this.shouldRun) return;
     this.openSocket();
@@ -596,7 +712,14 @@ export class ConsoleStore implements ConsoleActions {
     try {
       socket = new WebSocket(buildWsUrl(this.state.lastSeq));
     } catch (error) {
-      this.addNotice('error', 'WebSocket open failed: ' + describeError(error));
+      const detail = describeError(error);
+      this.addNotice({
+        kind: 'error',
+        message: 'WebSocket open failed: ' + detail,
+        title: 'Gateway error',
+        titleRef: i18nRef('banner.gatewayError'),
+        messageRef: i18nRef('notice.websocketOpenFailed', { error: detail }),
+      });
       this.scheduleReconnect();
       return;
     }
@@ -897,8 +1020,13 @@ export class ConsoleStore implements ConsoleActions {
           const count = state.pendingApprovals.filter(
             (approval) => approval.session_id === payload.session_id,
           ).length;
-          state.liveAnnouncement =
-            count === 1 ? '1 approval pending' : count + ' approvals pending';
+          const announcementKey: TranslationKey =
+            count === 1
+              ? 'announce.approvalsPending.one'
+              : 'announce.approvalsPending.other';
+          const announcementParams = { count };
+          state.liveAnnouncement = englishText(announcementKey, announcementParams);
+          state.liveAnnouncementRef = i18nRef(announcementKey, announcementParams);
           state.sessions[sessionIndex] = {
             ...state.sessions[sessionIndex],
             status: 'awaiting-approval',
@@ -912,7 +1040,12 @@ export class ConsoleStore implements ConsoleActions {
             createToast({
               kind: 'warning',
               title: 'Permission required',
+              titleRef: i18nRef('toast.permissionRequired.title'),
               message: payload.tool_name + ' · ' + payload.cwd,
+              messageRef: i18nRef('toast.permissionRequired.message', {
+                tool: payload.tool_name,
+                cwd: payload.cwd,
+              }),
               timeoutMs: 6000,
             }),
           );
@@ -937,8 +1070,13 @@ export class ConsoleStore implements ConsoleActions {
           const count = state.pendingApprovals.filter(
             (approval) => approval.session_id === sessionId,
           ).length;
-          state.liveAnnouncement =
-            count === 1 ? '1 approval pending' : count + ' approvals pending';
+          const announcementKey: TranslationKey =
+            count === 1
+              ? 'announce.approvalsPending.one'
+              : 'announce.approvalsPending.other';
+          const announcementParams = { count };
+          state.liveAnnouncement = englishText(announcementKey, announcementParams);
+          state.liveAnnouncementRef = i18nRef(announcementKey, announcementParams);
           const current = state.sessions[sessionIndex];
           state.sessions[sessionIndex] = {
             ...current,
@@ -951,11 +1089,12 @@ export class ConsoleStore implements ConsoleActions {
         if (payload.decision === 'expired_cancelled') {
           state.systemNotices = state.systemNotices
             .concat(
-              createNotice(
-                'info',
-                'Approval closed because the session was cancelled',
+              createNotice({
+                kind: 'info',
+                message: 'Approval closed because the session was cancelled',
+                messageRef: i18nRef('notice.approvalClosedCancelled'),
                 sessionId,
-              ),
+              }),
             )
             .slice(-50);
         }
@@ -1002,10 +1141,18 @@ export class ConsoleStore implements ConsoleActions {
         } else if (payload.phase === 'gap_exceeded') {
           state.connection = 'resyncing';
           state.resyncing = true;
-          const message =
-            'Reconnected · Synced from snapshot (older frames available via SQLite history)';
+          const message = englishText('stream.divider.gapExceeded');
+          const dividerRef = i18nRef('stream.divider.gapExceeded');
           state.systemNotices = state.systemNotices
-            .concat(createNotice('sync', message))
+            .concat(
+              createNotice({
+                kind: 'sync',
+                message,
+                title: 'Event gap exceeded',
+                titleRef: i18nRef('banner.gapTitle'),
+                messageRef: dividerRef,
+              }),
+            )
             .slice(-50);
           const selected = state.selectedSessionId;
           if (selected) {
@@ -1020,6 +1167,8 @@ export class ConsoleStore implements ConsoleActions {
                 turn_id: 'system',
                 block_id: 'system-divider-' + event.seq_id,
                 delta: message,
+                code: 'gap_exceeded',
+                i18nRef: dividerRef,
               },
             };
             const existing = state.sessionEvents[selected] ?? [];
@@ -1051,7 +1200,14 @@ export class ConsoleStore implements ConsoleActions {
       if (!this.shouldRun) return;
       this.applySnapshot(snapshot, true);
     } catch (error) {
-      this.addNotice('error', 'Snapshot resync failed: ' + describeError(error));
+      const detail = describeError(error);
+      this.addNotice({
+        kind: 'error',
+        message: 'Snapshot resync failed: ' + detail,
+        title: 'Gateway error',
+        titleRef: i18nRef('banner.gatewayError'),
+        messageRef: i18nRef('notice.resyncFailed', { error: detail }),
+      });
     } finally {
       this.resyncInFlight = false;
       if (this.shouldRun) {
@@ -1064,6 +1220,9 @@ export class ConsoleStore implements ConsoleActions {
   private applySnapshot(snapshot: SnapshotResponse, fromResync: boolean): void {
     const seen = new Set<string>();
     const sessions: SessionSummary[] = [];
+    const previousById = new Map(
+      this.state.sessions.map((session) => [session.session_id, session]),
+    );
     for (const list of [
       snapshot.sessions_active,
       snapshot.sessions_queued,
@@ -1072,7 +1231,9 @@ export class ConsoleStore implements ConsoleActions {
       for (const session of list) {
         if (seen.has(session.session_id)) continue;
         seen.add(session.session_id);
-        sessions.push(session);
+        sessions.push(
+          preservePositiveUsage(session, previousById.get(session.session_id)),
+        );
       }
     }
 
@@ -1116,10 +1277,13 @@ export class ConsoleStore implements ConsoleActions {
       this.applySnapshot(snapshot, false);
       return snapshot;
     } catch (error) {
+      const detail = describeError(error);
       this.pushToast({
         kind: 'error',
         title: 'Snapshot refresh failed',
-        message: describeError(error),
+        titleRef: i18nRef('toast.snapshotRefreshFailed.title'),
+        message: detail,
+        messageRef: i18nRef('toast.errorDetail', { error: detail }),
       });
       return null;
     }
@@ -1127,21 +1291,26 @@ export class ConsoleStore implements ConsoleActions {
 
   private announcePendingApprovals(): void {
     const count = this.state.pendingApprovals.length;
+    const key: TranslationKey =
+      count === 0
+        ? 'announce.connectionRestored'
+        : count === 1
+          ? 'announce.approvalsPending.one'
+          : 'announce.approvalsPending.other';
+    const params = count === 0 ? undefined : { count };
     this.patch(() => ({
-      liveAnnouncement:
-        count === 0
-          ? 'Connection restored · live stream resumed'
-          : count === 1
-            ? '1 approval pending'
-            : count + ' approvals pending',
+      liveAnnouncement: englishText(key, params),
+      liveAnnouncementRef: i18nRef(key, params),
     }));
     if (count === 0) return;
+    const toastKey: TranslationKey =
+      count === 1
+        ? 'toast.permissionAwaiting.one'
+        : 'toast.permissionAwaiting.other';
     this.pushToast({
       kind: 'warning',
-      title:
-        count === 1
-          ? '1 permission request awaiting approval'
-          : count + ' permission requests awaiting approval',
+      title: englishText(toastKey, { count }),
+      titleRef: i18nRef(toastKey, { count }),
       timeoutMs: 8000,
     });
   }
@@ -1149,10 +1318,70 @@ export class ConsoleStore implements ConsoleActions {
   /* ------------------------- selection + events ------------------------- */
 
   selectSession = (sessionId: string | null): void => {
-    this.patch(() => ({ selectedSessionId: sessionId }));
+    const session = sessionId
+      ? this.state.sessions.find((item) => item.session_id === sessionId)
+      : undefined;
+    const parentBatchId = session?.batch_id ?? null;
+    const expandBatchId =
+      parentBatchId !== null &&
+      this.state.collapsedBatches[parentBatchId] === true
+        ? parentBatchId
+        : null;
+    this.patch((state) => ({
+      selectedSessionId: sessionId,
+      ...(expandBatchId !== null
+        ? {
+            collapsedBatches: {
+              ...state.collapsedBatches,
+              [expandBatchId]: false,
+            },
+          }
+        : {}),
+    }));
     if (sessionId && this.state.sessionEvents[sessionId] === undefined) {
       void this.loadSessionEvents(sessionId);
     }
+  };
+
+  ensureSessionVisible = (sessionId: string): void => {
+    const session = this.state.sessions.find((item) => item.session_id === sessionId);
+    const batchId = session?.batch_id;
+    if (!batchId || this.state.collapsedBatches[batchId] !== true) return;
+    this.patch((state) => ({
+      collapsedBatches: { ...state.collapsedBatches, [batchId]: false },
+    }));
+  };
+
+  toggleBatchCollapsed = (batchId: string): void => {
+    if (!batchId) return;
+    this.patch((state) => ({
+      collapsedBatches: {
+        ...state.collapsedBatches,
+        [batchId]: state.collapsedBatches[batchId] !== true,
+      },
+    }));
+  };
+
+  setBatchCollapsed = (batchId: string, collapsed: boolean): void => {
+    if (!batchId) return;
+    this.patch((state) => ({
+      collapsedBatches: { ...state.collapsedBatches, [batchId]: collapsed },
+    }));
+  };
+
+  expandAllBatches = (): void => {
+    this.patch(() => ({ collapsedBatches: {} }));
+  };
+
+  collapseAllBatches = (batchIds: string[]): void => {
+    if (batchIds.length === 0) return;
+    this.patch((state) => {
+      const collapsedBatches = { ...state.collapsedBatches };
+      for (const batchId of batchIds) {
+        if (batchId) collapsedBatches[batchId] = true;
+      }
+      return { collapsedBatches };
+    });
   };
 
   loadSessionEvents = async (
@@ -1199,10 +1428,13 @@ export class ConsoleStore implements ConsoleActions {
         };
       });
     } catch (error) {
+      const detail = describeError(error);
       this.pushToast({
         kind: 'error',
         title: 'Failed to load session events',
-        message: describeError(error),
+        titleRef: i18nRef('toast.eventsLoadFailed.title'),
+        message: detail,
+        messageRef: i18nRef('toast.errorDetail', { error: detail }),
       });
     } finally {
       this.patch((state) => ({
@@ -1337,7 +1569,12 @@ export class ConsoleStore implements ConsoleActions {
         this.pushToast({
           kind: 'success',
           title: 'Cancel requested',
+          titleRef: i18nRef('toast.cancelRequested.title'),
           message: sessionId + ' · ' + response.status,
+          messageRef: i18nRef('toast.cancelRequested.message', {
+            id: sessionId,
+            status: response.status,
+          }),
         });
       } catch (error) {
         // A failed cancel must release the optimistic flag, otherwise the
@@ -1347,10 +1584,13 @@ export class ConsoleStore implements ConsoleActions {
             session.session_id === sessionId ? { ...session, cancelling: false } : session,
           ),
         }));
+        const detail = describeError(error);
         this.pushToast({
           kind: 'error',
           title: 'Cancel failed',
-          message: describeError(error),
+          titleRef: i18nRef('toast.cancelFailed.title'),
+          message: detail,
+          messageRef: i18nRef('toast.errorDetail', { error: detail }),
         });
       } finally {
         this.patch((state) => ({
@@ -1376,13 +1616,21 @@ export class ConsoleStore implements ConsoleActions {
       this.pushToast({
         kind: 'success',
         title: 'Batch cancel requested',
+        titleRef: i18nRef('toast.batchCancelRequested.title'),
         message: batchId + ' · ' + response.items.length + ' sessions',
+        messageRef: i18nRef('toast.batchCancelRequested.message', {
+          batch: batchId,
+          count: response.items.length,
+        }),
       });
     } catch (error) {
+      const detail = describeError(error);
       this.pushToast({
         kind: 'error',
         title: 'Batch cancel failed',
-        message: describeError(error),
+        titleRef: i18nRef('toast.batchCancelFailed.title'),
+        message: detail,
+        messageRef: i18nRef('toast.errorDetail', { error: detail }),
       });
     }
   };
@@ -1416,9 +1664,9 @@ export class ConsoleStore implements ConsoleActions {
     this.toastTimers.set(toast.id, handle);
   }
 
-  private addNotice(kind: SystemNotice['kind'], message: string, sessionId?: string): void {
+  private addNotice(seed: NoticeSeed): void {
     this.patch((state) => ({
-      systemNotices: state.systemNotices.concat(createNotice(kind, message, sessionId)).slice(-50),
+      systemNotices: state.systemNotices.concat(createNotice(seed)).slice(-50),
     }));
   }
 
@@ -1443,8 +1691,19 @@ export class ConsoleStore implements ConsoleActions {
     if (sessionId && this.isSessionCancelling(sessionId)) {
       const message =
         'Approval locked · ' + sessionId + ' is cancelling; the request will expire automatically.';
-      this.addNotice('info', message, sessionId);
-      this.pushToast({ kind: 'info', title: 'Approval locked', message });
+      this.addNotice({
+        kind: 'info',
+        message,
+        messageRef: i18nRef('notice.approvalLocked', { id: sessionId }),
+        sessionId,
+      });
+      this.pushToast({
+        kind: 'info',
+        title: 'Approval locked',
+        titleRef: i18nRef('toast.approvalLocked.title'),
+        message,
+        messageRef: i18nRef('toast.approvalLocked.message', { id: sessionId }),
+      });
       return;
     }
     if (this.state.resolvingApprovals[requestId]) return;
@@ -1464,7 +1723,12 @@ export class ConsoleStore implements ConsoleActions {
       this.clearApprovalActionIds(requestId);
       this.removeApproval(requestId, sessionId);
       if (result.expiredCancelled) {
-        this.addNotice('info', 'Approval closed because the session was cancelled', sessionId);
+        this.addNotice({
+          kind: 'info',
+          message: 'Approval closed because the session was cancelled',
+          messageRef: i18nRef('notice.approvalClosedCancelled'),
+          sessionId,
+        });
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
@@ -1472,12 +1736,20 @@ export class ConsoleStore implements ConsoleActions {
       }
       if (error instanceof ApiError && error.code === 'expired_cancelled') {
         this.removeApproval(requestId, sessionId);
-        this.addNotice('info', 'Approval closed because the session was cancelled', sessionId);
+        this.addNotice({
+          kind: 'info',
+          message: 'Approval closed because the session was cancelled',
+          messageRef: i18nRef('notice.approvalClosedCancelled'),
+          sessionId,
+        });
       } else {
+        const detail = describeError(error);
         this.pushToast({
           kind: 'error',
           title: 'Approval failed',
-          message: describeError(error),
+          titleRef: i18nRef('toast.approvalFailed.title'),
+          message: detail,
+          messageRef: i18nRef('toast.errorDetail', { error: detail }),
         });
       }
     } finally {
@@ -1547,13 +1819,20 @@ export class ConsoleStore implements ConsoleActions {
       this.pushToast({
         kind: 'success',
         title: 'Concurrency updated',
+        titleRef: i18nRef('toast.concurrencyUpdated.title'),
         message: 'Target max ' + response.max_concurrency,
+        messageRef: i18nRef('toast.concurrencyUpdated.message', {
+          max: response.max_concurrency,
+        }),
       });
     } catch (error) {
+      const detail = describeError(error);
       this.pushToast({
         kind: 'error',
         title: 'Concurrency update failed',
-        message: describeError(error),
+        titleRef: i18nRef('toast.concurrencyUpdateFailed.title'),
+        message: detail,
+        messageRef: i18nRef('toast.errorDetail', { error: detail }),
       });
     }
   };
@@ -1564,12 +1843,19 @@ export class ConsoleStore implements ConsoleActions {
       this.patch((state) => ({
         config: state.config ? { ...state.config, approval_policy: updated } : state.config,
       }));
-      this.pushToast({ kind: 'success', title: 'Approval policy saved' });
+      this.pushToast({
+        kind: 'success',
+        title: 'Approval policy saved',
+        titleRef: i18nRef('toast.approvalPolicySaved.title'),
+      });
     } catch (error) {
+      const detail = describeError(error);
       this.pushToast({
         kind: 'error',
         title: 'Approval policy update failed',
-        message: describeError(error),
+        titleRef: i18nRef('toast.approvalPolicyUpdateFailed.title'),
+        message: detail,
+        messageRef: i18nRef('toast.errorDetail', { error: detail }),
       });
     }
   };

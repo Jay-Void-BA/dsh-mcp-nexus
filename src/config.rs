@@ -82,6 +82,12 @@ pub struct CliArgs {
     #[arg(long, env = "DSH_UPSTREAM_URL", default_value = DEFAULT_UPSTREAM_URL)]
     pub upstream_url: String,
 
+    #[arg(long, env = "DSH_NEXUS_TOKEN")]
+    pub token: Option<String>,
+
+    #[arg(long, env = "DSH_NEXUS_EXPORTS_FILE")]
+    pub exports_path: Option<PathBuf>,
+
     #[arg(long, env = "DSH_BIN", default_value = DEFAULT_DSH_BIN)]
     pub dsh_bin: String,
 
@@ -132,6 +138,20 @@ pub struct RuntimeConfig {
     pub approval_policy: ApprovalPolicy,
     pub default_provider: String,
     pub default_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exports_path: Option<PathBuf>,
+    #[serde(default, skip_serializing)]
+    pub auth_token: Option<String>,
+}
+
+/// Default persistent export registry used by the `dsh-mcp-expose` compatible
+/// single-session endpoints.
+pub fn default_exports_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".dsh").join("mcp-expose").join("exports.json")
 }
 
 impl Default for RuntimeConfig {
@@ -150,6 +170,8 @@ impl Default for RuntimeConfig {
             approval_policy: ApprovalPolicy::default(),
             default_provider: String::new(),
             default_model: String::new(),
+            exports_path: None,
+            auth_token: None,
         }
     }
 }
@@ -170,6 +192,8 @@ impl RuntimeConfig {
             approval_policy: ApprovalPolicy::default(),
             default_provider: String::new(),
             default_model: String::new(),
+            exports_path: args.exports_path.clone(),
+            auth_token: args.token.clone(),
         }
     }
 
@@ -215,6 +239,10 @@ impl RuntimeConfig {
         self.idle_ttl_secs = self.idle_ttl_secs.max(1);
         self.sqlite_max_mb = self.sqlite_max_mb.max(1);
         self.sqlite_retention_days = self.sqlite_retention_days.max(1);
+        self.auth_token = self
+            .auth_token
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty());
         self
     }
 }
@@ -1087,5 +1115,30 @@ mod tests {
         assert_text_field(map, "apiKeyEnv", "AA_API_KEY");
         assert_text_field(map, "api_key_env", "AA_API_KEY_ALT");
         assert_text_field(map, "baseURL", "http://127.0.0.1:8787/v1");
+    }
+
+    #[test]
+    fn runtime_config_never_serializes_auth_token() {
+        let mut config = RuntimeConfig::default();
+        config.auth_token = Some("plaintext-token-fixture".to_string());
+        config.exports_path = Some(PathBuf::from("/tmp/exports-fixture.json"));
+
+        let serialized = serde_json::to_value(&config).expect("serialize runtime config");
+        assert!(
+            serialized.get("auth_token").is_none(),
+            "auth_token must never be serialized"
+        );
+        assert!(!serialized.to_string().contains("plaintext-token-fixture"));
+        assert_eq!(
+            serialized.get("exports_path"),
+            Some(&serde_json::json!("/tmp/exports-fixture.json"))
+        );
+
+        let normalized = RuntimeConfig {
+            auth_token: Some("   ".to_string()),
+            ..RuntimeConfig::default()
+        }
+        .normalized();
+        assert!(normalized.auth_token.is_none());
     }
 }

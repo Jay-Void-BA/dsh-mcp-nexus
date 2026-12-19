@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 
 import App from './App';
+import { I18nProvider } from './i18n';
 import { ConsoleProvider } from './store';
 import './styles/tokens.css';
 import './styles/global.css';
@@ -16,7 +17,9 @@ if (!document.documentElement.dataset.density) {
 }
 
 createRoot(rootElement).render(
-  <ConsoleProvider>
-    <App />
-  </ConsoleProvider>,
+  <I18nProvider>
+    <ConsoleProvider>
+      <App />
+    </ConsoleProvider>
+  </I18nProvider>,
 );

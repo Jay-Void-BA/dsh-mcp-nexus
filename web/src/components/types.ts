@@ -1,3 +1,4 @@
+import type { I18nRef, TranslationKey } from "../i18n";
 import type {
   ConflictGroup as RootConflictGroup,
   ConflictSeverity as RootConflictSeverity,
@@ -68,8 +69,11 @@ export const TOKENS = {
   actionDangerBg: "var(--action-danger-bg, #B91C1C)",
   actionDangerHover: "var(--action-danger-hover, #DC2626)",
   focusRing: "var(--focus-ring, #38BDF8)",
+  // Offline-first CJK stack (§4.1): no external font CDN, no vendor-specific
+  // (e.g. vendor-proprietary) families. PingFang SC / Hiragino Sans GB cover macOS,
+  // Noto Sans CJK SC covers Linux, Microsoft YaHei covers Windows.
   fontSans:
-    'var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif)',
+    'var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif)',
   fontMono:
     'var(--font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace)',
   textXs: "var(--text-xs, 0.75rem)",
@@ -344,8 +348,33 @@ export type SessionEvent = Omit<StreamBlock, "kind" | "text"> & {
   resolved_by?: string;
   status?: WorkerStatus;
   reason?: string;
+  error_code?: string | null;
+  error_message?: string | null;
+  stderr_tail?: string | null;
   tone?: "neutral" | "warning" | "success";
   request_id?: string;
+  /** Stable semantic code for view logic (e.g. `gap_exceeded`), never English copy. */
+  code?: string;
+  /** Structured copy so dividers re-render instantly on locale changes. */
+  i18nRef?: I18nRef;
+};
+
+/**
+ * Locale-independent labels for the eight event-stream block kinds. Components
+ * translate via `useI18n()`; the English constants below stay as a fallback for
+ * non-React consumers and for backwards compatibility with earlier importers.
+ */
+export const SESSION_EVENT_KIND_KEYS: Record<SessionEventKind, TranslationKey> = {
+  user_prompt: "event.kind.prompt",
+  agent_thought_chunk: "event.kind.thinking",
+  agent_message_chunk: "event.kind.assistant",
+  tool_call: "event.kind.toolCall",
+  tool_call_update: "event.kind.toolUpdate",
+  usage_update: "event.kind.usage",
+  permission_audit: "event.kind.permission",
+  permission_resolved: "event.kind.permission",
+  session_lifecycle: "event.kind.lifecycle",
+  system_divider: "event.kind.system",
 };
 
 export const SESSION_EVENT_KIND_LABELS: Record<SessionEventKind, string> = {

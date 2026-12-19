@@ -4,6 +4,11 @@
    in src/models.rs, src/config.rs and src/acp.rs. Keep field names verbatim.
    ========================================================================== */
 
+import type { I18nRef } from './i18n';
+
+/** Structured UI copy shared with the zero-dependency i18n runtime. */
+export type { I18nRef } from './i18n';
+
 /* ----------------------------------------------------------------------------
    JSON primitives
    -------------------------------------------------------------------------- */
@@ -74,6 +79,9 @@ export interface SessionSummary {
   context_limit: number;
   output_tokens: number;
   exit_reason?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  stderr_tail?: string | null;
   cancelling: boolean;
   pending_approval_count: number;
   pid?: number | null;
@@ -343,6 +351,10 @@ export interface SessionLifecyclePayload {
   active_turn_id: string | null;
   active_tool: string | null;
   exit_reason: string | null;
+  error_code?: string | null;
+  error?: string | null;
+  error_message?: string | null;
+  stderr_tail?: string | null;
   cancelling: boolean;
   pending_approval_count: number;
   duration_ms: number;
@@ -426,6 +438,10 @@ export interface UnknownSessionUpdate {
   context_limit?: number;
   output_tokens?: number;
   usage?: JsonValue;
+  /** Stable semantic code for view logic (e.g. gap_exceeded). */
+  code?: "gap_exceeded" | string;
+  /** Structured copy so dividers re-render instantly on locale changes. */
+  i18nRef?: I18nRef;
 }
 
 export type SessionUpdatePayload =
@@ -589,6 +605,9 @@ export interface Toast extends ToastMessage {
   kind: ToastKind;
   title: string;
   message?: string;
+  /** Structured copy; the string fields above remain as compatibility fallbacks. */
+  titleRef?: I18nRef;
+  messageRef?: I18nRef;
   createdAt: number;
   timeoutMs: number;
 }
@@ -608,7 +627,11 @@ export type SystemNoticeKind = 'info' | 'warning' | 'error' | 'sync';
 export interface SystemNotice {
   id: string;
   kind: SystemNoticeKind;
+  /** Legacy plain-text fallback retained for existing banner consumers. */
   message: string;
+  title?: string;
+  titleRef?: I18nRef;
+  messageRef?: I18nRef;
   createdAt: number;
   sessionId?: string;
 }
@@ -694,6 +717,10 @@ export interface StreamBlock {
     context_limit?: number;
     output_tokens?: number;
   };
+  /** Stable semantic code for structured view logic (e.g. gap_exceeded). */
+  code?: "gap_exceeded" | string;
+  /** Locale-independent copy reference; renders live on locale changes. */
+  i18nRef?: I18nRef;
   raw: unknown;
 }
 

@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -37,13 +39,19 @@ const METRICS_TICK_SECS: u64 = 1;
 const UPSTREAM_PROBE_INTERVAL_SECS: u64 = 5;
 const WORKER_REAPER_INTERVAL_SECS: u64 = 5;
 const SQLITE_ROTATE_INTERVAL_SECS: u64 = 300;
+const SHUTDOWN_CANCEL_GRACE_MS: u64 = 6_000;
 const RECENT_SESSION_LIMIT: usize = 50;
+const CANCEL_REASON_USER_CANCELLED: &str = "user_cancelled";
+const CANCEL_REASON_CLIENT_DISCONNECTED: &str = "client_disconnected";
+const CANCEL_REASON_TIMEOUT: &str = "timeout";
 const PREVIEW_CHARS: usize = 120;
 const SUMMARY_TAIL_CHARS: usize = 240;
 const MAX_EXPIRED_APPROVAL_IDS: usize = 4_096;
-const ERROR_SUMMARY_MAX_CHARS: usize = 500;
+const ERROR_SUMMARY_MAX_CHARS: usize = 8_192;
 const ERROR_SUMMARY_REDACTED: &str = "[redacted]";
 const SECRET_TOKEN_PREFIXES: &[&str] = &["sk-", "ghp_", "github_pat_", "xoxb-", "akia"];
+const EXPORTS_FILE_VERSION: u32 = 1;
+const MAX_EXPORT_SESSION_ID_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunTaskRequest {
@@ -73,6 +81,10 @@ pub struct RunTaskResult {
     pub stop_reason: Option<String>,
     pub exit_reason: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Option<String>,
     pub duration_ms: i64,
     pub context_tokens: u64,
     pub context_limit: u64,
@@ -110,6 +122,295 @@ pub struct WaitAnyResponse {
     pub ready: Vec<SessionSummary>,
     pub sessions: Vec<SessionSummary>,
     pub batches: Vec<BatchSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitAllSessionResult {
+    pub session_id: String,
+    pub status: WorkerStatus,
+    pub output: String,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub duration_ms: i64,
+    pub exit_reason: Option<String>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Option<String>,
+    pub last_summary: String,
+    pub cwd: String,
+    pub provider: String,
+    pub model: String,
+    pub stop_reason: Option<String>,
+    pub context_tokens: u64,
+    pub context_limit: u64,
+    pub output_tokens: u64,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitAllResponse {
+    pub batch_id: Option<String>,
+    pub timed_out: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub running: usize,
+    pub session_ids: Vec<String>,
+    pub results: Vec<WaitAllSessionResult>,
+    pub sessions: Vec<SessionSummary>,
+    pub batches: Vec<BatchSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRecord {
+    pub session_id: String,
+    pub exported_at_ms: i64,
+    #[serde(default)]
+    pub endpoint: String,
+}
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("invalid session_id: {0}")]
+    InvalidSessionId(String),
+    #[error("failed to persist exports: {0}")]
+    Persist(String),
+}
+
+/// Persistent export registry backing the `dsh-mcp-expose` compatible
+/// single-session MCP endpoints.
+///
+/// Writes are serialized by a mutex and land through a UUID-suffixed temporary
+/// file in the target directory, `write_all` + `sync_all`, then an atomic
+/// `rename`, which removes the lost-update race of the original PID temp file.
+#[derive(Clone)]
+pub struct ExportRegistry {
+    inner: Arc<ExportRegistryInner>,
+}
+
+struct ExportRegistryInner {
+    path: PathBuf,
+    state: Mutex<ExportState>,
+}
+
+#[derive(Default)]
+struct ExportState {
+    loaded: bool,
+    load_failed: bool,
+    entries: BTreeMap<String, ExportRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ExportFile {
+    #[serde(default = "exports_file_version")]
+    version: u32,
+    #[serde(default)]
+    exports: Vec<ExportRecord>,
+}
+
+fn exports_file_version() -> u32 {
+    EXPORTS_FILE_VERSION
+}
+
+pub fn export_endpoint(session_id: &str) -> String {
+    format!("/mcp/dsh/{session_id}")
+}
+
+impl ExportRegistry {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(ExportRegistryInner {
+                path,
+                state: Mutex::new(ExportState::default()),
+            }),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn is_exported(&self, session_id: &str) -> bool {
+        let mut state = lock_unpoison(&self.inner.state);
+        self.ensure_loaded(&mut state);
+        state.entries.contains_key(session_id.trim())
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<ExportRecord> {
+        let mut state = lock_unpoison(&self.inner.state);
+        self.ensure_loaded(&mut state);
+        state.entries.get(session_id.trim()).cloned()
+    }
+
+    pub fn list(&self) -> Vec<ExportRecord> {
+        let mut state = lock_unpoison(&self.inner.state);
+        self.ensure_loaded(&mut state);
+        state.entries.values().cloned().collect()
+    }
+
+    pub fn export(&self, session_id: &str) -> Result<ExportRecord, ExportError> {
+        let session_id = validate_export_session_id(session_id)?;
+        let record = ExportRecord {
+            session_id: session_id.clone(),
+            exported_at_ms: now_ms(),
+            endpoint: export_endpoint(&session_id),
+        };
+        let mut state = lock_unpoison(&self.inner.state);
+        self.ensure_loaded(&mut state);
+        if state.load_failed {
+            return Err(ExportError::Persist(
+                "exports registry is unreadable; refusing to overwrite it".to_string(),
+            ));
+        }
+        let previous = state.entries.insert(session_id.clone(), record.clone());
+        if let Err(err) = self.persist(&state) {
+            match previous {
+                Some(previous) => {
+                    state.entries.insert(session_id, previous);
+                }
+                None => {
+                    state.entries.remove(&session_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(record)
+    }
+
+    pub fn revoke(&self, session_id: &str) -> Result<bool, ExportError> {
+        let session_id = validate_export_session_id(session_id)?;
+        let mut state = lock_unpoison(&self.inner.state);
+        self.ensure_loaded(&mut state);
+        if state.load_failed {
+            return Err(ExportError::Persist(
+                "exports registry is unreadable; refusing to overwrite it".to_string(),
+            ));
+        }
+        let Some(removed) = state.entries.remove(&session_id) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.persist(&state) {
+            state.entries.insert(session_id, removed);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn ensure_loaded(&self, state: &mut ExportState) {
+        if state.loaded || state.load_failed {
+            return;
+        }
+        let raw = match fs::read_to_string(&self.inner.path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                state.loaded = true;
+                return;
+            }
+            Err(err) => {
+                state.load_failed = true;
+                tracing::warn!(
+                    path = %self.inner.path.display(),
+                    error = %err,
+                    "failed to read exports registry; refusing to overwrite it"
+                );
+                return;
+            }
+        };
+        match serde_json::from_str::<ExportFile>(&raw) {
+            Ok(file) => {
+                for mut record in file.exports {
+                    if validate_export_session_id(&record.session_id).is_err() {
+                        continue;
+                    }
+                    record.endpoint = export_endpoint(&record.session_id);
+                    state.entries.insert(record.session_id.clone(), record);
+                }
+                state.loaded = true;
+            }
+            Err(err) => {
+                state.load_failed = true;
+                tracing::warn!(
+                    path = %self.inner.path.display(),
+                    error = %err,
+                    "exports registry is not valid JSON; refusing to overwrite it"
+                );
+            }
+        }
+    }
+
+    fn persist(&self, state: &ExportState) -> Result<(), ExportError> {
+        let file = ExportFile {
+            version: EXPORTS_FILE_VERSION,
+            exports: state.entries.values().cloned().collect(),
+        };
+        let body = serde_json::to_vec_pretty(&file)
+            .map_err(|err| ExportError::Persist(format!("serialize exports: {err}")))?;
+        atomic_write_exports(&self.inner.path, &body).map_err(|err| {
+            ExportError::Persist(format!("write {}: {err}", self.inner.path.display()))
+        })
+    }
+}
+
+fn validate_export_session_id(raw: &str) -> Result<String, ExportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ExportError::InvalidSessionId(
+            "session_id must not be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_EXPORT_SESSION_ID_CHARS {
+        return Err(ExportError::InvalidSessionId(format!(
+            "session_id must be at most {MAX_EXPORT_SESSION_ID_CHARS} characters"
+        )));
+    }
+    let valid = trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+    if !valid || trimmed == "." || trimmed == ".." {
+        return Err(ExportError::InvalidSessionId(
+            "session_id may only contain ASCII letters, digits, '_', '-', and '.'".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn atomic_write_exports(path: &Path, content: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "exports registry path has no file name",
+        )
+    })?;
+    let tmp_path = path.with_file_name(format!(
+        "{}.{}.tmp",
+        file_name.to_string_lossy(),
+        Uuid::new_v4()
+    ));
+    let result = write_exports_tmp(&tmp_path, path, content);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn write_exports_tmp(tmp_path: &Path, target: &Path, content: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp_path, target)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +483,9 @@ struct PoolInner {
     expired_approvals: Mutex<HashMap<String, i64>>,
     conflicts: RwLock<Vec<WorkspaceConflict>>,
     conflict_refresh_lock: Mutex<()>,
+    session_results: Mutex<HashMap<String, RunTaskResult>>,
+    session_turns: Mutex<HashMap<String, u32>>,
+    exports: ExportRegistry,
     next_ticket: AtomicU64,
     bind_addr: RwLock<String>,
     started_at_ms: AtomicI64,
@@ -463,6 +767,12 @@ impl WorkerPool {
     ) -> Self {
         let config = config.normalized();
         let gate = DynamicGate::new(config.max_concurrency);
+        let exports = ExportRegistry::new(
+            config
+                .exports_path
+                .clone()
+                .unwrap_or_else(crate::config::default_exports_path),
+        );
         let (worker_change_tx, _worker_change_rx) = watch::channel(0u64);
         Self {
             inner: Arc::new(PoolInner {
@@ -483,6 +793,9 @@ impl WorkerPool {
                 expired_approvals: Mutex::new(HashMap::new()),
                 conflicts: RwLock::new(Vec::new()),
                 conflict_refresh_lock: Mutex::new(()),
+                session_results: Mutex::new(HashMap::new()),
+                session_turns: Mutex::new(HashMap::new()),
+                exports,
                 next_ticket: AtomicU64::new(1),
                 bind_addr: RwLock::new("127.0.0.1:3081".to_string()),
                 started_at_ms: AtomicI64::new(now_ms()),
@@ -507,6 +820,68 @@ impl WorkerPool {
 
     pub fn config(&self) -> RuntimeConfig {
         read_unpoison(&self.inner.config).clone()
+    }
+
+    pub fn exports(&self) -> ExportRegistry {
+        self.inner.exports.clone()
+    }
+
+    pub fn session_result(&self, session_id: &str) -> Option<RunTaskResult> {
+        lock_unpoison(&self.inner.session_results)
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn session_turn_count(&self, session_id: &str) -> u32 {
+        lock_unpoison(&self.inner.session_turns)
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn session_snapshot(&self, session_id: &str) -> Option<SessionSummary> {
+        self.session_summary(session_id).or_else(|| {
+            self.inner
+                .storage
+                .get_session(session_id)
+                .ok()
+                .flatten()
+        })
+    }
+
+    pub fn recent_sessions(&self, limit: usize) -> Vec<SessionSummary> {
+        let mut sessions = self.all_session_summaries();
+        self.merge_stored_recent_sessions(&mut sessions, limit);
+        sessions.sort_by(|left, right| {
+            right
+                .updated_at_ms
+                .cmp(&left.updated_at_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        sessions.truncate(limit);
+        sessions
+    }
+
+    fn merge_stored_recent_sessions(&self, sessions: &mut Vec<SessionSummary>, limit: usize) {
+        let stored = match self.inner.storage.recent_sessions(limit) {
+            Ok(stored) => stored,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to load persisted recent sessions");
+                return;
+            }
+        };
+        let mut known: HashSet<String> = sessions
+            .iter()
+            .map(|summary| summary.session_id.clone())
+            .collect();
+        for summary in stored {
+            if !summary.status.is_terminal() {
+                continue;
+            }
+            if known.insert(summary.session_id.clone()) {
+                sessions.push(summary);
+            }
+        }
     }
 
     pub fn set_bind_addr(&self, bind_addr: impl Into<String>) {
@@ -664,6 +1039,7 @@ impl WorkerPool {
                 .then_with(|| left.started_at_ms.cmp(&right.started_at_ms))
                 .then_with(|| left.session_id.cmp(&right.session_id))
         });
+        self.merge_stored_recent_sessions(&mut recent, RECENT_SESSION_LIMIT);
         recent.sort_by(|left, right| {
             right
                 .updated_at_ms
@@ -810,9 +1186,10 @@ impl WorkerPool {
         let mut bridge_handle = None;
         if let Some(target_tx) = bridge_tx {
             if *cancel_rx.borrow() {
+                self.apply_client_disconnect(&session_id);
                 let _ = target_tx.send_replace(true);
             } else {
-                bridge_handle = Some(spawn_cancel_bridge(cancel_rx, target_tx));
+                bridge_handle = Some(self.spawn_cancel_bridge(&session_id, cancel_rx, target_tx));
             }
         }
         let result = self
@@ -829,6 +1206,8 @@ impl WorkerPool {
         if let Some(handle) = bridge_handle {
             handle.abort();
         }
+        self.store_session_result(&session_id, &result);
+        self.inner.batch_notify.notify_waiters();
         Ok(result)
     }
 
@@ -977,6 +1356,8 @@ impl WorkerPool {
                         "batch task finished with error"
                     );
                 }
+                pool.store_session_result(&session_id, &result);
+                pool.inner.batch_notify.notify_waiters();
             });
         }
         Ok(SpawnBatchResponse {
@@ -1110,6 +1491,190 @@ impl WorkerPool {
         }
     }
 
+    pub async fn wait_all(
+        &self,
+        batch_id: Option<&str>,
+        session_ids: &[String],
+        timeout_ms: Option<u64>,
+    ) -> Result<WaitAllResponse, PoolError> {
+        let selector = batch_id.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(selector) = selector {
+            if self.batch_runtime(selector).is_none() {
+                return Err(PoolError::NotFound(format!("batch not found: {selector}")));
+            }
+        }
+        let target_ids = self.resolve_target_ids(batch_id, session_ids, false);
+        if target_ids.is_empty() {
+            return Err(PoolError::InvalidRequest(
+                "wait_all requires batch_id or session_ids".to_string(),
+            ));
+        }
+        let existing_targets = target_ids
+            .iter()
+            .filter(|session_id| self.session_runtime(session_id).is_some())
+            .count();
+        if existing_targets == 0 {
+            return Err(PoolError::NotFound(
+                "no matching sessions were found".to_string(),
+            ));
+        }
+        let batch_ids = self.collect_batch_ids(batch_id, &target_ids);
+        let _flag_guard = BatchFlagGuard::new(self, batch_ids.clone(), BatchFlag::Waiting);
+        let cfg = self.config();
+        let wait_ms = timeout_ms
+            .unwrap_or(cfg.default_timeout_ms)
+            .clamp(1, cfg.max_timeout_ms.max(1));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+
+        loop {
+            let notified = self.inner.batch_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.wait_all_ready(&target_ids) {
+                return Ok(self.build_wait_all_response(
+                    batch_id, &target_ids, &batch_ids, false,
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(self.build_wait_all_response(
+                    batch_id, &target_ids, &batch_ids, true,
+                ));
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    let timed_out = !self.wait_all_ready(&target_ids);
+                    return Ok(self.build_wait_all_response(
+                        batch_id,
+                        &target_ids,
+                        &batch_ids,
+                        timed_out,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn wait_all_ready(&self, target_ids: &[String]) -> bool {
+        target_ids
+            .iter()
+            .all(|session_id| match self.session_summary(session_id) {
+                Some(summary) => {
+                    summary.status.is_terminal() && self.session_result(session_id).is_some()
+                }
+                None => true,
+            })
+    }
+
+    fn build_wait_all_response(
+        &self,
+        batch_id: Option<&str>,
+        target_ids: &[String],
+        batch_ids: &[String],
+        timed_out: bool,
+    ) -> WaitAllResponse {
+        let sessions = self.snapshots_for_ids(target_ids);
+        let results: Vec<WaitAllSessionResult> = target_ids
+            .iter()
+            .map(|session_id| self.wait_all_session_result(session_id))
+            .collect();
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = 0usize;
+        let mut running = 0usize;
+        for result in &results {
+            match result.status {
+                WorkerStatus::Completed => completed += 1,
+                WorkerStatus::Error => failed += 1,
+                WorkerStatus::Cancelled => cancelled += 1,
+                _ => running += 1,
+            }
+        }
+        WaitAllResponse {
+            batch_id: batch_id.map(str::to_string),
+            timed_out,
+            total: results.len(),
+            completed,
+            failed,
+            cancelled,
+            running,
+            session_ids: target_ids.to_vec(),
+            results,
+            sessions,
+            batches: self.batch_snapshots_for_ids(batch_ids),
+        }
+    }
+
+    fn wait_all_session_result(&self, session_id: &str) -> WaitAllSessionResult {
+        let summary = self.session_summary(session_id);
+        let cached = self.session_result(session_id);
+        let Some(summary) = summary else {
+            return WaitAllSessionResult {
+                session_id: session_id.to_string(),
+                status: WorkerStatus::Error,
+                output: String::new(),
+                turns: 0,
+                tool_calls: 0,
+                duration_ms: 0,
+                exit_reason: None,
+                error: Some("session not found".to_string()),
+                error_code: Some("session_not_found".to_string()),
+                stderr_tail: None,
+                last_summary: String::new(),
+                cwd: String::new(),
+                provider: String::new(),
+                model: String::new(),
+                stop_reason: None,
+                context_tokens: 0,
+                context_limit: 0,
+                output_tokens: 0,
+                worktree_path: None,
+                worktree_branch: None,
+            };
+        };
+        let output = cached
+            .as_ref()
+            .map(|result| result.output.clone())
+            .unwrap_or_default();
+        let stop_reason = cached.as_ref().and_then(|result| result.stop_reason.clone());
+        let error = cached
+            .as_ref()
+            .and_then(|result| result.error.clone())
+            .or(summary.error_message);
+        let error_code = match summary.error_code {
+            Some(code) => Some(code),
+            None => summary.exit_reason.clone(),
+        };
+        let stderr_tail = summary.stderr_tail;
+        let exit_reason = summary
+            .exit_reason
+            .clone()
+            .or_else(|| cached.as_ref().and_then(|result| result.exit_reason.clone()));
+        WaitAllSessionResult {
+            session_id: summary.session_id,
+            status: summary.status,
+            output,
+            turns: self.session_turn_count(session_id),
+            tool_calls: summary.tool_call_count,
+            duration_ms: summary.duration_ms,
+            exit_reason,
+            error,
+            error_code,
+            stderr_tail,
+            last_summary: summary.last_summary,
+            cwd: summary.cwd,
+            provider: summary.provider,
+            model: summary.model,
+            stop_reason,
+            context_tokens: summary.context_tokens,
+            context_limit: summary.context_limit,
+            output_tokens: summary.output_tokens,
+            worktree_path: summary.worktree_path,
+            worktree_branch: summary.worktree_branch,
+        }
+    }
+
     pub fn cancel_session(&self, session_id: &str, reason: Option<&str>) -> CancelResponse {
         let Some(runtime) = self.session_runtime(session_id) else {
             return CancelResponse {
@@ -1130,22 +1695,32 @@ impl WorkerPool {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        if let Some(text) = trimmed_reason {
-            let mut cancel_reason = lock_unpoison(&runtime.cancel_reason);
-            *cancel_reason = Some(text);
-        }
         {
-            let cancel_tx = lock_unpoison(&runtime.cancel_tx);
-            if let Some(sender) = cancel_tx.as_ref() {
-                let _ = sender.send_replace(true);
+            let mut cancel_reason = lock_unpoison(&runtime.cancel_reason);
+            match trimmed_reason {
+                Some(text) => *cancel_reason = Some(text),
+                None => {
+                    if cancel_reason.is_none() {
+                        *cancel_reason = Some(CANCEL_REASON_USER_CANCELLED.to_string());
+                    }
+                }
             }
         }
+        // Mark the turn as cancelling before expiring approvals, then release any
+        // approval that is blocking the ACP worker before the cancel notification
+        // races it, so DSH can acknowledge and persist turn_end.
         let _ = self.update_session(session_id, true, true, |summary| {
             summary.cancelling = true;
             summary.updated_at_ms = now;
             summary.duration_ms = now.saturating_sub(summary.started_at_ms).max(0);
         });
         let _ = self.expire_session_approvals(session_id, "session_cancel");
+        {
+            let cancel_tx = lock_unpoison(&runtime.cancel_tx);
+            if let Some(sender) = cancel_tx.as_ref() {
+                let _ = sender.send_replace(true);
+            }
+        }
         CancelResponse {
             session_id: session_id.to_string(),
             status: CANCEL_STATUS_CANCELLING.to_string(),
@@ -1290,10 +1865,15 @@ impl WorkerPool {
             Ok(permit) => permit,
             Err(GateAcquireError::Cancelled) => {
                 let _ = self.expire_session_approvals(session_id, "session_cancel");
+                let reason = self
+                    .take_cancel_reason(session_id)
+                    .unwrap_or_else(|| "cancelled_while_queued".to_string());
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Cancelled,
-                    Some("cancelled_while_queued".to_string()),
+                    Some(reason.clone()),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1307,11 +1887,12 @@ impl WorkerPool {
                     String::new(),
                     None,
                     None,
-                    Some("cancelled_while_queued".to_string()),
+                    Some(reason),
                 );
             }
         };
         let _permit = permit;
+        self.record_session_turn(session_id);
 
         let now = now_ms();
         let _ = self.update_session(session_id, true, true, |summary| {
@@ -1369,6 +1950,7 @@ impl WorkerPool {
                 Ok(None) => {}
                 Err(err) => {
                     let message = format!("worktree creation failed: {err}");
+                    let safe_error = sanitize_error_message(&message);
                     let _ = self.expire_session_approvals(session_id, "worktree_error");
                     let summary = self.finish_session(
                         session_id,
@@ -1376,6 +1958,8 @@ impl WorkerPool {
                         Some("worktree_error".to_string()),
                         None,
                         None,
+                        Some("worktree_error"),
+                        Some(safe_error.as_str()),
                         None,
                     );
                     return self.build_run_result(
@@ -1385,7 +1969,7 @@ impl WorkerPool {
                         WorkerStatus::Error,
                         String::new(),
                         None,
-                        Some(message),
+                        Some(safe_error),
                         Some("worktree_error".to_string()),
                     );
                 }
@@ -1406,13 +1990,27 @@ impl WorkerPool {
             Ok(acquired) => acquired,
             Err(AcpError::Cancelled) => {
                 let _ = self.expire_session_approvals(session_id, "session_cancel");
-                let reason = self
-                    .take_cancel_reason(session_id)
-                    .unwrap_or_else(|| "cancelled".to_string());
+                let reason = classify_cancel_reason(
+                    &AcpError::Cancelled,
+                    self.take_cancel_reason(session_id),
+                );
+                let worker_pid = self
+                    .session_summary(session_id)
+                    .and_then(|summary| summary.pid);
+                tracing::warn!(
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?worker_pid,
+                    cancel_reason = %reason,
+                    exit_reason = %reason,
+                    "session cancelled before the ACP prompt started"
+                );
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Cancelled,
                     Some(reason.clone()),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1431,7 +2029,9 @@ impl WorkerPool {
             }
             Err(err) => {
                 let _ = self.expire_session_approvals(session_id, "worker_error");
+                let stderr_tail = err.stderr_tail().map(str::to_string);
                 let safe_error = sanitize_error_message(&err.to_string());
+                let error_code = err.error_code();
                 let worker_pid = self
                     .session_summary(session_id)
                     .and_then(|summary| summary.pid);
@@ -1440,6 +2040,7 @@ impl WorkerPool {
                     turn_id = %turn_id,
                     worker_pid = ?worker_pid,
                     exit_reason = "worker_error",
+                    error_code,
                     error = %safe_error,
                     "failed to acquire a live ACP worker"
                 );
@@ -1449,7 +2050,9 @@ impl WorkerPool {
                     Some("worker_error".to_string()),
                     None,
                     None,
+                    Some(error_code),
                     Some(safe_error.as_str()),
+                    stderr_tail.as_deref(),
                 );
                 self.maybe_auto_cleanup_worktree(session_id).await;
                 return self.build_run_result(
@@ -1459,7 +2062,7 @@ impl WorkerPool {
                     WorkerStatus::Error,
                     String::new(),
                     None,
-                    Some(err.to_string()),
+                    Some(safe_error),
                     Some("worker_error".to_string()),
                 );
             }
@@ -1553,6 +2156,8 @@ impl WorkerPool {
                     last_summary,
                     Some((context_tokens, context_limit, output_tokens)),
                     None,
+                    None,
+                    None,
                 );
                 self.release_live_worker(session_id, &worker);
                 self.maybe_auto_cleanup_worktree(session_id).await;
@@ -1569,13 +2174,24 @@ impl WorkerPool {
             }
             Err(AcpError::Cancelled) => {
                 let _ = self.expire_session_approvals(session_id, "session_cancel");
-                let reason = self
-                    .take_cancel_reason(session_id)
-                    .unwrap_or_else(|| "cancelled".to_string());
+                let reason = classify_cancel_reason(
+                    &AcpError::Cancelled,
+                    self.take_cancel_reason(session_id),
+                );
+                tracing::warn!(
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?worker.pid(),
+                    cancel_reason = %reason,
+                    exit_reason = %reason,
+                    "acp prompt cancelled"
+                );
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Cancelled,
                     Some(reason.clone()),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1595,23 +2211,32 @@ impl WorkerPool {
             }
             Err(AcpError::TimedOut) => {
                 let _ = self.expire_session_approvals(session_id, "timeout");
+                let reason = classify_cancel_reason(
+                    &AcpError::TimedOut,
+                    self.take_cancel_reason(session_id),
+                );
                 let message = format!("prompt timed out after {timeout_ms} ms");
                 let safe_error = sanitize_error_message(&message);
+                let stderr_tail = worker.wait_for_stderr_tail().await;
                 tracing::warn!(
                     session_id = %session_id,
                     turn_id = %turn_id,
                     worker_pid = ?worker.pid(),
+                    cancel_reason = %reason,
                     exit_reason = "timeout",
+                    error_code = "timeout",
                     error = %safe_error,
-                    "acp prompt timed out"
+                    "acp prompt timed out after graceful cancel acknowledgement window"
                 );
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Error,
-                    Some("timeout".to_string()),
+                    Some(reason.clone()),
                     None,
                     None,
+                    Some("timeout"),
                     Some(safe_error.as_str()),
+                    stderr_tail.as_deref(),
                 );
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
@@ -1622,18 +2247,21 @@ impl WorkerPool {
                     WorkerStatus::Error,
                     String::new(),
                     None,
-                    Some(message),
-                    Some("timeout".to_string()),
+                    Some(safe_error),
+                    Some(reason),
                 )
             }
             Err(err) => {
                 let _ = self.expire_session_approvals(session_id, "worker_error");
                 let safe_error = sanitize_error_message(&err.to_string());
+                let error_code = err.error_code();
+                let stderr_tail = worker.wait_for_stderr_tail().await;
                 tracing::warn!(
                     session_id = %session_id,
                     turn_id = %turn_id,
                     worker_pid = ?worker.pid(),
                     exit_reason = "acp_error",
+                    error_code,
                     error = %safe_error,
                     "acp prompt failed"
                 );
@@ -1643,7 +2271,9 @@ impl WorkerPool {
                     Some("acp_error".to_string()),
                     None,
                     None,
+                    Some(error_code),
                     Some(safe_error.as_str()),
+                    stderr_tail.as_deref(),
                 );
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
@@ -1654,7 +2284,7 @@ impl WorkerPool {
                     WorkerStatus::Error,
                     String::new(),
                     None,
-                    Some(err.to_string()),
+                    Some(safe_error),
                     Some("acp_error".to_string()),
                 )
             }
@@ -1682,7 +2312,9 @@ impl WorkerPool {
                 output,
                 stop_reason,
                 exit_reason: summary.exit_reason.or(fallback_exit_reason),
-                error,
+                error: error.or(summary.error_message),
+                error_code: summary.error_code,
+                stderr_tail: summary.stderr_tail,
                 duration_ms: summary.duration_ms,
                 context_tokens: summary.context_tokens,
                 context_limit: summary.context_limit,
@@ -1697,8 +2329,10 @@ impl WorkerPool {
                 status: fallback_status,
                 output,
                 stop_reason,
-                exit_reason: fallback_exit_reason,
+                exit_reason: fallback_exit_reason.clone(),
                 error,
+                error_code: fallback_exit_reason,
+                stderr_tail: None,
                 duration_ms: 0,
                 context_tokens: 0,
                 context_limit: 0,
@@ -2401,6 +3035,18 @@ impl WorkerPool {
         Some(summary)
     }
 
+    fn store_session_result(&self, session_id: &str, result: &RunTaskResult) {
+        lock_unpoison(&self.inner.session_results)
+            .insert(session_id.to_string(), result.clone());
+    }
+
+    fn record_session_turn(&self, session_id: &str) -> u32 {
+        let mut turns = lock_unpoison(&self.inner.session_turns);
+        let counter = turns.entry(session_id.to_string()).or_insert(0);
+        *counter = counter.saturating_add(1);
+        *counter
+    }
+
     fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = lock_unpoison(&self.inner.session_locks);
         locks
@@ -2491,7 +3137,10 @@ impl WorkerPool {
     fn emit_session_lifecycle(&self, summary: &SessionSummary, error: Option<&str>) {
         let status = serde_json::to_value(summary.status).unwrap_or(Value::Null);
         let mode = serde_json::to_value(summary.mode).unwrap_or(Value::Null);
-        let error_message = error.map(str::to_string);
+        let error_message = summary
+            .error_message
+            .clone()
+            .or_else(|| error.map(sanitize_error_message));
         let payload = json!({
             "session_id": summary.session_id.clone(),
             "batch_id": summary.batch_id.clone(),
@@ -2508,12 +3157,14 @@ impl WorkerPool {
             "active_turn_id": summary.active_turn_id.clone(),
             "active_tool": summary.active_tool.clone(),
             "exit_reason": summary.exit_reason.clone(),
+            "error_code": summary.error_code.clone(),
+            "error": error_message.clone(),
+            "error_message": error_message,
+            "stderr_tail": summary.stderr_tail.clone(),
             "cancelling": summary.cancelling,
             "pending_approval_count": summary.pending_approval_count,
             "duration_ms": summary.duration_ms,
             "pid": summary.pid,
-            "error": error_message.clone(),
-            "error_message": error_message,
         });
         self.inner.events.publish(
             EVENT_SESSION_LIFECYCLE,
@@ -2949,8 +3600,23 @@ impl WorkerPool {
             .into_iter()
             .map(|runtime| lock_unpoison(&runtime.summary).session_id.clone())
             .collect();
-        for session_id in session_ids {
-            let _ = self.cancel_session(&session_id, Some("shutdown"));
+        for session_id in &session_ids {
+            let _ = self.cancel_session(session_id, Some("shutdown"));
+        }
+        // Give the same cancel-ack path used by the API a bounded chance to
+        // observe `stopReason: "cancelled"` before any process is torn down.
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(SHUTDOWN_CANCEL_GRACE_MS);
+        loop {
+            let all_terminal = session_ids.iter().all(|session_id| {
+                self.session_summary(session_id)
+                    .map(|summary| summary.status.is_terminal())
+                    .unwrap_or(true)
+            });
+            if all_terminal || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let workers: Vec<Arc<AcpWorker>> = {
             let mut live = write_unpoison(&self.inner.live_workers);
@@ -2972,9 +3638,15 @@ impl WorkerPool {
         exit_reason: Option<String>,
         last_summary: Option<&str>,
         tokens: Option<(u64, u64, u64)>,
-        error: Option<&str>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        stderr_tail: Option<&str>,
     ) -> Option<SessionSummary> {
         let now = now_ms();
+        let error_message = error_message
+            .map(sanitize_error_message)
+            .filter(|text| !text.trim().is_empty());
+        let stderr_tail = stderr_tail.and_then(sanitize_stderr_tail);
         let summary = self.update_session(session_id, true, false, |summary| {
             summary.status = status;
             summary.cancelling = false;
@@ -2986,23 +3658,46 @@ impl WorkerPool {
             summary.updated_at_ms = now;
             summary.duration_ms = now.saturating_sub(summary.started_at_ms).max(0);
             summary.exit_reason = exit_reason;
+            summary.error_code = None;
+            summary.error_message = None;
+            summary.stderr_tail = None;
             if let Some(text) = last_summary {
                 if !text.trim().is_empty() {
                     summary.last_summary = tail_preview(text, SUMMARY_TAIL_CHARS);
                 }
             }
-            if let Some(text) = error {
+            if status == WorkerStatus::Error {
+                summary.error_code = error_code
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| summary.exit_reason.clone());
+                summary.error_message = error_message.clone();
+                summary.stderr_tail = stderr_tail;
                 if summary.last_summary.trim().is_empty() {
-                    summary.last_summary = truncate_chars(text, SUMMARY_TAIL_CHARS);
+                    let tail = summary
+                        .error_message
+                        .as_deref()
+                        .map(|message| tail_preview(message, SUMMARY_TAIL_CHARS))
+                        .unwrap_or_default();
+                    if !tail.trim().is_empty() {
+                        summary.last_summary = tail;
+                    }
                 }
             }
             if let Some((context_tokens, context_limit, output_tokens)) = tokens {
-                summary.context_tokens = context_tokens;
-                summary.context_limit = context_limit;
-                summary.output_tokens = output_tokens;
+                if context_tokens > 0 {
+                    summary.context_tokens = context_tokens;
+                }
+                if context_limit > 0 {
+                    summary.context_limit = context_limit;
+                }
+                if output_tokens > 0 {
+                    summary.output_tokens = output_tokens;
+                }
             }
         })?;
-        self.emit_session_lifecycle(&summary, error);
+        self.emit_session_lifecycle(&summary, error_message.as_deref());
         Some(summary)
     }
 
@@ -3452,29 +4147,87 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn spawn_cancel_bridge(
-    mut source: watch::Receiver<bool>,
-    target: watch::Sender<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if *source.borrow() {
-            let _ = target.send_replace(true);
+fn classify_cancel_reason(error: &AcpError, recorded: Option<String>) -> String {
+    if matches!(error, AcpError::TimedOut) {
+        return CANCEL_REASON_TIMEOUT.to_string();
+    }
+    recorded
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or_else(|| CANCEL_REASON_USER_CANCELLED.to_string())
+}
+
+impl WorkerPool {
+    /// Claims the cancel reason once. A bridge-triggered client disconnect must
+    /// never overwrite an explicit reason such as `batch_cancel`/`shutdown`, and
+    /// an HTTP cancel without a reason must not overwrite `client_disconnected`.
+    fn mark_cancel_reason_if_absent(&self, session_id: &str, reason: &str) -> bool {
+        let Some(runtime) = self.session_runtime(session_id) else {
+            return false;
+        };
+        let mut cancel_reason = lock_unpoison(&runtime.cancel_reason);
+        if cancel_reason.is_some() {
+            return false;
+        }
+        *cancel_reason = Some(reason.to_string());
+        true
+    }
+
+    fn apply_client_disconnect(&self, session_id: &str) {
+        let Some(summary) = self.session_summary(session_id) else {
+            return;
+        };
+        if summary.status.is_terminal() {
             return;
         }
-        loop {
-            match source.changed().await {
-                Ok(()) => {
-                    if *source.borrow() {
-                        let _ = target.send_replace(true);
-                        break;
+        let marked =
+            self.mark_cancel_reason_if_absent(session_id, CANCEL_REASON_CLIENT_DISCONNECTED);
+        if marked {
+            tracing::warn!(
+                session_id = %session_id,
+                cancel_reason = %CANCEL_REASON_CLIENT_DISCONNECTED,
+                "client disconnected during an active turn; cancelling session"
+            );
+        }
+        let now = now_ms();
+        let _ = self.update_session(session_id, true, false, |summary| {
+            summary.cancelling = true;
+            summary.updated_at_ms = now;
+            summary.duration_ms = now.saturating_sub(summary.started_at_ms).max(0);
+        });
+        let _ = self.expire_session_approvals(session_id, CANCEL_REASON_CLIENT_DISCONNECTED);
+    }
+
+    fn spawn_cancel_bridge(
+        &self,
+        session_id: &str,
+        mut source: watch::Receiver<bool>,
+        target: watch::Sender<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let pool = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            if *source.borrow() {
+                pool.apply_client_disconnect(&session_id);
+                let _ = target.send_replace(true);
+                return;
+            }
+            loop {
+                match source.changed().await {
+                    Ok(()) => {
+                        if *source.borrow() {
+                            pool.apply_client_disconnect(&session_id);
+                            let _ = target.send_replace(true);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        std::future::pending::<()>().await;
                     }
                 }
-                Err(_) => {
-                    std::future::pending::<()>().await;
-                }
             }
-        }
-    })
+        })
+    }
 }
 
 fn now_ms() -> i64 {
@@ -3564,6 +4317,9 @@ fn build_initial_summary(
         context_limit: 0,
         output_tokens: 0,
         exit_reason: None,
+        error_code: None,
+        error_message: None,
+        stderr_tail: None,
         cancelling: false,
         pending_approval_count: 0,
         pid: None,
@@ -3605,6 +4361,9 @@ fn reset_summary_for_turn(
     summary.context_limit = 0;
     summary.output_tokens = 0;
     summary.exit_reason = None;
+    summary.error_code = None;
+    summary.error_message = None;
+    summary.stderr_tail = None;
     summary.cancelling = false;
     summary.pending_approval_count = 0;
     summary.pid = None;
@@ -3629,34 +4388,116 @@ fn tail_preview(text: &str, max_chars: usize) -> String {
     chars[start..].iter().collect()
 }
 
-/// Collapses an error into a single-line, length-bounded summary with obvious
-/// inline credentials scrubbed, so it is safe to log or ship to the UI.
-pub(crate) fn sanitize_error_message(raw: &str) -> String {
+/// Sanitizes one line of diagnostics while preserving its readable structure.
+pub(crate) fn sanitize_error_line(raw: &str) -> String {
     let mut redact_next = false;
     let mut tokens: Vec<String> = Vec::new();
     for token in raw.split_whitespace() {
-        let lowered = token.to_ascii_lowercase();
-        let secret_token = SECRET_TOKEN_PREFIXES
-            .iter()
-            .any(|prefix| lowered.starts_with(*prefix));
-        if redact_next || secret_token || carries_url_credentials(token) {
+        if redact_next {
+            // Keep the authentication scheme readable, but never the credential
+            // that follows it (e.g. `Authorization: Basic <secret>`).
+            if is_auth_scheme_token(token) {
+                tokens.push(token.to_string());
+                continue;
+            }
             tokens.push(ERROR_SUMMARY_REDACTED.to_string());
             redact_next = false;
             continue;
         }
-        if lowered == "bearer" {
+        if is_auth_scheme_token(token) {
             tokens.push(token.to_string());
             redact_next = true;
             continue;
         }
-        tokens.push(redact_assignment_secret(token));
+        if let Some((name, value)) = token.split_once(':') {
+            if crate::config::is_sensitive_key(name) && is_auth_scheme_token(value) {
+                tokens.push(token.to_string());
+                redact_next = true;
+                continue;
+            }
+            if value.is_empty()
+                && (crate::config::is_sensitive_key(name)
+                    || name.eq_ignore_ascii_case("bearer"))
+            {
+                tokens.push(token.to_string());
+                redact_next = true;
+                continue;
+            }
+        }
+        if carries_url_credentials(token) {
+            tokens.push(ERROR_SUMMARY_REDACTED.to_string());
+            continue;
+        }
+        let redacted_assignment = redact_assignment_secret(token);
+        if redacted_assignment.as_str() != token {
+            tokens.push(redacted_assignment);
+            continue;
+        }
+        if carries_secret_token_prefix(token) {
+            tokens.push(ERROR_SUMMARY_REDACTED.to_string());
+            continue;
+        }
+        tokens.push(token.to_string());
     }
-    let flattened = tokens.join(" ");
-    let mut summary = truncate_chars(&flattened, ERROR_SUMMARY_MAX_CHARS);
-    if summary.len() < flattened.len() {
-        summary.push_str("...");
+    tokens.join(" ")
+}
+
+fn is_auth_scheme_token(token: &str) -> bool {
+    matches!(
+        token
+            .trim()
+            .trim_matches(|ch: char| !ch.is_ascii_alphabetic())
+            .to_ascii_lowercase()
+            .as_str(),
+        "bearer" | "basic" | "token"
+    )
+}
+
+/// Sanitizes an error into a readable, multiline, length-bounded message with
+/// inline credentials scrubbed, so it is safe to log or ship to the UI.
+pub(crate) fn sanitize_error_message(raw: &str) -> String {
+    let sanitized = raw
+        .lines()
+        .map(sanitize_error_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    bound_error_chars(sanitized.trim(), ERROR_SUMMARY_MAX_CHARS)
+}
+
+/// Sanitizes a worker stderr tail, keeping the newest characters when bounded.
+pub(crate) fn sanitize_stderr_tail(raw: &str) -> Option<String> {
+    let sanitized = raw
+        .lines()
+        .map(sanitize_error_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    summary
+    Some(tail_preview(trimmed, ERROR_SUMMARY_MAX_CHARS))
+}
+
+fn bound_error_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut bounded: String = text.chars().take(keep).collect();
+    bounded.push_str("...");
+    bounded
+}
+
+fn carries_secret_token_prefix(token: &str) -> bool {
+    let candidate = token
+        .rsplit_once('=')
+        .map(|(_, value)| value)
+        .unwrap_or(token)
+        .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_'))
+        .to_ascii_lowercase();
+    SECRET_TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| candidate.starts_with(*prefix))
 }
 
 fn carries_url_credentials(token: &str) -> bool {
@@ -3664,21 +4505,32 @@ fn carries_url_credentials(token: &str) -> bool {
 }
 
 fn redact_assignment_secret(token: &str) -> String {
-    let Some((name, value)) = token.split_once('=') else {
+    let Some((name, value, separator)) = token
+        .split_once('=')
+        .map(|(name, value)| (name, value, '='))
+        .or_else(|| {
+            token
+                .split_once(':')
+                .map(|(name, value)| (name, value, ':'))
+        })
+    else {
         return token.to_string();
     };
-    if value.is_empty() || !crate::config::is_sensitive_key(name) {
+    if value.is_empty()
+        || (!crate::config::is_sensitive_key(name) && !name.eq_ignore_ascii_case("bearer"))
+    {
         return token.to_string();
     }
-    format!("{name}={}", ERROR_SUMMARY_REDACTED)
+    format!("{name}{separator}{ERROR_SUMMARY_REDACTED}")
 }
 
 fn ready_sessions(sessions: &[SessionSummary]) -> Vec<SessionSummary> {
+    // `wait_mode="any"` and `dsh_wait_any` promise a terminal session. An
+    // approval pause is actionable but not terminal, so it must not satisfy
+    // the wait contract (poll/snapshot remain the way to surface approvals).
     sessions
         .iter()
-        .filter(|summary| {
-            summary.status.is_terminal() || summary.status == WorkerStatus::AwaitingApproval
-        })
+        .filter(|summary| summary.status.is_terminal())
         .cloned()
         .collect()
 }
@@ -3904,5 +4756,358 @@ fn worktree_cleanup_enabled() -> bool {
             "1" | "true" | "yes" | "cleanup" | "remove"
         ),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn test_pool() -> (WorkerPool, TempDir) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let storage = Storage::open(&dir.path().join("pool-tests.db")).expect("open test storage");
+        let events = EventBus::new(storage.clone(), 128);
+        let config = RuntimeConfig::default();
+        (
+            WorkerPool::new(config, storage, events, MetricsCollector::new()),
+            dir,
+        )
+    }
+
+    fn seed_runtime(
+        pool: &WorkerPool,
+        session_id: &str,
+        context_tokens: u64,
+        context_limit: u64,
+        output_tokens: u64,
+    ) -> Arc<SessionRuntime> {
+        let cwd = std::env::temp_dir();
+        let now = now_ms();
+        let workspace_key = workspace_key_for(&cwd);
+        let mut summary = build_initial_summary(
+            session_id.to_string(),
+            None,
+            SessionMode::Sync,
+            &cwd,
+            &workspace_key,
+            "test-provider",
+            "test-model",
+            "test prompt",
+            now,
+        );
+        summary.status = WorkerStatus::Thinking;
+        summary.context_tokens = context_tokens;
+        summary.context_limit = context_limit;
+        summary.output_tokens = output_tokens;
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let runtime = Arc::new(SessionRuntime {
+            summary: Mutex::new(summary),
+            cancel_tx: Mutex::new(Some(cancel_tx)),
+            cancel_reason: Mutex::new(None),
+            queue_ticket: AtomicU64::new(0),
+            worktree_repo_root: Mutex::new(None),
+        });
+        pool.insert_runtime(session_id, runtime.clone());
+        runtime
+    }
+
+    #[test]
+    fn cancel_session_defaults_to_user_cancelled_and_keeps_explicit_reasons() {
+        let (pool, _dir) = test_pool();
+        seed_runtime(&pool, "sess-default", 0, 0, 0);
+        let response = pool.cancel_session("sess-default", None);
+        assert_eq!(response.status, CANCEL_STATUS_CANCELLING);
+        assert_eq!(
+            pool.take_cancel_reason("sess-default").as_deref(),
+            Some(CANCEL_REASON_USER_CANCELLED)
+        );
+
+        seed_runtime(&pool, "sess-explicit", 0, 0, 0);
+        let _ = pool.cancel_session("sess-explicit", Some("shutdown"));
+        assert_eq!(pool.take_cancel_reason("sess-explicit").as_deref(), Some("shutdown"));
+    }
+
+    #[test]
+    fn cancel_reason_classification_distinguishes_client_user_and_timeout() {
+        assert_eq!(
+            classify_cancel_reason(&AcpError::Cancelled, None),
+            CANCEL_REASON_USER_CANCELLED
+        );
+        assert_eq!(
+            classify_cancel_reason(&AcpError::Cancelled, Some("client_disconnected")),
+            CANCEL_REASON_CLIENT_DISCONNECTED
+        );
+        assert_eq!(
+            classify_cancel_reason(&AcpError::Cancelled, Some("batch_cancel")),
+            "batch_cancel"
+        );
+        assert_eq!(classify_cancel_reason(&AcpError::TimedOut, None), CANCEL_REASON_TIMEOUT);
+        assert_eq!(
+            classify_cancel_reason(&AcpError::TimedOut, Some("client_disconnected")),
+            CANCEL_REASON_TIMEOUT
+        );
+        assert_eq!(
+            classify_cancel_reason(&AcpError::Cancelled, Some("   ")),
+            CANCEL_REASON_USER_CANCELLED
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_bridge_marks_client_disconnected_once() {
+        let (pool, _dir) = test_pool();
+        let runtime = seed_runtime(&pool, "sess-bridge", 0, 0, 0);
+        let (source_tx, source_rx) = watch::channel(false);
+        let target_tx = lock_unpoison(&runtime.cancel_tx).clone().expect("cancel sender");
+        let mut target_rx = target_tx.subscribe();
+        let handle = pool.spawn_cancel_bridge("sess-bridge", source_rx, target_tx);
+
+        let _ = source_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), wait_watch_true(&mut target_rx))
+            .await
+            .expect("cancel bridge did not forward the signal");
+        handle.await.expect("join cancel bridge");
+
+        // A reason-less HTTP cancel must not overwrite the recorded disconnect.
+        let _ = pool.cancel_session("sess-bridge", None);
+        assert_eq!(
+            pool.take_cancel_reason("sess-bridge").as_deref(),
+            Some(CANCEL_REASON_CLIENT_DISCONNECTED)
+        );
+        assert!(lock_unpoison(&runtime.summary).cancelling);
+    }
+
+    #[test]
+    fn usage_update_and_finish_session_preserve_positive_counts() {
+        let (pool, _dir) = test_pool();
+        seed_runtime(&pool, "sess-usage", 10, 100, 5);
+
+        pool.handle_acp_event(
+            "sess-usage",
+            "turn-usage",
+            AcpEvent::UsageUpdate {
+                usage: json!({}),
+                context_tokens: 0,
+                context_limit: 0,
+                output_tokens: 0,
+            },
+        );
+        let summary = pool.session_summary("sess-usage").expect("session summary");
+        assert_eq!(summary.context_tokens, 10);
+        assert_eq!(summary.context_limit, 100);
+        assert_eq!(summary.output_tokens, 5);
+
+        pool.handle_acp_event(
+            "sess-usage",
+            "turn-usage",
+            AcpEvent::UsageUpdate {
+                usage: json!({"used": 20, "size": 200}),
+                context_tokens: 20,
+                context_limit: 0,
+                output_tokens: 8,
+            },
+        );
+        let summary = pool.session_summary("sess-usage").expect("session summary");
+        assert_eq!(summary.context_tokens, 20);
+        assert_eq!(summary.context_limit, 100);
+        assert_eq!(summary.output_tokens, 8);
+
+        let finished = pool
+            .finish_session(
+                "sess-usage",
+                WorkerStatus::Completed,
+                Some("completed".to_string()),
+                None,
+                Some((0, 0, 0)),
+                None,
+                None,
+                None,
+            )
+            .expect("finished session");
+        assert_eq!(finished.context_tokens, 20);
+        assert_eq!(finished.context_limit, 100);
+        assert_eq!(finished.output_tokens, 8);
+    }
+
+    #[test]
+    fn sanitize_error_message_preserves_long_multiline_diagnostics() {
+        let filler = "trace ".repeat(800);
+        let raw = format!(
+            "worker failed\n{filler}\napi_key=topsecret Bearer abc123 \
+             https://user:pass@example.test/path sk-live-token"
+        );
+        let sanitized = sanitize_error_message(&raw);
+        assert!(
+            sanitized.chars().count() >= 4_096,
+            "long diagnostics must not be truncated at the old 500-char limit"
+        );
+        assert!(sanitized.contains("worker failed"));
+        assert!(sanitized.contains('\n'));
+        assert!(sanitized.contains("[redacted]"));
+        assert!(!sanitized.contains("topsecret"));
+        assert!(!sanitized.contains("abc123"));
+        assert!(!sanitized.contains("user:pass"));
+        assert!(!sanitized.contains("sk-live-token"));
+    }
+
+    #[test]
+    fn sanitize_error_message_bounds_text_and_marks_truncation() {
+        let raw = "x".repeat(ERROR_SUMMARY_MAX_CHARS + 100);
+        let sanitized = sanitize_error_message(&raw);
+        assert_eq!(sanitized.chars().count(), ERROR_SUMMARY_MAX_CHARS);
+        assert!(sanitized.ends_with("..."));
+    }
+
+    #[test]
+    fn sanitizer_redacts_colon_and_basic_auth_credentials() {
+        let sanitized = sanitize_error_message(
+            "api_key: supersecret password:hunter2 Authorization: Basic dXNlcjpwYXNz \
+             proxy-authorization: Bearer abc123",
+        );
+        assert!(sanitized.contains("api_key:"));
+        assert!(sanitized.contains("Authorization: Basic"));
+        assert!(!sanitized.contains("supersecret"));
+        assert!(!sanitized.contains("hunter2"));
+        assert!(!sanitized.contains("dXNlcjpwYXNz"));
+        assert!(!sanitized.contains("abc123"));
+    }
+
+    #[test]
+    fn finish_session_records_sanitized_diagnostics_and_lifecycle_payload() {
+        let (pool, _dir) = test_pool();
+        seed_runtime(&pool, "sess-error-detail", 0, 0, 0);
+        let message = format!(
+            "worker crashed: api_key=supersecret\n{}",
+            "stack frame\n".repeat(500)
+        );
+        let stderr_tail = "stderr api_key=hidden Bearer abc123 https://user:pass@example.test/x";
+        let summary = pool
+            .finish_session(
+                "sess-error-detail",
+                WorkerStatus::Error,
+                Some("worker_error".to_string()),
+                None,
+                None,
+                Some("worker_exited"),
+                Some(message.as_str()),
+                Some(stderr_tail),
+            )
+            .expect("finished session");
+
+        assert_eq!(summary.error_code.as_deref(), Some("worker_exited"));
+        let error_message = summary.error_message.expect("error message");
+        assert!(error_message.chars().count() >= 4_096);
+        assert!(!error_message.contains("supersecret"));
+        assert!(error_message.contains("api_key=[redacted]"));
+        let stderr_tail = summary.stderr_tail.expect("stderr tail");
+        assert!(!stderr_tail.contains("hidden"));
+        assert!(!stderr_tail.contains("abc123"));
+        assert!(!stderr_tail.contains("user:pass"));
+        assert!(!summary.last_summary.is_empty());
+        assert!(summary.last_summary.chars().count() <= SUMMARY_TAIL_CHARS);
+
+        let events = pool
+            .storage()
+            .query_session_events("sess-error-detail", None, None, 10)
+            .expect("query lifecycle events");
+        let lifecycle = events
+            .iter()
+            .find(|event| event.event_type == EVENT_SESSION_LIFECYCLE)
+            .expect("error lifecycle event");
+        assert_eq!(
+            lifecycle.payload["error_code"].as_str(),
+            Some("worker_exited")
+        );
+        assert_eq!(
+            lifecycle.payload["error_message"].as_str(),
+            Some(error_message.as_str())
+        );
+        assert_eq!(
+            lifecycle.payload["error"].as_str(),
+            Some(error_message.as_str())
+        );
+        assert_eq!(
+            lifecycle.payload["stderr_tail"].as_str(),
+            Some(stderr_tail.as_str())
+        );
+
+        let completed = pool
+            .finish_session(
+                "sess-error-detail",
+                WorkerStatus::Completed,
+                Some("completed".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("completed session");
+        assert!(completed.error_code.is_none());
+        assert!(completed.error_message.is_none());
+        assert!(completed.stderr_tail.is_none());
+    }
+
+    #[test]
+    fn finish_session_falls_back_to_exit_reason_for_error_code() {
+        let (pool, _dir) = test_pool();
+        seed_runtime(&pool, "sess-error-code", 0, 0, 0);
+        let summary = pool
+            .finish_session(
+                "sess-error-code",
+                WorkerStatus::Error,
+                Some("legacy_failure".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("finished session");
+        assert_eq!(summary.error_code.as_deref(), Some("legacy_failure"));
+    }
+
+    #[test]
+    fn snapshot_includes_persisted_error_diagnostics() {
+        let (pool, _dir) = test_pool();
+        let cwd = std::env::temp_dir();
+        let workspace_key = workspace_key_for(&cwd);
+        let mut summary = build_initial_summary(
+            "sess-persisted-snapshot".to_string(),
+            None,
+            SessionMode::Sync,
+            &cwd,
+            &workspace_key,
+            "test-provider",
+            "test-model",
+            "persisted error",
+            1_000,
+        );
+        summary.status = WorkerStatus::Error;
+        summary.error_code = Some("worker_exited".to_string());
+        summary.error_message = Some("persisted failure".to_string());
+        summary.stderr_tail = Some("persisted stderr tail".to_string());
+        summary.ended_at_ms = Some(2_000);
+        summary.updated_at_ms = 2_000;
+        pool.storage()
+            .upsert_session(&summary)
+            .expect("persist error session");
+
+        let snapshot = pool.snapshot();
+        let persisted = snapshot
+            .sessions_recent
+            .iter()
+            .find(|session| session.session_id == "sess-persisted-snapshot")
+            .expect("persisted session in snapshot");
+        assert_eq!(persisted.error_code.as_deref(), Some("worker_exited"));
+        assert_eq!(
+            persisted.error_message.as_deref(),
+            Some("persisted failure")
+        );
+        assert_eq!(
+            persisted.stderr_tail.as_deref(),
+            Some("persisted stderr tail")
+        );
     }
 }

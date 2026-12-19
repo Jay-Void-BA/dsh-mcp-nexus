@@ -1,6 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Icon } from "./Icons";
 import type { PoolMetrics, WorkspaceConflict } from "../types";
+import {
+  formatClock,
+  formatNumber,
+  useI18n,
+  type TranslationKey,
+} from "../i18n";
 
 /**
  * 64px compact health strip that expands to a 180px diagnostics panel.
@@ -24,11 +30,6 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function formatNumber(value: number): string {
-  if (!Number.isFinite(value)) return "0";
-  return Math.round(value).toLocaleString("en-US");
-}
-
 function formatErrorRate(rate: number): string {
   if (!Number.isFinite(rate) || rate < 0) return "0.0%";
   const percent = rate <= 1 ? rate * 100 : rate;
@@ -40,7 +41,11 @@ function tokenColor(canvas: HTMLCanvasElement, variable: string): string {
   return value || "transparent";
 }
 
-function drawTelemetry(canvas: HTMLCanvasElement, points: readonly PoolMetrics[]): void {
+function drawTelemetry(
+  canvas: HTMLCanvasElement,
+  points: readonly PoolMetrics[],
+  emptyText: string,
+): void {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (width < 8 || height < 8) return;
@@ -68,7 +73,7 @@ function drawTelemetry(canvas: HTMLCanvasElement, points: readonly PoolMetrics[]
     ctx.font = "11px " + (style.fontFamily || "sans-serif");
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("Waiting for upstream samples", width / 2, height / 2);
+    ctx.fillText(emptyText, width / 2, height / 2);
     return;
   }
 
@@ -161,9 +166,10 @@ interface TelemetryCanvasProps {
   points: readonly PoolMetrics[];
   paused: boolean;
   label: string;
+  emptyText: string;
 }
 
-function TelemetryCanvas({ points, paused, label }: TelemetryCanvasProps) {
+function TelemetryCanvas({ points, paused, label, emptyText }: TelemetryCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [revision, setRevision] = useState(0);
 
@@ -187,8 +193,8 @@ function TelemetryCanvas({ points, paused, label }: TelemetryCanvasProps) {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    drawTelemetry(canvas, points);
-  }, [points, revision, paused]);
+    drawTelemetry(canvas, points, emptyText);
+  }, [points, revision, paused, emptyText]);
 
   return (
     <canvas
@@ -209,6 +215,7 @@ export function HealthStrip({
   onFilterConflicts,
   className,
 }: HealthStripProps) {
+  const { t, locale } = useI18n();
   const detailsId = useId();
   const [expanded, setExpanded] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -244,30 +251,57 @@ export function HealthStrip({
   const scale = Math.max(1, maxConcurrency, running);
   const runningPercent = clamp((running / scale) * 100, 0, 100);
   const targetPercent = clamp((maxConcurrency / scale) * 100, 0, 100);
-  const upstreamUrl = latest?.upstream_url ?? "Upstream URL pending";
-  const healthy = latest?.upstream_healthy ?? false;
+  const upstreamUrl = latest?.upstream_url ?? t("health.upstream.urlPending");
+  const upstreamHealthy = latest?.upstream_healthy === true;
   const lastStatus = latest?.upstream_last_status ?? null;
   const rateLimited = lastStatus === 429 || (latest?.upstream_429_1m ?? 0) > 0;
   const upstreamTone = !latest
     ? "var(--text-muted)"
-    : healthy
+    : upstreamHealthy
       ? "var(--signal-jade)"
       : rateLimited
         ? "var(--signal-amber)"
         : "var(--signal-red)";
-  const upstreamLabel = !latest ? "Checking" : healthy ? "Healthy" : rateLimited ? "Rate limited" : "Unreachable";
+  const upstreamLabel = !latest
+    ? t("health.upstream.checking")
+    : upstreamHealthy
+      ? t("health.upstream.healthy")
+      : rateLimited
+        ? t("health.upstream.rateLimited")
+        : t("health.upstream.unreachable");
   const upstreamError = !latest
-    ? "Awaiting the first pool_metrics heartbeat"
-    : healthy
-      ? upstreamUrl + " · responding"
-      : upstreamUrl + " · " + (lastStatus ? "HTTP " + lastStatus : "connection failed");
+    ? t("health.awaitingHeartbeat")
+    : upstreamHealthy
+      ? t("health.responding", { url: upstreamUrl })
+      : lastStatus
+        ? t("health.httpStatus", { url: upstreamUrl, status: lastStatus })
+        : t("health.connectionFailed", { url: upstreamUrl });
 
   const p50 = latest?.upstream_p50_ms ?? 0;
   const p95 = latest?.upstream_p95_ms ?? 0;
   const count429 = latest?.upstream_429_1m ?? 0;
   const errorRate = latest?.upstream_err_rate_1m ?? 0;
-  const visibleSummary = "P50 " + Math.round(p50) + " ms / P95 " + Math.round(p95) + " ms · 429: " + formatNumber(count429) + " · Err: " + formatErrorRate(errorRate);
-  const chartLabel = "Upstream latency telemetry for " + upstreamUrl + ". " + visibleSummary + ". " + upstreamLabel + ".";
+  const visibleSummary =
+    "P50 " + Math.round(p50) + " ms / P95 " + Math.round(p95) + " ms · 429: " +
+    formatNumber(count429, locale) + " · " + formatErrorRate(errorRate);
+  const chartLabel = t("health.chart.label", {
+    url: upstreamUrl,
+    summary: visibleSummary,
+    status: upstreamLabel,
+  });
+  const concurrencyAria = draining
+    ? t("health.concurrencyAriaDraining", {
+        running,
+        max: maxConcurrency,
+        count: drainingExcess,
+      })
+    : t("health.concurrencyAria", { running, max: maxConcurrency });
+  const writeConflictAria = t(
+    writeConflicts.length === 1
+      ? "health.writeConflictAria.one"
+      : "health.writeConflictAria.other",
+    { count: writeConflicts.length },
+  );
 
   const fdRatio = latest && latest.fd_limit > 0 ? latest.open_fds / latest.fd_limit : 0;
   const fdTone = fdRatio >= 0.9 ? "var(--signal-red)" : fdRatio >= 0.8 ? "var(--signal-amber)" : "var(--text-primary)";
@@ -286,14 +320,15 @@ export function HealthStrip({
       className={"dsh-health" + (className ? " " + className : "")}
       data-expanded={expanded}
       data-draining={draining}
-      aria-label="Pool, process and upstream health"
+      aria-label={t("health.aria")}
     >
       <style>{`
         .dsh-health {
           display: flex;
           flex-direction: column;
-          height: var(--health-strip-height);
-          min-height: 0;
+          flex: 0 0 var(--health-strip-height, 64px);
+          height: var(--health-strip-height, 64px);
+          min-height: var(--health-strip-height, 64px);
           overflow: hidden;
           background: var(--bg-surface);
           border-bottom: 1px solid var(--border-default);
@@ -302,7 +337,11 @@ export function HealthStrip({
           transition: height var(--dur-base) var(--ease-out);
         }
         .dsh-health * { box-sizing: border-box; }
-        .dsh-health[data-expanded="true"] { height: 180px; }
+        .dsh-health[data-expanded="true"] {
+          flex: 0 0 180px;
+          height: 180px;
+          min-height: 180px;
+        }
         .dsh-health button { font: inherit; }
         .dsh-health button:focus-visible {
           outline: var(--focus-ring-width) solid var(--focus-ring);
@@ -320,8 +359,8 @@ export function HealthStrip({
         .dsh-health[data-expanded="true"] .dsh-health__main { flex: 0 0 94px; }
         .dsh-health__pool { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
         .dsh-health__pool-line { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
-        .dsh-health__eyebrow { color: var(--text-muted); font-size: var(--text-xs); }
-        .dsh-health__pool-values { color: var(--text-secondary); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+        .dsh-health__eyebrow { color: var(--text-muted); font-size: var(--text-xs); white-space: nowrap; }
+        .dsh-health__pool-values { color: var(--text-secondary); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
         .dsh-health__pool-values strong { color: var(--text-primary); font-weight: 600; }
         .dsh-health__drain {
           display: inline-flex;
@@ -335,6 +374,7 @@ export function HealthStrip({
           font-family: var(--font-mono);
           font-size: 10px;
           font-variant-numeric: tabular-nums;
+          white-space: nowrap;
         }
         .dsh-health__bullet-row { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
         .dsh-health__bullet {
@@ -374,7 +414,7 @@ export function HealthStrip({
           font-size: 10px;
           text-overflow: ellipsis;
         }
-        .dsh-health__upstream-state { display: inline-flex; align-items: center; gap: 3px; color: var(--dsh-upstream-tone); font-family: var(--font-mono); font-size: 10px; font-weight: 600; }
+        .dsh-health__upstream-state { display: inline-flex; align-items: center; gap: 3px; color: var(--dsh-upstream-tone); font-family: var(--font-mono); font-size: 10px; font-weight: 600; white-space: nowrap; }
         .dsh-health__chart-button {
           display: inline-flex;
           align-items: center;
@@ -389,6 +429,7 @@ export function HealthStrip({
           color: var(--text-muted);
           cursor: pointer;
           font-size: 10px;
+          white-space: nowrap;
         }
         .dsh-health__chart-button:hover { background: var(--bg-hover); color: var(--text-primary); }
         .dsh-health__chart-host {
@@ -424,7 +465,7 @@ export function HealthStrip({
           cursor: pointer;
         }
         .dsh-health__conflict:hover { border-color: var(--signal-red); }
-        .dsh-health__conflict-cwd { overflow: hidden; font-family: var(--font-mono); font-size: 10px; font-weight: 400; text-overflow: ellipsis; }
+        .dsh-health__conflict-cwd { overflow: hidden; font-family: var(--font-mono); font-size: 10px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
         .dsh-health__expand {
           display: inline-flex;
           align-items: center;
@@ -453,12 +494,13 @@ export function HealthStrip({
           background: var(--bg-surface-inset);
         }
         .dsh-health__detail { min-width: 0; }
-        .dsh-health__detail-title { margin-bottom: 2px; color: var(--text-muted); font-size: 10px; font-weight: 600; }
+        .dsh-health__detail-title { margin-bottom: 2px; color: var(--text-muted); font-size: 10px; font-weight: 600; white-space: nowrap; }
         .dsh-health__detail-line { color: var(--text-secondary); font-family: var(--font-mono); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
         .dsh-health__detail-line strong { color: var(--text-primary); font-weight: 500; }
-        .dsh-health__conflict-row { display: flex; align-items: center; gap: 4px; color: var(--text-secondary); font-family: var(--font-mono); font-size: 10px; line-height: 1.5; }
+        .dsh-health__conflict-row { display: flex; align-items: center; gap: 4px; color: var(--text-secondary); font-family: var(--font-mono); font-size: 10px; line-height: 1.5; min-width: 0; }
         .dsh-health__conflict-row[data-severity="write_risk"] { color: var(--signal-orange); }
-        .dsh-health__conflict-row span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .dsh-health__conflict-row span { min-width: 0; white-space: nowrap; }
+        .dsh-health__conflict-row span:last-child { overflow: hidden; text-overflow: ellipsis; }
         .dsh-health__sr {
           position: absolute;
           width: 1px;
@@ -481,6 +523,16 @@ export function HealthStrip({
           .dsh-health__conflict-cwd { display: none; }
           .dsh-health__details { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
         }
+        @media (max-width: 767px) {
+          /* At phone width the three-column strip exceeds the viewport and
+             Safari clips the expand control. Keep the 64px strip rigid and
+             surface the pool + expand action; telemetry is omitted rather
+             than forcing a second row. */
+          .dsh-health__main { grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+          .dsh-health__telemetry { display: none; }
+          .dsh-health__conflict { max-width: 150px; }
+          .dsh-health__details { grid-template-columns: minmax(0, 1fr); }
+        }
         @media (prefers-reduced-motion: reduce) {
           .dsh-health, .dsh-health__expand svg { transition: none; }
         }
@@ -489,13 +541,13 @@ export function HealthStrip({
       <div className="dsh-health__main">
         <div className="dsh-health__pool">
           <div className="dsh-health__pool-line">
-            <span className="dsh-health__eyebrow">Pool</span>
+            <span className="dsh-health__eyebrow">{t("health.pool")}</span>
             <span className="dsh-health__pool-values">
-              Run <strong>{running}</strong> · Queue <strong>{queued}</strong> · Idle <strong>{idle}</strong> / Max <strong>{maxConcurrency}</strong>
+              {t("health.poolLine", { running, queued, idle, max: maxConcurrency })}
             </span>
             {draining ? (
               <span className="dsh-health__drain" role="status" aria-atomic="true">
-                Draining {drainingExcess}
+                {t("health.draining", { count: drainingExcess })}
               </span>
             ) : null}
           </div>
@@ -503,14 +555,19 @@ export function HealthStrip({
             <div
               className="dsh-health__bullet"
               role="img"
-              aria-label={"Concurrency " + running + " running against a target of " + maxConcurrency + (draining ? ", draining " + drainingExcess : "")}
+              aria-label={concurrencyAria}
             >
               <span className="dsh-health__bullet-fill" data-draining={draining} style={{ width: runningPercent + "%" }} />
               <span className="dsh-health__bullet-target" data-draining={draining} style={{ left: targetPercent + "%" }} />
             </div>
             <span className="dsh-health__process">
-              <span>RSS <strong>{formatNumber(latest?.rss_mb ?? 0)}</strong> MB</span>
-              <span>FD <strong style={{ color: fdTone }}>{formatNumber(latest?.open_fds ?? 0)}/{formatNumber(latest?.fd_limit ?? 0)}</strong></span>
+              <span>{t("health.rss", { value: formatNumber(latest?.rss_mb ?? 0, locale) })}</span>
+              <span style={{ color: fdTone }}>
+                {t("health.fd", {
+                  used: formatNumber(latest?.open_fds ?? 0, locale),
+                  limit: formatNumber(latest?.fd_limit ?? 0, locale),
+                })}
+              </span>
             </span>
           </div>
         </div>
@@ -518,10 +575,10 @@ export function HealthStrip({
         <div className="dsh-health__telemetry">
           <div className="dsh-health__telemetry-head">
             <Icon name="activity" size={12} />
-            <span>Upstream</span>
+            <span>{t("health.upstream")}</span>
             <code className="dsh-health__upstream-url" title={upstreamUrl}>{upstreamUrl}</code>
             <span className="dsh-health__upstream-state" style={{ "--dsh-upstream-tone": upstreamTone } as CSSProperties}>
-              <Icon name={healthy ? "check" : rateLimited ? "warning" : "cancel"} size={11} />
+              <Icon name={upstreamHealthy ? "check" : rateLimited ? "warning" : "cancel"} size={11} />
               {upstreamLabel}
             </span>
             <button
@@ -529,18 +586,24 @@ export function HealthStrip({
               className="dsh-health__chart-button"
               aria-pressed={paused}
               onClick={togglePause}
-              title={paused ? "Resume the live telemetry chart" : "Pause the live telemetry chart"}
+              title={paused ? t("health.chart.resumeAria") : t("health.chart.pauseAria")}
+              aria-label={paused ? t("health.chart.resumeAria") : t("health.chart.pauseAria")}
             >
               <Icon name={paused ? "play" : "pause"} size={11} />
-              {paused ? "Resume" : "Pause"}
+              {paused ? t("action.resume") : t("action.pause")}
             </button>
           </div>
           <div className="dsh-health__chart-host">
-            <TelemetryCanvas points={displayPoints} paused={paused} label={chartLabel} />
+            <TelemetryCanvas
+              points={displayPoints}
+              paused={paused}
+              label={chartLabel}
+              emptyText={t("health.chart.waiting")}
+            />
           </div>
-          <div className="dsh-health__summary" data-error={!healthy && Boolean(latest)}>
+          <div className="dsh-health__summary" data-error={!upstreamHealthy && Boolean(latest)}>
             <span>{visibleSummary}</span>
-            <span>{upstreamLabel === "Healthy" ? "1 Hz ring · 300 slots" : upstreamError}</span>
+            <span>{upstreamHealthy ? t("health.ring") : upstreamError}</span>
           </div>
         </div>
 
@@ -551,10 +614,10 @@ export function HealthStrip({
               className="dsh-health__conflict"
               onClick={onFilterConflicts}
               title={writeConflicts.map((conflict) => conflict.cwd).join(" · ")}
-              aria-label={writeConflicts.length + " write conflict workspace" + (writeConflicts.length === 1 ? "" : "s") + ". Filter conflicting swimlanes"}
+              aria-label={writeConflictAria}
             >
               <Icon name="shield" size={13} />
-              Write conflict {writeConflicts.length}
+              {t("health.writeConflict", { count: writeConflicts.length })}
               <span className="dsh-health__conflict-cwd">{writeConflicts[0]?.cwd}</span>
             </button>
           ) : null}
@@ -564,8 +627,8 @@ export function HealthStrip({
             aria-expanded={expanded}
             aria-controls={detailsId}
             onClick={() => setExpanded((value) => !value)}
-            aria-label={expanded ? "Collapse health details" : "Expand health details"}
-            title={expanded ? "Collapse health details" : "Expand health details"}
+            aria-label={expanded ? t("action.collapseDetails") : t("action.expandDetails")}
+            title={expanded ? t("action.collapseDetails") : t("action.expandDetails")}
           >
             <Icon name="chevron-down" size={14} />
           </button>
@@ -575,30 +638,68 @@ export function HealthStrip({
       {expanded ? (
         <div className="dsh-health__details" id={detailsId}>
           <div className="dsh-health__detail">
-            <div className="dsh-health__detail-title">Process group</div>
-            <div className="dsh-health__detail-line">RSS <strong>{formatNumber(latest?.rss_mb ?? 0)} MB</strong> · FD <strong>{formatNumber(latest?.open_fds ?? 0)} / {formatNumber(latest?.fd_limit ?? 0)}</strong></div>
-            <div className="dsh-health__detail-line">Active workers <strong>{latest?.active_workers ?? 0}</strong> · Sample <strong>{latest ? new Date(latest.ts_ms).toLocaleTimeString("en-US") : "—"}</strong></div>
+            <div className="dsh-health__detail-title">{t("health.processGroup")}</div>
+            <div className="dsh-health__detail-line">
+              {t("health.rss", { value: formatNumber(latest?.rss_mb ?? 0, locale) })}
+              {" · "}
+              {t("health.fd", {
+                used: formatNumber(latest?.open_fds ?? 0, locale),
+                limit: formatNumber(latest?.fd_limit ?? 0, locale),
+              })}
+            </div>
+            <div className="dsh-health__detail-line">
+              {t("health.activeWorkers")} <strong>{latest?.active_workers ?? 0}</strong>
+              {" · "}
+              {t("health.sample")} <strong>{latest ? formatClock(latest.ts_ms, locale) : "—"}</strong>
+            </div>
           </div>
           <div className="dsh-health__detail">
-            <div className="dsh-health__detail-title">Upstream</div>
+            <div className="dsh-health__detail-title">{t("health.upstream")}</div>
             <div className="dsh-health__detail-line">{upstreamUrl}</div>
-            <div className="dsh-health__detail-line">P50 <strong>{Math.round(p50)} ms</strong> · P95 <strong>{Math.round(p95)} ms</strong> · 429 <strong>{formatNumber(count429)}</strong> · Err <strong>{formatErrorRate(errorRate)}</strong></div>
+            <div className="dsh-health__detail-line">
+              P50 <strong>{Math.round(p50)} ms</strong> · P95 <strong>{Math.round(p95)} ms</strong>
+              {" · 429 "}
+              <strong>{formatNumber(count429, locale)}</strong>
+              {" · "}
+              <strong>{formatErrorRate(errorRate)}</strong>
+            </div>
             <div className="dsh-health__detail-line" style={{ color: upstreamTone }}>{upstreamError}</div>
           </div>
           <div className="dsh-health__detail">
-            <div className="dsh-health__detail-title">Workspace conflicts</div>
+            <div className="dsh-health__detail-title">{t("health.workspaceConflicts")}</div>
             {conflicts.length === 0 ? (
-              <div className="dsh-health__detail-line">No shared cwd conflicts</div>
+              <div className="dsh-health__detail-line">{t("health.noSharedConflicts")}</div>
             ) : (
-              conflicts.slice(0, 5).map((conflict) => (
-                <div className="dsh-health__conflict-row" data-severity={conflict.severity} key={conflict.workspace_key + conflict.severity}>
-                  <Icon name={conflict.severity === "write_risk" ? "shield" : "layers"} size={11} />
-                  <span>{conflict.severity === "write_risk" ? "Write conflict" : "Shared cwd"} · {conflict.cwd} · {conflict.session_ids.length} sessions</span>
-                </div>
-              ))
+              conflicts.slice(0, 5).map((conflict) => {
+                const severity = conflict.severity === "write_risk"
+                  ? t("conflict.writeRisk")
+                  : t("conflict.sharedCwd");
+                const rowKey: TranslationKey = conflict.session_ids.length === 1
+                  ? "health.conflictRow.one"
+                  : "health.conflictRow.other";
+                return (
+                  <div className="dsh-health__conflict-row" data-severity={conflict.severity} key={conflict.workspace_key + conflict.severity}>
+                    <Icon name={conflict.severity === "write_risk" ? "shield" : "layers"} size={11} />
+                    <span>
+                      {t(rowKey, {
+                        severity,
+                        cwd: conflict.cwd,
+                        count: conflict.session_ids.length,
+                      })}
+                    </span>
+                  </div>
+                );
+              })
             )}
             {sharedConflicts.length > 0 ? (
-              <div className="dsh-health__detail-line">{sharedConflicts.length} shared read-only workspace group{sharedConflicts.length === 1 ? "" : "s"}</div>
+              <div className="dsh-health__detail-line">
+                {t(
+                  sharedConflicts.length === 1
+                    ? "health.sharedReadOnlyGroups.one"
+                    : "health.sharedReadOnlyGroups.other",
+                  { count: sharedConflicts.length },
+                )}
+              </div>
             ) : null}
           </div>
         </div>

@@ -21,6 +21,7 @@ import {
   CodeIcon,
   CopyIcon,
   CopiedIcon,
+  ErrorIcon,
   InfoIcon,
   LockIcon,
   MemoryIcon,
@@ -32,12 +33,24 @@ import {
   WorkerStatusIcon,
 } from "./Icons";
 import {
-  SESSION_EVENT_KIND_LABELS,
+  formatClock,
+  formatCompactTokens,
+  formatDuration,
+  formatShortSessionId,
+  normalizeToolStatus,
+  useI18n,
+  type Locale,
+  type TranslationKey,
+  type TranslationParams,
+} from "../i18n";
+import {
+  SESSION_EVENT_KIND_KEYS,
   TOKENS,
   WORKER_STATUS_META,
   sessionContextUsed,
   sessionWorkerId,
   workerStatusColor,
+  type ApprovalDecision,
   type ApprovalRequest,
   type Density,
   type SessionEvent,
@@ -96,6 +109,9 @@ interface ToolPreview {
 }
 
 const STREAM_OVERSCAN = 8;
+/** Two-step cancel confirmation window; the label ticks down every second. */
+const CANCEL_CONFIRM_SECONDS = 3;
+const SESSION_COPY_KEY = "__dsn_session_id__";
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -109,34 +125,9 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
-function formatClock(ts: number): string {
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleTimeString("en-GB", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-function formatDuration(ms: number | undefined): string {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
-  if (ms < 1_000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
-  return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1_000)}s`;
-}
-
-function formatNumber(value: number | undefined): string {
+function formatNumber(value: number | undefined, locale: Locale): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return Math.round(value).toLocaleString("en-US");
-}
-
-function formatTokens(value: number | undefined): string {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "—";
-  if (value < 1_000) return String(Math.round(value));
-  if (value < 1_000_000) return `${(value / 1_000).toFixed(1)}k`;
-  return `${(value / 1_000_000).toFixed(2)}m`;
+  return new Intl.NumberFormat(locale).format(Math.round(value));
 }
 
 function formatBytes(bytes: number): string {
@@ -149,6 +140,17 @@ function formatBytes(bytes: number): string {
 function byteLength(text: string): number {
   if (typeof TextEncoder === "undefined") return text.length;
   return new TextEncoder().encode(text).length;
+}
+
+function takeChars(text: string, limit: number): string {
+  return Array.from(text).slice(0, Math.max(0, limit)).join("");
+}
+
+function takeTailChars(text: string, limit: number): string {
+  const characters = Array.from(text);
+  return characters
+    .slice(Math.max(0, characters.length - Math.max(0, limit)))
+    .join("");
 }
 
 function stringifyValue(value: unknown): string {
@@ -173,9 +175,54 @@ function eventText(event: SessionEvent): string {
   return event.text ?? event.content ?? "";
 }
 
-function buildToolPreview(text: string): ToolPreview {
+type Translate = (key: TranslationKey, params?: TranslationParams) => string;
+
+/** ACP payloads may carry `null`, `""`, `[]` or `{}` — none of them is output. */
+function hasMeaningfulValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
+  return true;
+}
+
+function buildToolPreview(text: string, locale: Locale, t: Translate): ToolPreview {
   const totalBytes = byteLength(text);
+  const totalChars = Array.from(text).length;
   const totalLines = text.length === 0 ? 0 : text.split("\n").length;
+  const headLines = 12;
+  const tailLines = 6;
+  const charPreviewLimit = 3_600;
+  // Fewer lines than head+tail would make the two windows overlap. For a short
+  // line count but a very large body, use a character-bounded head/tail window
+  // instead of duplicating the middle or rendering an unbounded payload.
+  if (totalLines <= headLines + tailLines) {
+    if (totalChars <= charPreviewLimit) {
+      return {
+        truncated: false,
+        head: text,
+        tail: "",
+        omission: "",
+        totalLines,
+        totalBytes,
+        omittedLines: 0,
+        omittedBytes: 0,
+      };
+    }
+    const head = takeChars(text, 2_600);
+    const tail = takeTailChars(text, 1_000);
+    const omittedBytes = Math.max(0, totalBytes - byteLength(head) - byteLength(tail));
+    return {
+      truncated: true,
+      head,
+      tail,
+      omission: t("stream.omissionBytes", { bytes: formatBytes(omittedBytes) }),
+      totalLines,
+      totalBytes,
+      omittedLines: 0,
+      omittedBytes,
+    };
+  }
   if (totalLines <= 20 && totalBytes <= 4_096) {
     return {
       truncated: false,
@@ -190,16 +237,19 @@ function buildToolPreview(text: string): ToolPreview {
   }
 
   const lines = text.split("\n");
-  let head = lines.slice(0, 12).join("\n");
-  let tail = lines.slice(-6).join("\n");
-  if (byteLength(head) > 2_600) head = head.slice(0, 2_600);
-  if (byteLength(tail) > 1_000) tail = tail.slice(-1_000);
-  const omittedLines = Math.max(0, totalLines - 18);
+  let head = lines.slice(0, headLines).join("\n");
+  let tail = lines.slice(-tailLines).join("\n");
+  if (byteLength(head) > 2_600) head = takeChars(head, 2_600);
+  if (byteLength(tail) > 1_000) tail = takeTailChars(tail, 1_000);
+  const omittedLines = Math.max(0, totalLines - headLines - tailLines);
   const omittedBytes = Math.max(0, totalBytes - byteLength(head) - byteLength(tail));
   const omission =
     omittedLines > 0
-      ? `[Omitted ${omittedLines.toLocaleString("en-US")} lines / ${formatBytes(omittedBytes)}]`
-      : `[Omitted ${formatBytes(omittedBytes)}]`;
+      ? t("stream.omissionLines", {
+          lines: formatNumber(omittedLines, locale),
+          bytes: formatBytes(omittedBytes),
+        })
+      : t("stream.omissionBytes", { bytes: formatBytes(omittedBytes) });
   return {
     truncated: true,
     head,
@@ -212,29 +262,45 @@ function buildToolPreview(text: string): ToolPreview {
   };
 }
 
+/**
+ * Bug 4 root fix: only emit `args:` / `result:` when there is real content.
+ * `null`, `""`, `[]` and `{}` must never print an empty shell like `result:`.
+ */
 function toolText(event: SessionEvent): string {
   const parts: string[] = [];
-  if (event.args !== undefined) parts.push(`args:\n${stringifyValue(event.args)}`);
-  if (event.result !== undefined) parts.push(`result:\n${stringifyValue(event.result)}`);
+  if (hasMeaningfulValue(event.args)) parts.push(`args:\n${stringifyValue(event.args)}`);
+  if (hasMeaningfulValue(event.result)) parts.push(`result:\n${stringifyValue(event.result)}`);
   return parts.join("\n\n");
 }
 
-function toolStatusLabel(status: string | undefined): string {
-  if (!status) return "Pending";
-  const normalized = status.toLowerCase();
-  if (normalized === "completed" || normalized === "success") return "Completed";
-  if (normalized === "failed" || normalized === "error") return "Failed";
-  if (normalized === "running" || normalized === "in_progress") return "Running";
-  if (normalized === "pending" || normalized === "requested") return "Pending";
-  return status;
-}
+type NormalizedToolStatus = ReturnType<typeof normalizeToolStatus>;
 
-function toolStatusTone(status: string | undefined): string {
-  const label = toolStatusLabel(status);
-  if (label === "Completed") return TOKENS.signalJade;
-  if (label === "Failed") return TOKENS.signalRed;
-  if (label === "Running") return TOKENS.signalTeal;
-  return TOKENS.textMuted;
+const TOOL_STATUS_KEYS: Record<NormalizedToolStatus, TranslationKey> = {
+  completed: "tool.status.completed",
+  failed: "tool.status.failed",
+  running: "tool.status.running",
+  pending: "tool.status.pending",
+};
+
+const DECISION_KEYS: Record<ApprovalDecision, TranslationKey> = {
+  allow_once: "stream.approvalAllowedOnce",
+  reject_once: "stream.approvalRejectedOnce",
+  policy_allow: "stream.approvalAllowedByPolicy",
+  expired_cancelled: "stream.approvalExpiredCancelled",
+};
+
+/** Bug 4 / line-232 landmine: tone comes from the normalized enum, never a label. */
+function toolStatusTone(status: string | null | undefined): string {
+  switch (normalizeToolStatus(status)) {
+    case "completed":
+      return TOKENS.signalJade;
+    case "failed":
+      return TOKENS.signalRed;
+    case "running":
+      return TOKENS.signalTeal;
+    default:
+      return TOKENS.textMuted;
+  }
 }
 
 interface ToolEventBodyProps {
@@ -244,36 +310,96 @@ interface ToolEventBodyProps {
 }
 
 function ToolEventBody({ event, expanded, onToggle }: ToolEventBodyProps) {
+  const { t, locale } = useI18n();
+  const [copiedFailed, setCopiedFailed] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const text = toolText(event);
-  const preview = buildToolPreview(text);
-  const display = preview.truncated && !expanded
+  const normalized = normalizeToolStatus(event.tool_status);
+  const terminal = normalized === "completed" || normalized === "failed";
+  const failed = normalized === "failed";
+  // Failed tool calls render the full raw output; skip the truncated preview.
+  const preview = failed ? null : buildToolPreview(text, locale, t);
+  const display = preview && preview.truncated && !expanded
     ? `${preview.head}\n\n${preview.omission}\n\n${preview.tail}`
     : text;
+  const emptyCopy = terminal ? t("tool.noOutput") : t("stream.noArgs");
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const copyFailedOutput = async () => {
+    if (!text) return;
+    const ok = await copyText(text);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    if (!ok) {
+      setCopiedFailed(false);
+      setCopyFailed(true);
+      copyTimerRef.current = window.setTimeout(() => setCopyFailed(false), 1_800);
+      return;
+    }
+    setCopyFailed(false);
+    setCopiedFailed(true);
+    copyTimerRef.current = window.setTimeout(() => setCopiedFailed(false), 1_800);
+  };
+
   return (
     <div>
       <div className="dsn-stream__tool-head">
-        <span className="dsn-stream__tool-name">{event.tool_name ?? "Tool update"}</span>
+        <span className="dsn-stream__tool-name">{event.tool_name ?? t("stream.toolUpdate")}</span>
         <span className="dsn-stream__tool-status" style={{ "--dsn-tool-tone": toolStatusTone(event.tool_status) } as CSSProperties}>
           <ToolRunningIcon size={10} aria-hidden="true" />
-          {toolStatusLabel(event.tool_status)}
+          {t(TOOL_STATUS_KEYS[normalized])}
         </span>
-        {typeof event.duration_ms === "number" ? <span className="dsn-stream__tool-duration">{formatDuration(event.duration_ms)}</span> : null}
+        {typeof event.duration_ms === "number" ? <span className="dsn-stream__tool-duration">{formatDuration(event.duration_ms, locale)}</span> : null}
       </div>
-      {text.length > 0 ? (
-        <pre className="dsn-stream__code" aria-label={`${event.tool_name ?? "Tool"} arguments and result`}>
+      {failed ? (
+        text.length > 0 ? (
+          <div className="dsn-tool-error">
+            <div className="dsn-stream__tool-error-head">
+              <span className="dsn-stream__tool-error-label">{t("stream.toolFailedError")}</span>
+              <button
+                type="button"
+                className="dsn-stream__tool-error-copy"
+                onClick={() => { void copyFailedOutput(); }}
+                title={copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
+                aria-label={copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
+              >
+                {copiedFailed ? <CopiedIcon size={10} aria-hidden="true" /> : <CopyIcon size={10} aria-hidden="true" />}
+                {copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
+              </button>
+            </div>
+            <pre className="dsn-tool-error-raw" aria-label={t("stream.toolFailedError")}>
+              {text}
+            </pre>
+            <span className="dsn-stream__sr-only" role="status" aria-live="polite">
+              {copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : ""}
+            </span>
+          </div>
+        ) : (
+          <div className="dsn-stream__tool-stats">{emptyCopy}</div>
+        )
+      ) : text.length > 0 ? (
+        <pre className="dsn-stream__code" aria-label={t("stream.argumentsAndResultAria", { tool: event.tool_name ?? t("stream.toolUpdate") })}>
           {display}
         </pre>
       ) : (
-        <div className="dsn-stream__tool-stats">No arguments or result captured.</div>
+        <div className="dsn-stream__tool-stats">{emptyCopy}</div>
       )}
-      {preview.truncated ? (
+      {!failed && preview && preview.truncated ? (
         <div className="dsn-stream__tool-toolbar">
           <span className="dsn-stream__tool-stats">
-            {preview.totalLines.toLocaleString("en-US")} lines · {formatBytes(preview.totalBytes)} · preview shows 12 head + 6 tail lines
+            {t("stream.previewSummary", {
+              lines: formatNumber(preview.totalLines, locale),
+              bytes: formatBytes(preview.totalBytes),
+            })}
           </span>
           <button type="button" className="dsn-stream__expand" aria-expanded={expanded} onClick={onToggle}>
             {expanded ? <ChevronUpIcon size={10} aria-hidden="true" /> : <ChevronDownIcon size={10} aria-hidden="true" />}
-            {expanded ? "Collapse output" : `Show full output (${formatBytes(preview.totalBytes)})`}
+            {expanded ? t("action.collapseOutput") : t("action.showFullOutput", { bytes: formatBytes(preview.totalBytes) })}
           </button>
         </div>
       ) : null}
@@ -381,6 +507,10 @@ function estimateHeight(event: SessionEvent, thoughtOpen: boolean, toolOpen: boo
     case "tool_call":
     case "tool_call_update": {
       const text = toolText(event);
+      if (normalizeToolStatus(event.tool_status) === "failed") {
+        // Failed tool calls render their full untruncated output by default.
+        return clamp(118 + text.split("\n").length * 17, 168, 560);
+      }
       if (toolOpen || text.length < 1_200) return clamp(92 + text.split("\n").length * 17, 118, 420);
       return 166;
     }
@@ -442,18 +572,27 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     // Fall through to the legacy copy path.
   }
+  const activeElement =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  let textarea: HTMLTextAreaElement | null = null;
   try {
-    const textarea = document.createElement("textarea");
+    textarea = document.createElement("textarea");
     textarea.value = text;
+    textarea.readOnly = true;
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
     document.body.appendChild(textarea);
+    textarea.focus();
     textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea?.remove();
+    activeElement?.focus();
   }
 }
 
@@ -484,13 +623,16 @@ export function SessionDetailStream({
   jumpToSeq = null,
   onJumpComplete,
   className,
-  emptyMessage = "No events captured for this session yet.",
+  emptyMessage,
 }: SessionDetailStreamProps) {
+  const { t, locale, resolve } = useI18n();
+  const stderrPanelId = useId();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrollRaf = useRef<number | null>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
   const previousCountRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
+  const errorCopyTimerRef = useRef<number | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(480);
   const [measureVersion, setMeasureVersion] = useState(0);
@@ -500,7 +642,11 @@ export function SessionDetailStream({
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
   const [rawOpen, setRawOpen] = useState<ReadonlySet<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [errorCopied, setErrorCopied] = useState(false);
+  const [errorCopyFailed, setErrorCopyFailed] = useState(false);
+  const [stderrExpanded, setStderrExpanded] = useState(false);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [cancelSeconds, setCancelSeconds] = useState(CANCEL_CONFIRM_SECONDS);
   const [cancelBusy, setCancelBusy] = useState(false);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState<"allow_once" | "reject_once" | null>(null);
@@ -508,7 +654,29 @@ export function SessionDetailStream({
   const cancellingIds = useMemo(() => new Set(cancellingSessionIds), [cancellingSessionIds]);
   const approvalLocked = pendingApproval ? cancellingIds.has(pendingApproval.session_id) : false;
 
-  const mergedEvents = useMemo(() => mergeStreamEvents(events), [events]);
+  // Bug 5: all-zero usage frames are pure noise and never become timeline rows.
+  const mergedEvents = useMemo(
+    () =>
+      mergeStreamEvents(events).filter(
+        (event) =>
+          !(
+            event.kind === "usage_update" &&
+            (event.usage?.context_tokens ?? 0) === 0 &&
+            (event.usage?.context_limit ?? 0) === 0 &&
+            (event.usage?.output_tokens ?? 0) === 0
+          ),
+      ),
+    [events],
+  );
+  const latestLifecycleEvent = useMemo<SessionEvent | null>(() => {
+    for (let index = mergedEvents.length - 1; index >= 0; index -= 1) {
+      const candidate = mergedEvents[index];
+      if (candidate && candidate.kind === "session_lifecycle") return candidate;
+    }
+    return null;
+  }, [mergedEvents]);
+  const latestErrorLifecycleEvent =
+    latestLifecycleEvent?.status === "error" ? latestLifecycleEvent : null;
   const items = useMemo<DisplayItem[]>(
     () =>
       mergedEvents.map((event) => {
@@ -573,8 +741,15 @@ export function SessionDetailStream({
     return () => {
       if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (errorCopyTimerRef.current !== null) window.clearTimeout(errorCopyTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    setErrorCopied(false);
+    setErrorCopyFailed(false);
+    setStderrExpanded(false);
+  }, [session?.session_id]);
 
   useLayoutEffect(() => {
     if (!tailLocked) return;
@@ -610,18 +785,25 @@ export function SessionDetailStream({
 
   useEffect(() => {
     if (!confirmingCancel) return;
-    const timer = window.setTimeout(() => setConfirmingCancel(false), 3_000);
+    setCancelSeconds(CANCEL_CONFIRM_SECONDS);
+    const interval = window.setInterval(() => {
+      setCancelSeconds((seconds) => Math.max(0, seconds - 1));
+    }, 1_000);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
       if (isEditableTarget(document.activeElement)) return;
       if (event.key === "Escape") setConfirmingCancel(false);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => {
-      window.clearTimeout(timer);
+      window.clearInterval(interval);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [confirmingCancel]);
+
+  useEffect(() => {
+    if (confirmingCancel && cancelSeconds === 0) setConfirmingCancel(false);
+  }, [cancelSeconds, confirmingCancel]);
 
   const visibleKeySignature = visibleItems.map((item) => item.measureKey).join("|");
   useEffect(() => {
@@ -694,6 +876,15 @@ export function SessionDetailStream({
     copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1_800);
   };
 
+  const copySessionId = async () => {
+    if (!session) return;
+    const ok = await copyText(session.session_id);
+    if (!ok) return;
+    setCopiedKey(SESSION_COPY_KEY);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1_800);
+  };
+
   const handleCancelSession = async () => {
     if (!session || !onCancelSession) return;
     if (!confirmingCancel) {
@@ -722,27 +913,122 @@ export function SessionDetailStream({
   const contextUsed = session ? sessionContextUsed(session) : 0;
   const contextLimit = session?.context_limit ?? 0;
   const contextPercent = contextLimit > 0 ? clamp((contextUsed / contextLimit) * 100, 0, 100) : 0;
+  const showContextTrack = contextLimit > 0 || contextUsed > 0;
   const sessionStatus = session?.status;
   const sessionStatusMeta = sessionStatus ? WORKER_STATUS_META[sessionStatus] : undefined;
   const batchSessionsForDialog = batchSessions ?? (session ? [session] : []);
+  // Bug 7: short id as title, full id only in the copy button / title attribute.
+  const sessionTitle = session
+    ? session.label ?? formatShortSessionId(session.session_id)
+    : "";
+  const hasCustomLabel = Boolean(session?.label && session.label !== session.session_id);
+  const providerModel = session
+    ? session.provider && session.model
+      ? session.provider === session.model
+        ? session.model
+        : `${session.provider}/${session.model}`
+      : session.provider || session.model
+    : "";
+  const metaItems: Array<{ key: string; value: string; title?: string }> = [];
+  if (session) {
+    metaItems.push({ key: "cwd", value: session.cwd, title: session.cwd });
+    if (providerModel) metaItems.push({ key: "provider", value: providerModel, title: providerModel });
+    if (hasCustomLabel) {
+      metaItems.push({
+        key: "shortId",
+        value: formatShortSessionId(session.session_id),
+        title: session.session_id,
+      });
+    }
+  }
+  const sessionCopyLabel = copiedKey === SESSION_COPY_KEY ? t("action.copiedId") : t("action.copyId");
+  const showErrorBanner =
+    Boolean(session) &&
+    (session?.status === "error" ||
+      (latestErrorLifecycleEvent !== null &&
+        session?.status !== "completed" &&
+        session?.status !== "cancelled"));
+  const resolvedErrorCode =
+    session?.error_code?.trim() ||
+    latestErrorLifecycleEvent?.error_code?.trim() ||
+    session?.exit_reason?.trim() ||
+    null;
+  const rawSessionError = session?.error_message ?? null;
+  const rawLifecycleError = latestErrorLifecycleEvent?.error_message ?? null;
+  const rawLastSummary = session?.last_summary ?? "";
+  const sessionErrorMessage =
+    rawSessionError && rawSessionError.trim().length > 0 ? rawSessionError : null;
+  const lifecycleErrorMessage =
+    rawLifecycleError && rawLifecycleError.trim().length > 0 ? rawLifecycleError : null;
+  const lastSummary = rawLastSummary.trim().length > 0 ? rawLastSummary : null;
+  const resolvedErrorMessage =
+    sessionErrorMessage ||
+    lifecycleErrorMessage ||
+    lastSummary ||
+    session?.exit_reason?.trim() ||
+    t("errorBanner.unknown");
+  const rawSessionStderr = session?.stderr_tail ?? null;
+  const rawLifecycleStderr = latestErrorLifecycleEvent?.stderr_tail ?? null;
+  const resolvedStderrTail =
+    rawSessionStderr && rawSessionStderr.trim().length > 0
+      ? rawSessionStderr
+      : rawLifecycleStderr && rawLifecycleStderr.trim().length > 0
+        ? rawLifecycleStderr
+        : null;
+  const stderrLineCount = resolvedStderrTail
+    ? resolvedStderrTail.split("\n").length
+    : 0;
+  const buildErrorDiagnostic = () => {
+    const lines = [
+      `[${resolvedErrorCode ?? t("errorBanner.codeUnknown")}]`,
+      resolvedErrorMessage,
+    ];
+    if (resolvedStderrTail) {
+      lines.push(
+        "",
+        `--- ${t("errorBanner.stderrHeader")} ---`,
+        resolvedStderrTail,
+      );
+    }
+    return lines.join("\n");
+  };
+  const copyErrorDiagnostic = async () => {
+    const ok = await copyText(buildErrorDiagnostic());
+    if (errorCopyTimerRef.current !== null) window.clearTimeout(errorCopyTimerRef.current);
+    if (!ok) {
+      setErrorCopied(false);
+      setErrorCopyFailed(true);
+      errorCopyTimerRef.current = window.setTimeout(() => setErrorCopyFailed(false), 1_800);
+      return;
+    }
+    setErrorCopyFailed(false);
+    setErrorCopied(true);
+    errorCopyTimerRef.current = window.setTimeout(() => setErrorCopied(false), 1_800);
+  };
 
   return (
     <section
       className={`dsn-stream${className ? ` ${className}` : ""}`}
-      aria-label={session ? `Session communication stream for ${sessionWorkerId(session)}` : "Session communication stream"}
+      aria-label={session ? t("stream.aria", { id: sessionWorkerId(session) }) : t("stream.ariaGeneric")}
       data-density={density}
     >
       <style>{`
-        .dsn-stream { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-surface, #111720); color: var(--text-primary, #E6EDF5); font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif); position: relative; }
+        .dsn-stream { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-surface, #111720); color: var(--text-primary, #E6EDF5); font-family: var(--font-sans); position: relative; }
         .dsn-stream * { box-sizing: border-box; }
         .dsn-stream__header { flex: 0 0 auto; display: flex; align-items: flex-start; gap: var(--space-3, 12px); padding: var(--space-2, 8px) var(--space-3, 12px); border-bottom: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); }
         .dsn-stream__head-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 3px; }
         .dsn-stream__head-line { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
-        .dsn-stream__worker { font-family: var(--font-mono, ui-monospace, monospace); font-size: var(--text-base, 0.875rem); font-weight: 700; color: var(--text-primary, #E6EDF5); }
+        .dsn-stream__worker { font-family: var(--font-mono); font-size: var(--text-base, 0.875rem); font-weight: 700; color: var(--text-primary, #E6EDF5); }
+        .dsn-stream__copy { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-muted, #8A9DB2); cursor: pointer; flex: 0 0 auto; }
+        .dsn-stream__copy:hover { border-color: var(--border-subtle, #1F2A37); background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
+        .dsn-stream__copy:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: 1px; }
         .dsn-stream__status { display: inline-flex; align-items: center; gap: 4px; color: var(--dsn-status-color, #9FB0C4); font-size: var(--text-xs, 0.75rem); font-weight: 600; }
-        .dsn-stream__tag { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 10px; line-height: 16px; }
+        .dsn-stream__tag { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 11px; line-height: 16px; }
         .dsn-stream__tag--batch { color: var(--signal-cyan-text, #7DD3FC); border-color: var(--signal-cyan-tint, #0C2538); background: var(--signal-cyan-tint, #0C2538); }
-        .dsn-stream__head-meta { display: flex; align-items: center; gap: 7px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-stream__head-meta-item { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .dsn-stream__head-meta-item:last-child { flex: 0 1 auto; }
+        .dsn-stream__head-meta-sep { color: var(--border-control, #5A718F); }
+        .dsn-stream__head-meta { display: flex; align-items: center; gap: 0; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .dsn-stream__head-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
         .dsn-stream__action {
           display: inline-flex; align-items: center; justify-content: center; gap: 4px;
@@ -750,19 +1036,20 @@ export function SessionDetailStream({
           border: 1px solid var(--border-control, #5A718F);
           border-radius: var(--radius-sm, 4px);
           background: transparent; color: var(--text-secondary, #9FB0C4);
-          font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer;
+          font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer; white-space: nowrap; flex-shrink: 0;
           transition: background var(--dur-fast, 140ms) ease, border-color var(--dur-fast, 140ms) ease, color var(--dur-fast, 140ms) ease;
         }
         .dsn-stream__action:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
         .dsn-stream__action--danger { border-color: var(--signal-red, #F87171); color: var(--signal-red-text, #FCA5A5); }
         .dsn-stream__action--danger:hover { background: var(--signal-red-tint, #3B1219); color: var(--signal-red-text, #FCA5A5); }
-        .dsn-stream__action--confirm { background: var(--action-danger-bg, #B91C1C); border-color: var(--action-danger-bg, #B91C1C); color: var(--text-primary, #FFFFFF); }
+        .dsn-stream__action--confirm { background: var(--action-danger-bg, #B91C1C); border-color: var(--action-danger-bg, #B91C1C); color: var(--text-primary, #FFFFFF); min-width: 138px; white-space: nowrap; font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; flex-shrink: 0; }
+        html[lang="zh-CN"] .dsn-stream__action--confirm { min-width: 118px; }
         .dsn-stream__action:disabled { opacity: 0.58; cursor: not-allowed; }
-        .dsn-stream__action:focus-visible, .dsn-stream__raw-button:focus-visible, .dsn-stream__thought-toggle:focus-visible, .dsn-stream__expand:focus-visible, .dsn-stream__tail-pill:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: var(--focus-ring-offset, 2px); }
+        .dsn-stream__action:focus-visible, .dsn-stream__raw-button:focus-visible, .dsn-stream__thought-toggle:focus-visible, .dsn-stream__expand:focus-visible, .dsn-stream__tail-pill:focus-visible, .dsn-stream__tool-error-copy:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: var(--focus-ring-offset, 2px); }
         .dsn-stream__context { width: 154px; display: flex; flex-direction: column; gap: 3px; flex: 0 0 auto; }
         .dsn-stream__context-bar { height: 4px; border-radius: 1px; background: var(--bg-surface-inset, #080C10); overflow: hidden; }
         .dsn-stream__context-fill { height: 100%; border-radius: 1px; background: var(--dsn-context-tone, #38BDF8); }
-        .dsn-stream__context-text { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .dsn-stream__context-text { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .dsn-stream__scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-color: var(--border-control, #5A718F) transparent; scrollbar-width: thin; }
         .dsn-stream__scroll:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: -2px; }
         .dsn-stream__approval-banner {
@@ -777,10 +1064,10 @@ export function SessionDetailStream({
         .dsn-stream__approval-icon { color: var(--signal-amber, #FBBF24); flex: 0 0 auto; padding-top: 1px; }
         .dsn-stream__approval-body { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
         .dsn-stream__approval-title { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm, 0.8125rem); font-weight: 600; color: var(--signal-amber, #FBBF24); }
-        .dsn-stream__approval-meta { color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .dsn-stream__approval-locked { display: inline-flex; align-items: center; gap: 3px; color: var(--signal-amber, #FBBF24); font-size: 10px; line-height: 1.4; }
+        .dsn-stream__approval-meta { color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-stream__approval-locked { display: inline-flex; align-items: center; gap: 3px; color: var(--signal-amber, #FBBF24); font-size: 12px; line-height: 1.4; }
         .dsn-stream__approval-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; flex: 0 0 auto; }
-        .dsn-stream__approval-button { min-height: 25px; padding: 0 7px; font-size: 10px; display: inline-flex; align-items: center; gap: 3px; }
+        .dsn-stream__approval-button { min-height: 25px; padding: 0 7px; font-size: 11px; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; flex-shrink: 0; }
         .dsn-stream__approval-button--allow { background: var(--action-approve-bg, #047857); border-color: var(--action-approve-bg, #047857); color: var(--text-primary, #FFFFFF); }
         .dsn-stream__approval-button--allow:hover { background: var(--action-approve-hover, #059669); }
         .dsn-stream__approval-button--reject { border-color: var(--signal-red, #F87171); color: var(--signal-red-text, #FCA5A5); }
@@ -788,39 +1075,43 @@ export function SessionDetailStream({
         .dsn-stream__event { position: absolute; left: 0; right: 0; padding: 7px var(--space-3, 12px) 8px; border-bottom: 1px solid var(--border-subtle, #1F2A37); background: var(--bg-surface, #111720); overflow: hidden; }
         .dsn-stream__event:hover { background: color-mix(in srgb, var(--bg-surface, #111720) 92%, var(--bg-hover, #1D2836)); }
         .dsn-stream__event-head { display: flex; align-items: center; gap: 7px; min-width: 0; margin-bottom: 4px; }
-        .dsn-stream__event-label { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 600; color: var(--text-secondary, #9FB0C4); white-space: nowrap; }
-        .dsn-stream__event-seq { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .dsn-stream__event-label { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; color: var(--text-secondary, #9FB0C4); white-space: nowrap; }
+        .dsn-stream__event-seq { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .dsn-stream__event-spacer { flex: 1 1 auto; }
-        .dsn-stream__raw-button { display: inline-flex; align-items: center; gap: 3px; min-height: 19px; padding: 0 5px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; cursor: pointer; }
+        .dsn-stream__raw-button { display: inline-flex; align-items: center; gap: 3px; min-height: 19px; padding: 0 5px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-family: var(--font-mono); font-size: 11px; cursor: pointer; }
         .dsn-stream__raw-button:hover, .dsn-stream__raw-button[aria-expanded="true"] { border-color: var(--border-control, #5A718F); color: var(--text-primary, #E6EDF5); background: var(--bg-surface-inset, #080C10); }
         .dsn-stream__raw { margin-top: 6px; border: 1px solid var(--border-default, #2D3B4E); border-radius: var(--radius-sm, 4px); background: var(--bg-surface-inset, #080C10); overflow: hidden; }
-        .dsn-stream__raw-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 6px; border-bottom: 1px solid var(--border-subtle, #1F2A37); color: var(--text-muted, #8A9DB2); font-size: 9px; font-family: var(--font-mono, ui-monospace, monospace); }
-        .dsn-stream__raw-copy { display: inline-flex; align-items: center; gap: 3px; border: 0; background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: 9px; cursor: pointer; padding: 1px 3px; border-radius: var(--radius-xs, 2px); }
+        .dsn-stream__raw-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 6px; border-bottom: 1px solid var(--border-subtle, #1F2A37); color: var(--text-muted, #8A9DB2); font-size: 11px; font-family: var(--font-mono); }
+        .dsn-stream__raw-copy { display: inline-flex; align-items: center; gap: 3px; border: 0; background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: 11px; cursor: pointer; padding: 1px 3px; border-radius: var(--radius-xs, 2px); }
         .dsn-stream__raw-copy:hover { color: var(--text-primary, #E6EDF5); background: var(--bg-hover, #1D2836); }
-        .dsn-stream__raw pre { margin: 0; padding: 7px; max-height: 210px; overflow: auto; color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .dsn-stream__raw pre { margin: 0; padding: 7px; max-height: 210px; overflow: auto; color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
         .dsn-stream__thought-toggle { display: flex; align-items: center; gap: 6px; max-width: 100%; min-height: 24px; padding: 0; border: 0; background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer; text-align: left; }
         .dsn-stream__thought-toggle:hover { color: var(--text-primary, #E6EDF5); }
-        .dsn-stream__thought-summary { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .dsn-stream__thought-body { margin-top: 5px; padding: 6px 8px; border-left: 2px solid var(--signal-cyan-tint, #0C2538); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+        .dsn-stream__thought-summary { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .dsn-stream__thought-body { margin-top: 5px; padding: 6px 8px; border-left: 2px solid var(--signal-cyan-tint, #0C2538); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
         .dsn-stream__message { max-width: var(--measure-prose, 72ch); color: var(--text-primary, #E6EDF5); font-size: var(--stream-font-size, 0.875rem); line-height: var(--leading-normal, 1.55); white-space: pre-wrap; overflow-wrap: anywhere; }
-        .dsn-stream__prompt { max-width: var(--measure-prose, 72ch); padding: 5px 8px; border-left: 2px solid var(--signal-cyan, #38BDF8); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+        .dsn-stream__prompt { max-width: var(--measure-prose, 72ch); padding: 5px 8px; border-left: 2px solid var(--signal-cyan, #38BDF8); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
         .dsn-stream__tool-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
-        .dsn-stream__tool-name { color: var(--signal-teal, #2DD4BF); font-family: var(--font-mono, ui-monospace, monospace); font-size: var(--text-xs, 0.75rem); font-weight: 600; }
-        .dsn-stream__tool-status { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; color: var(--dsn-tool-tone, #9FB0C4); }
-        .dsn-stream__tool-duration { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; }
+        .dsn-stream__tool-name { color: var(--signal-teal, #2DD4BF); font-family: var(--font-mono); font-size: var(--text-xs, 0.75rem); font-weight: 600; }
+        .dsn-stream__tool-status { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--dsn-tool-tone, #9FB0C4); }
+        .dsn-stream__tool-duration { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; }
+        .dsn-stream__tool-error-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
+        .dsn-stream__tool-error-label { color: var(--signal-red-text, #FCA5A5); font-family: var(--font-mono); font-size: 11px; font-weight: 600; }
+        .dsn-stream__tool-error-copy { display: inline-flex; align-items: center; gap: 3px; min-height: 20px; padding: 0 5px; border: 1px solid var(--signal-red, #F87171); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--signal-red-text, #FCA5A5); font: inherit; font-size: 11px; cursor: pointer; }
+        .dsn-stream__tool-error-copy:hover { background: var(--bg-hover, #1D2836); }
         .dsn-stream__tool-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
-        .dsn-stream__tool-stats { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; }
-        .dsn-stream__expand { display: inline-flex; align-items: center; gap: 3px; min-height: 20px; padding: 0 5px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: 9px; cursor: pointer; }
+        .dsn-stream__tool-stats { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; }
+        .dsn-stream__expand { display: inline-flex; align-items: center; gap: 3px; min-height: 20px; padding: 0 5px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); background: transparent; color: var(--text-muted, #8A9DB2); font: inherit; font-size: 11px; cursor: pointer; }
         .dsn-stream__expand:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
-        .dsn-stream__code { margin: 0; padding: 6px 7px; background: var(--bg-surface-inset, #080C10); border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; }
+        .dsn-stream__code { margin: 0; padding: 6px 7px; background: var(--bg-surface-inset, #080C10); border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-sm, 4px); color: var(--text-secondary, #9FB0C4); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; }
         .dsn-stream__omission { color: var(--signal-amber, #FBBF24); }
         .dsn-stream__usage { display: flex; flex-direction: column; gap: 4px; }
-        .dsn-stream__usage-line { display: flex; align-items: center; gap: 6px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; }
+        .dsn-stream__usage-line { display: flex; align-items: center; gap: 6px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; }
         .dsn-stream__usage-bar { height: 3px; border-radius: 1px; background: var(--bg-surface-inset, #080C10); overflow: hidden; max-width: var(--measure-prose, 72ch); }
         .dsn-stream__usage-fill { height: 100%; background: var(--dsn-usage-tone, #38BDF8); }
         .dsn-stream__audit { display: flex; align-items: center; gap: 5px; color: var(--text-secondary, #9FB0C4); font-size: var(--text-xs, 0.75rem); }
         .dsn-stream__audit--cancelled { color: var(--text-muted, #8A9DB2); }
-        .dsn-stream__divider { display: flex; align-items: center; gap: 9px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono, ui-monospace, monospace); font-size: 9px; }
+        .dsn-stream__divider { display: flex; align-items: center; gap: 9px; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; }
         .dsn-stream__divider::before, .dsn-stream__divider::after { content: ""; height: 1px; flex: 1 1 auto; background: var(--border-subtle, #1F2A37); }
         .dsn-stream__divider--warning { color: var(--signal-amber, #FBBF24); }
         .dsn-stream__divider--success { color: var(--signal-jade, #34D399); }
@@ -848,7 +1139,7 @@ export function SessionDetailStream({
           background: var(--bg-surface-elevated, #17202C);
           color: var(--text-primary, #E6EDF5);
           box-shadow: var(--shadow-popover, 0 8px 24px rgba(0, 0, 0, 0.48));
-          font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif);
+          font-family: var(--font-sans);
         }
         .dsn-batch-dialog::backdrop { background: var(--bg-backdrop, rgba(8, 12, 16, 0.72)); }
         .dsn-batch-dialog__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-default, #2D3B4E); }
@@ -857,11 +1148,11 @@ export function SessionDetailStream({
         .dsn-batch-dialog__close { display: inline-flex; justify-content: center; align-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-muted, #8A9DB2); cursor: pointer; }
         .dsn-batch-dialog__close:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
         .dsn-batch-dialog__list { margin: 0; padding: 6px 14px; list-style: none; max-height: 320px; overflow: auto; }
-        .dsn-batch-dialog__item { display: grid; grid-template-columns: 86px minmax(0, 1fr) 112px; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--border-subtle, #1F2A37); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; }
+        .dsn-batch-dialog__item { display: grid; grid-template-columns: 86px minmax(0, 1fr) 112px; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--border-subtle, #1F2A37); font-family: var(--font-mono); font-size: 11px; }
         .dsn-batch-dialog__item:last-child { border-bottom: 0; }
         .dsn-batch-dialog__worker { color: var(--text-primary, #E6EDF5); font-weight: 600; }
         .dsn-batch-dialog__cwd { color: var(--text-muted, #8A9DB2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .dsn-batch-dialog__status { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary, #9FB0C4); font-family: var(--font-sans, "IBM Plex Sans", sans-serif); }
+        .dsn-batch-dialog__status { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary, #9FB0C4); font-family: var(--font-sans); }
         .dsn-batch-dialog__foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border-default, #2D3B4E); }
         .dsn-batch-dialog__error { padding: 0 14px 6px; color: var(--signal-red-text, #FCA5A5); font-size: var(--text-xs, 0.75rem); }
         .dsn-batch-dialog__button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 10px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer; }
@@ -884,43 +1175,78 @@ export function SessionDetailStream({
         <header className="dsn-stream__header">
           <div className="dsn-stream__head-main">
             <div className="dsn-stream__head-line">
-              <span className="dsn-stream__worker">{sessionWorkerId(session)}</span>
+              <span className="dsn-stream__worker" title={session.session_id}>{sessionTitle}</span>
+              <button
+                type="button"
+                className="dsn-stream__copy"
+                onClick={() => { void copySessionId(); }}
+                aria-label={sessionCopyLabel}
+                title={sessionCopyLabel}
+              >
+                {copiedKey === SESSION_COPY_KEY ? <CopiedIcon size={11} aria-hidden="true" /> : <CopyIcon size={11} aria-hidden="true" />}
+                <span className="dsn-stream__sr-only" role="status" aria-live="polite">
+                  {copiedKey === SESSION_COPY_KEY ? t("action.copiedId") : ""}
+                </span>
+              </button>
               {sessionStatus && sessionStatusMeta ? (
                 <span className="dsn-stream__status" style={{ "--dsn-status-color": workerStatusColor(sessionStatus) } as CSSProperties}>
                   <WorkerStatusIcon status={sessionStatus} size={14} aria-hidden="true" />
-                  {sessionStatusMeta.label}
+                  {t(`status.${sessionStatus}`)}
                 </span>
               ) : null}
               {session.mode === "batch" ? (
                 <span className="dsn-stream__tag dsn-stream__tag--batch">
                   <BatchIcon size={10} aria-hidden="true" />
-                  {session.batch_id ?? "Batch"}
+                  {session.batch_id ?? t("mode.batch")}
                 </span>
               ) : (
-                <span className="dsn-stream__tag">Sync</span>
+                <span className="dsn-stream__tag">{t("mode.sync")}</span>
               )}
               {session.worktree_branch ? <span className="dsn-stream__tag">wt:{session.worktree_branch}</span> : null}
             </div>
             <div className="dsn-stream__head-meta">
-              <span title={session.cwd}>{session.cwd}</span>
-              {session.model ? <span>{session.model}</span> : null}
-              <span>{session.session_id}</span>
+              {metaItems.map((item, index) => (
+                <span key={item.key} className="dsn-stream__head-meta-item">
+                  {index > 0 ? <span className="dsn-stream__head-meta-sep" aria-hidden="true"> · </span> : null}
+                  <span title={item.title}>{item.value}</span>
+                </span>
+              ))}
             </div>
           </div>
-          <div className="dsn-stream__context" aria-label="Session context window">
-            <div className="dsn-stream__context-bar" role="img" aria-label={contextLimit > 0 ? `Context window ${formatNumber(contextUsed)} of ${formatNumber(contextLimit)} tokens, ${contextPercent.toFixed(1)} percent` : "Context window unavailable"}>
-              <span className="dsn-stream__context-fill" style={{ width: `${contextPercent}%`, "--dsn-context-tone": contextTone(contextPercent) } as CSSProperties} />
+          {showContextTrack ? (
+            <div className="dsn-stream__context" aria-label={t("stream.contextAria")}>
+              <div
+                className="dsn-stream__context-bar"
+                role="img"
+                aria-label={
+                  contextLimit > 0
+                    ? t("stream.contextWindowAria", {
+                        used: formatNumber(contextUsed, locale),
+                        limit: formatNumber(contextLimit, locale),
+                        percent: contextPercent.toFixed(1),
+                      })
+                    : t("stream.contextUnavailable")
+                }
+              >
+                <span className="dsn-stream__context-fill" style={{ width: `${contextPercent}%`, "--dsn-context-tone": contextTone(contextPercent) } as CSSProperties} />
+              </div>
+              <span className="dsn-stream__context-text">
+                {contextLimit > 0
+                  ? t("stream.contextText", {
+                      used: formatCompactTokens(contextUsed),
+                      limit: formatCompactTokens(contextLimit),
+                      percent: contextPercent.toFixed(1),
+                    })
+                  : t("stream.contextUnavailable")}
+              </span>
             </div>
-            <span className="dsn-stream__context-text">
-              {contextLimit > 0 ? `${formatTokens(contextUsed)} / ${formatTokens(contextLimit)} · ${contextPercent.toFixed(1)}%` : "context n/a"}
-            </span>
-          </div>
+          ) : null}
           {!readOnly ? (
             <div className="dsn-stream__head-actions">
               {session.batch_id && onCancelBatch ? (
                 <button type="button" className="dsn-stream__action" onClick={() => setBatchDialogOpen(true)}>
                   <BatchIcon size={12} aria-hidden="true" />
-                  Cancel batch
+                  {t("action.cancelBatch")}
                 </button>
               ) : null}
               {onCancelSession ? (
@@ -929,16 +1255,78 @@ export function SessionDetailStream({
                   className={`dsn-stream__action${confirmingCancel ? " dsn-stream__action--confirm" : " dsn-stream__action--danger"}`}
                   onClick={() => { void handleCancelSession(); }}
                   disabled={cancelBusy}
-                  aria-label={confirmingCancel ? "Confirm cancel. Press Escape to keep running." : `Cancel ${sessionWorkerId(session)}`}
-                  title={confirmingCancel ? "Press Escape to keep running" : "Cancel this session"}
+                  aria-label={confirmingCancel ? t("stream.confirmCancelAria") : t("stream.cancelThisSession")}
+                  title={confirmingCancel ? t("stream.cancelEscapeAria") : t("stream.cancelThisSession")}
                 >
                   {cancelBusy ? <SpinnerIcon size={12} className="dsn-stream__spinner" aria-hidden="true" /> : <CloseIcon size={12} aria-hidden="true" />}
-                  {cancelBusy ? "Cancelling..." : confirmingCancel ? "Confirm cancel? (3s)" : "Cancel"}
+                  {cancelBusy
+                    ? t("action.cancelling")
+                    : confirmingCancel
+                      ? t("action.confirmCancelCountdown", { sec: cancelSeconds })
+                      : t("action.cancel")}
                 </button>
               ) : null}
             </div>
           ) : null}
         </header>
+      ) : null}
+
+      {showErrorBanner ? (
+        <div
+          className="dsn-error-banner"
+          role="alert"
+          aria-label={t("errorBanner.title")}
+        >
+          <div className="dsn-error-banner-header">
+            <span className="dsn-error-banner-icon">
+              <ErrorIcon size={15} aria-hidden="true" />
+            </span>
+            <span className="dsn-error-banner-title">{t("errorBanner.title")}</span>
+            {resolvedErrorCode ? (
+              <code className="dsn-error-banner-code" title={resolvedErrorCode}>
+                {resolvedErrorCode}
+              </code>
+            ) : null}
+            <span className="dsn-error-banner-spacer" />
+            <button
+              type="button"
+              className="dsn-error-banner-copy"
+              onClick={() => { void copyErrorDiagnostic(); }}
+              title={errorCopyFailed ? t("errorBanner.copyFailed") : errorCopied ? t("errorBanner.copied") : t("errorBanner.copy")}
+              aria-label={errorCopyFailed ? t("errorBanner.copyFailed") : errorCopied ? t("errorBanner.copied") : t("errorBanner.copy")}
+            >
+              {errorCopied ? <CopiedIcon size={11} aria-hidden="true" /> : <CopyIcon size={11} aria-hidden="true" />}
+              {errorCopyFailed ? t("errorBanner.copyFailed") : errorCopied ? t("errorBanner.copied") : t("errorBanner.copy")}
+            </button>
+          </div>
+          <pre className="dsn-error-banner-pre">{resolvedErrorMessage}</pre>
+          {resolvedStderrTail ? (
+            <div className="dsn-error-banner-stderr-section">
+              <button
+                type="button"
+                className="dsn-error-banner-stderr-toggle"
+                aria-expanded={stderrExpanded}
+                aria-controls={stderrExpanded ? stderrPanelId : undefined}
+                onClick={() => setStderrExpanded((open) => !open)}
+              >
+                {stderrExpanded
+                  ? <ChevronDownIcon size={11} aria-hidden="true" />
+                  : <ChevronRightIcon size={11} aria-hidden="true" />}
+                {t("errorBanner.stderrToggle", { lines: stderrLineCount })}
+              </button>
+              {stderrExpanded ? (
+                <pre className="dsn-error-banner-stderr" id={stderrPanelId}>{resolvedStderrTail}</pre>
+              ) : null}
+            </div>
+          ) : null}
+          <span className="dsn-stream__sr-only" role="status" aria-live="polite">
+            {errorCopyFailed
+              ? t("errorBanner.copyFailed")
+              : errorCopied
+                ? t("errorBanner.copied")
+                : ""}
+          </span>
+        </div>
       ) : null}
 
       <div
@@ -947,7 +1335,7 @@ export function SessionDetailStream({
         onScroll={handleScroll}
         role="log"
         aria-live="off"
-        aria-label="Session event stream"
+        aria-label={t("stream.eventLogAria")}
         tabIndex={0}
       >
         {pendingApproval ? (
@@ -956,25 +1344,25 @@ export function SessionDetailStream({
             role="region"
             aria-label={
               approvalLocked
-                ? "Pending approval for this session, locked while the session is cancelling"
-                : "Pending approval for this session"
+                ? t("stream.pendingApprovalRegionLocked")
+                : t("stream.pendingApprovalRegion")
             }
           >
             <span className="dsn-stream__approval-icon"><AwaitingApprovalIcon size={17} aria-hidden="true" /></span>
             <div className="dsn-stream__approval-body">
               <span className="dsn-stream__approval-title">
-                Needs approval · {pendingApproval.tool_name}
+                {t("stream.pendingApprovalTitle", { tool: pendingApproval.tool_name })}
               </span>
               <span className="dsn-stream__approval-meta" title={pendingApproval.summary ?? pendingApproval.args_summary ?? ""}>
-                {pendingApproval.summary ?? pendingApproval.args_summary ?? "Permission request awaiting review"}
+                {pendingApproval.summary ?? pendingApproval.args_summary ?? t("stream.pendingApprovalSummaryFallback")}
                 {" · "}
                 {pendingApproval.cwd}
-                {pendingApproval.workspace_conflict ? " · shared cwd write risk" : ""}
+                {pendingApproval.workspace_conflict ? ` · ${t("stream.sharedWriteRisk")}` : ""}
               </span>
               {approvalLocked ? (
                 <span className="dsn-stream__approval-locked" role="note">
                   <LockIcon size={10} aria-hidden="true" />
-                  Session is cancelling; approvals are locked
+                  {t("approval.locked")}
                 </span>
               ) : null}
             </div>
@@ -986,26 +1374,26 @@ export function SessionDetailStream({
                     className="dsn-stream__action dsn-stream__approval-button dsn-stream__approval-button--allow"
                     onClick={() => { void handleBannerApproval("allow_once"); }}
                     disabled={approvalBusy !== null || approvalLocked}
-                    aria-label={approvalLocked ? "Session is cancelling; approvals are locked (allow once disabled)" : undefined}
+                    aria-label={approvalLocked ? t("stream.allowDisabledAria") : undefined}
                   >
                     {approvalBusy === "allow_once" ? <SpinnerIcon size={11} className="dsn-stream__spinner" aria-hidden="true" /> : <ApproveIcon size={11} aria-hidden="true" />}
-                    Allow once
+                    {t("approval.allowOnce")}
                   </button>
                   <button
                     type="button"
                     className="dsn-stream__action dsn-stream__approval-button dsn-stream__approval-button--reject"
                     onClick={() => { void handleBannerApproval("reject_once"); }}
                     disabled={approvalBusy !== null || approvalLocked}
-                    aria-label={approvalLocked ? "Session is cancelling; approvals are locked (reject once disabled)" : undefined}
+                    aria-label={approvalLocked ? t("stream.rejectDisabledAria") : undefined}
                   >
                     {approvalBusy === "reject_once" ? <SpinnerIcon size={11} className="dsn-stream__spinner" aria-hidden="true" /> : <RejectIcon size={11} aria-hidden="true" />}
-                    Reject once
+                    {t("approval.rejectOnce")}
                   </button>
                 </>
               ) : null}
               {onOpenApprovals ? (
                 <button type="button" className="dsn-stream__action dsn-stream__approval-button" onClick={() => onOpenApprovals(pendingApproval.request_id)}>
-                  Open queue
+                  {t("stream.openQueue")}
                 </button>
               ) : null}
             </span>
@@ -1018,7 +1406,7 @@ export function SessionDetailStream({
             const key = item.key;
             const rawIsOpen = rawOpen.has(key);
             const rawId = `dsn-raw-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-            const eventLabel = SESSION_EVENT_KIND_LABELS[event.kind];
+            const eventLabel = t(SESSION_EVENT_KIND_KEYS[event.kind]);
             const isThought = event.kind === "agent_thought_chunk";
             const isTool = event.kind === "tool_call" || event.kind === "tool_call_update";
             const isThoughtOpen = isThought && expandedThoughts.has(key);
@@ -1044,7 +1432,9 @@ export function SessionDetailStream({
                     {event.kind === "system_divider" ? <InfoIcon size={12} aria-hidden="true" /> : null}
                     {eventLabel}
                   </span>
-                  <span className="dsn-stream__event-seq">seq #{event.seq_id} · {formatClock(event.ts_ms)}</span>
+                  <span className="dsn-stream__event-seq">
+                    {t("stream.eventSeq", { seq: formatNumber(event.seq_id, locale), time: formatClock(event.ts_ms, locale) })}
+                  </span>
                   <span className="dsn-stream__event-spacer" />
                   <button
                     type="button"
@@ -1052,10 +1442,10 @@ export function SessionDetailStream({
                     aria-expanded={rawIsOpen}
                     aria-controls={rawId}
                     onClick={() => toggleSetValue(setRawOpen, key)}
-                    title="Toggle raw JSON payload"
+                    title={t("stream.toggleRawAria")}
                   >
                     <CodeIcon size={10} aria-hidden="true" />
-                    Raw
+                    {t("stream.raw")}
                   </button>
                 </div>
 
@@ -1072,11 +1462,11 @@ export function SessionDetailStream({
                       onClick={() => toggleSetValue(setExpandedThoughts, key)}
                     >
                       {isThoughtOpen ? <ChevronDownIcon size={12} aria-hidden="true" /> : <ChevronRightIcon size={12} aria-hidden="true" />}
-                      <span>Thinking</span>
+                      <span>{t("stream.thinking")}</span>
                       <span className="dsn-stream__thought-summary">
                         {isThoughtOpen
-                          ? `${formatNumber(eventText(event).length)} chars · ${formatDuration(event.duration_ms)}`
-                          : `${formatNumber(event.char_count ?? eventText(event).length)} chars · ${formatDuration(event.duration_ms)} · ${(event.summary ?? eventText(event)).slice(0, 96)}${eventText(event).length > 96 ? "..." : ""}`}
+                          ? `${t("stream.chars", { count: formatNumber(eventText(event).length, locale) })} · ${formatDuration(event.duration_ms, locale)}`
+                          : `${t("stream.chars", { count: formatNumber(event.char_count ?? eventText(event).length, locale) })} · ${formatDuration(event.duration_ms, locale)} · ${(event.summary ?? eventText(event)).slice(0, 96)}${eventText(event).length > 96 ? "..." : ""}`}
                       </span>
                     </button>
                     {isThoughtOpen ? <div className="dsn-stream__thought-body">{eventText(event)}</div> : null}
@@ -1100,18 +1490,37 @@ export function SessionDetailStream({
                     <div className="dsn-stream__usage-line">
                       <MemoryIcon size={11} aria-hidden="true" />
                       <span>
-                        {formatNumber(eventUsage.context_tokens ?? (session ? sessionContextUsed(session) : undefined))} ctx · +{formatNumber(eventUsage.output_tokens ?? 0)} out · {eventUsage.context_limit ? `${(((eventUsage.context_tokens ?? 0) / eventUsage.context_limit) * 100).toFixed(1)}%` : "usage"}
+                        {[
+                          (eventUsage.context_limit ?? 0) > 0
+                            ? t("stream.contextText", {
+                                used: formatCompactTokens(eventUsage.context_tokens ?? 0),
+                                limit: formatCompactTokens(eventUsage.context_limit ?? 0),
+                                percent: clamp(((eventUsage.context_tokens ?? 0) / (eventUsage.context_limit || 1)) * 100, 0, 100).toFixed(1),
+                              })
+                            : (eventUsage.context_tokens ?? 0) > 0
+                              ? t("history.ctxTokens", { count: formatCompactTokens(eventUsage.context_tokens ?? 0) })
+                              : null,
+                          (eventUsage.output_tokens ?? 0) > 0
+                            ? t("stream.outputTokens", {
+                                count: formatNumber(eventUsage.output_tokens, locale),
+                              })
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </span>
                     </div>
-                    <div className="dsn-stream__usage-bar" role="img" aria-label="Context usage">
-                      <span
-                        className="dsn-stream__usage-fill"
-                        style={{
-                          width: `${eventUsage.context_limit && eventUsage.context_limit > 0 ? clamp(((eventUsage.context_tokens ?? 0) / eventUsage.context_limit) * 100, 0, 100) : 0}%`,
-                          "--dsn-usage-tone": usageTone(eventUsage, session),
-                        } as CSSProperties}
-                      />
-                    </div>
+                    {(eventUsage.context_limit ?? 0) > 0 ? (
+                      <div className="dsn-stream__usage-bar" role="img" aria-label={t("stream.contextUsageAria")}>
+                        <span
+                          className="dsn-stream__usage-fill"
+                          style={{
+                            width: `${clamp(((eventUsage.context_tokens ?? 0) / (eventUsage.context_limit || 1)) * 100, 0, 100)}%`,
+                            "--dsn-usage-tone": usageTone(eventUsage, session),
+                          } as CSSProperties}
+                        />
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -1120,8 +1529,8 @@ export function SessionDetailStream({
                     {event.decision === "expired_cancelled" ? <InfoIcon size={12} aria-hidden="true" /> : event.decision === "reject_once" ? <RejectIcon size={12} aria-hidden="true" /> : event.decision ? <ApproveIcon size={12} aria-hidden="true" /> : <ShieldIcon size={12} aria-hidden="true" />}
                     <span>
                       {event.decision
-                        ? `Approval ${event.decision === "allow_once" ? "allowed once" : event.decision === "reject_once" ? "rejected once" : event.decision === "policy_allow" ? "allowed by policy" : "expired because the session was cancelled"}${event.resolved_by ? ` · resolved by ${event.resolved_by}` : ""}`
-                        : eventText(event) || "Permission decision recorded"}
+                        ? `${t(DECISION_KEYS[event.decision])}${event.resolved_by ? ` · ${t("stream.resolvedBy", { name: event.resolved_by })}` : ""}`
+                        : eventText(event) || t("stream.permissionDecisionRecorded")}
                     </span>
                   </div>
                 ) : null}
@@ -1129,23 +1538,23 @@ export function SessionDetailStream({
                 {event.kind === "session_lifecycle" && event.status ? (
                   <div className="dsn-stream__audit">
                     <WorkerStatusIcon status={event.status} size={12} aria-hidden="true" />
-                    <span>Session {WORKER_STATUS_META[event.status].label.toLowerCase()}{event.reason ? ` · ${event.reason}` : ""}</span>
+                    <span>{t("stream.sessionStatus", { status: t(`status.${event.status}`) })}{event.reason ? ` · ${event.reason}` : ""}</span>
                   </div>
                 ) : null}
 
                 {event.kind === "system_divider" ? (
                   <div className={`dsn-stream__divider${event.tone === "warning" ? " dsn-stream__divider--warning" : event.tone === "success" ? " dsn-stream__divider--success" : ""}`}>
-                    {event.text}
+                    {resolve(event.i18nRef, event.text ?? "")}
                   </div>
                 ) : null}
 
                 {rawIsOpen ? (
                   <div className="dsn-stream__raw" id={rawId}>
                     <div className="dsn-stream__raw-head">
-                      <span>Raw payload · {event.kind}</span>
+                      <span>{t("stream.rawPayload", { kind: event.kind })}</span>
                       <button type="button" className="dsn-stream__raw-copy" onClick={() => { void copyEventRaw(key, event); }}>
                         {copiedKey === key ? <CopiedIcon size={10} aria-hidden="true" /> : <CopyIcon size={10} aria-hidden="true" />}
-                        {copiedKey === key ? "Copied" : "Copy JSON"}
+                        {copiedKey === key ? t("action.copiedJson") : t("action.copyJson")}
                       </button>
                     </div>
                     <pre>{formatJson(event.raw ?? event)}</pre>
@@ -1154,7 +1563,9 @@ export function SessionDetailStream({
               </div>
             );
           })}
-          {layout.length === 0 ? <div className="dsn-stream__empty">{emptyMessage}</div> : null}
+          {layout.length === 0 ? (
+            <div className="dsn-stream__empty">{emptyMessage ?? t("stream.emptySession")}</div>
+          ) : null}
         </div>
 
       </div>
@@ -1162,7 +1573,9 @@ export function SessionDetailStream({
       {!tailLocked ? (
         <button type="button" className="dsn-stream__tail-pill" onClick={resumeTail}>
           <ArrowDownCircleIcon size={14} aria-hidden="true" />
-          Resume live tail{unreadCount > 0 ? ` (${unreadCount} new)` : ""}
+          {unreadCount > 0
+            ? t("stream.resumeTailCount", { count: unreadCount })
+            : t("stream.resumeTail")}
         </button>
       ) : null}
 
@@ -1189,7 +1602,7 @@ const BATCH_DIALOG_CSS = `
     background: var(--bg-surface-elevated, #17202C);
     color: var(--text-primary, #E6EDF5);
     box-shadow: var(--shadow-popover, 0 8px 24px rgba(0, 0, 0, 0.48));
-    font-family: var(--font-sans, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif);
+    font-family: var(--font-sans);
   }
   .dsn-batch-dialog::backdrop { background: var(--bg-backdrop, rgba(8, 12, 16, 0.72)); }
   .dsn-batch-dialog__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-default, #2D3B4E); }
@@ -1198,11 +1611,11 @@ const BATCH_DIALOG_CSS = `
   .dsn-batch-dialog__close { display: inline-flex; justify-content: center; align-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-muted, #8A9DB2); cursor: pointer; }
   .dsn-batch-dialog__close:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
   .dsn-batch-dialog__list { margin: 0; padding: 6px 14px; list-style: none; max-height: 320px; overflow: auto; }
-  .dsn-batch-dialog__item { display: grid; grid-template-columns: 86px minmax(0, 1fr) 112px; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--border-subtle, #1F2A37); font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; }
+  .dsn-batch-dialog__item { display: grid; grid-template-columns: 86px minmax(0, 1fr) 112px; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--border-subtle, #1F2A37); font-family: var(--font-mono); font-size: 11px; }
   .dsn-batch-dialog__item:last-child { border-bottom: 0; }
   .dsn-batch-dialog__worker { color: var(--text-primary, #E6EDF5); font-weight: 600; }
   .dsn-batch-dialog__cwd { color: var(--text-muted, #8A9DB2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .dsn-batch-dialog__status { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary, #9FB0C4); font-family: var(--font-sans, "IBM Plex Sans", sans-serif); }
+  .dsn-batch-dialog__status { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary, #9FB0C4); font-family: var(--font-sans); }
   .dsn-batch-dialog__foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border-default, #2D3B4E); }
   .dsn-batch-dialog__error { padding: 0 14px 6px; color: var(--signal-red-text, #FCA5A5); font-size: var(--text-xs, 0.75rem); }
   .dsn-batch-dialog__button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 10px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer; }
@@ -1220,11 +1633,12 @@ export function BatchCancelDialog({
   onClose,
   onConfirm,
 }: BatchCancelDialogProps) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const titleId = useId();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [errorKey, setErrorKey] = useState<TranslationKey | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -1234,7 +1648,7 @@ export function BatchCancelDialog({
         dialog.showModal();
         window.requestAnimationFrame(() => closeButtonRef.current?.focus());
       }
-      setError(null);
+      setErrorKey(null);
     } else if (dialog.open) {
       dialog.close();
     }
@@ -1243,7 +1657,7 @@ export function BatchCancelDialog({
   const confirm = async () => {
     if (busy || sessions.length === 0) return;
     setBusy(true);
-    setError(null);
+    setErrorKey(null);
     try {
       await onConfirm(
         batchId,
@@ -1251,7 +1665,7 @@ export function BatchCancelDialog({
       );
       onClose();
     } catch {
-      setError("Batch cancel failed. Review the worker states and retry.");
+      setErrorKey("errors.batchCancelDialog");
     } finally {
       setBusy(false);
     }
@@ -1274,33 +1688,35 @@ export function BatchCancelDialog({
     >
       <div className="dsn-batch-dialog__head">
         <div>
-          <h2 className="dsn-batch-dialog__title" id={titleId}>Cancel batch {batchId || "unknown"}?</h2>
+          <h2 className="dsn-batch-dialog__title" id={titleId}>
+            {t("stream.batchDialogTitle", { batch: batchId || "—" })}
+          </h2>
           <p className="dsn-batch-dialog__subtitle">
-            {sessions.length} affected session{sessions.length === 1 ? "" : "s"} will receive SIGTERM, then SIGKILL if they do not exit. Pending approvals for these sessions expire automatically.
+            {t("stream.batchDialogSubtitle", { count: sessions.length })}
           </p>
         </div>
-        <button ref={closeButtonRef} type="button" className="dsn-batch-dialog__close" onClick={onClose} aria-label="Close batch cancel dialog">
+        <button ref={closeButtonRef} type="button" className="dsn-batch-dialog__close" onClick={onClose} aria-label={t("stream.batchDialogCloseAria")}>
           <CloseIcon size={15} aria-hidden="true" />
         </button>
       </div>
-      <ul className="dsn-batch-dialog__list" aria-label="Affected sessions">
+      <ul className="dsn-batch-dialog__list" aria-label={t("stream.batchDialogAffectedAria")}>
         {sessions.map((item) => (
           <li className="dsn-batch-dialog__item" key={item.session_id}>
             <span className="dsn-batch-dialog__worker">{sessionWorkerId(item)}</span>
             <span className="dsn-batch-dialog__cwd" title={item.cwd}>{item.cwd}</span>
             <span className="dsn-batch-dialog__status">
               <WorkerStatusIcon status={item.status} size={11} aria-hidden="true" />
-              {WORKER_STATUS_META[item.status].label}
+              {t(`status.${item.status}`)}
             </span>
           </li>
         ))}
       </ul>
-      {error ? <div className="dsn-batch-dialog__error" role="alert">{error}</div> : null}
+      {errorKey ? <div className="dsn-batch-dialog__error" role="alert">{t(errorKey)}</div> : null}
       <div className="dsn-batch-dialog__foot">
-        <button type="button" className="dsn-batch-dialog__button" onClick={onClose} disabled={busy}>Keep running</button>
+        <button type="button" className="dsn-batch-dialog__button" onClick={onClose} disabled={busy}>{t("stream.batchDialogKeep")}</button>
         <button type="button" className="dsn-batch-dialog__button dsn-batch-dialog__button--danger" onClick={() => { void confirm(); }} disabled={busy || sessions.length === 0}>
           {busy ? <SpinnerIcon size={12} className="dsn-stream__spinner" aria-hidden="true" /> : null}
-          {busy ? "Cancelling..." : `Cancel ${sessions.length} session${sessions.length === 1 ? "" : "s"}`}
+          {busy ? t("action.cancelling") : t("stream.batchDialogCancelCount", { count: sessions.length })}
         </button>
       </div>
       </dialog>
