@@ -580,7 +580,7 @@ async fn static_assets_handler(request: Request) -> Response {
     let requested = if path.is_empty() { "index.html" } else { path };
     if let Some(file) = WebAssets::get(requested) {
         let mime = mime_guess::from_path(requested).first_or_octet_stream();
-        return static_response(&mime.to_string(), file.data.to_vec());
+        return static_response(mime.as_ref(), file.data.to_vec());
     }
     match WebAssets::get("index.html") {
         Some(file) => static_response("text/html; charset=utf-8", file.data.to_vec()),

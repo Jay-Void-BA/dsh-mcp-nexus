@@ -34,7 +34,6 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
-const INTERNAL_ERROR: i64 = -32603;
 
 const CAPABILITIES: &[&str] = &[
     "tools.list",
@@ -455,7 +454,7 @@ async fn execute_tool_call(pool: &WorkerPool, name: &str, params: &Value) -> Val
             let query = crate::models::SessionsQuery {
                 q: optional_string(params, "q"),
                 status: optional_string(params, "status")
-                    .and_then(|value| value.split(',').find_map(|token| parse_status(token))),
+                    .and_then(|value| value.split(',').find_map(parse_status)),
                 cwd: optional_string(params, "cwd"),
                 limit: optional_usize(params, "limit"),
                 ..Default::default()

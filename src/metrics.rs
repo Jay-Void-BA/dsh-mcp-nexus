@@ -145,7 +145,7 @@ fn percentile_nearest_rank(sorted_latencies: &[u64], percentile: usize) -> u64 {
         return 0;
     }
     let count = sorted_latencies.len();
-    let rank = (percentile * count + 99) / 100;
+    let rank = (percentile * count).div_ceil(100);
     let index = rank.saturating_sub(1).min(count - 1);
     sorted_latencies[index]
 }

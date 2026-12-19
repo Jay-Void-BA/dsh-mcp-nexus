@@ -812,14 +812,16 @@ impl WorkerPool {
             )));
         }
         let created_at_ms = now_ms();
-        let mut prepared: Vec<(
+        type PreparedBatchTask = (
             RunTaskRequest,
             String,
             Arc<SessionRuntime>,
             watch::Receiver<bool>,
             u64,
             PathBuf,
-        )> = Vec::with_capacity(req.tasks.len());
+        );
+
+        let mut prepared: Vec<PreparedBatchTask> = Vec::with_capacity(req.tasks.len());
         let mut session_ids: Vec<String> = Vec::with_capacity(req.tasks.len());
 
         for mut task in req.tasks {
@@ -1224,6 +1226,7 @@ impl WorkerPool {
         (runtime, cancel_rx, ticket, resuming)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_session_turn(
         &self,
         session_id: &str,
@@ -1571,6 +1574,7 @@ impl WorkerPool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_run_result(
         &self,
         session_id: &str,
@@ -1803,6 +1807,7 @@ impl WorkerPool {
         expired_ids
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_auto_permission(
         &self,
         session_id: &str,
@@ -3388,6 +3393,7 @@ fn effective_value(explicit: Option<&str>, configured: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_initial_summary(
     session_id: String,
     batch_id: Option<String>,
@@ -3431,6 +3437,7 @@ fn build_initial_summary(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reset_summary_for_turn(
     summary: &mut SessionSummary,
     req: &RunTaskRequest,

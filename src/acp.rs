@@ -313,11 +313,14 @@ struct TurnAccumulator {
     output_tokens: u64,
 }
 
+/// Map of outstanding JSON-RPC request ids to the senders that resolve them.
+type PendingRequestMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpError>>>>>;
+
 /// One running `dsh --profile acp` worker process with a bidirectional JSON-RPC client.
 pub struct AcpWorker {
     child: tokio::sync::Mutex<Child>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    pending_requests: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpError>>>>>,
+    pending_requests: PendingRequestMap,
     next_request_id: AtomicU64,
     event_sink: Arc<Mutex<Option<mpsc::UnboundedSender<AcpIncoming>>>>,
     turn_accumulator: Arc<Mutex<TurnAccumulator>>,
@@ -615,42 +618,40 @@ impl AcpWorker {
         tokio::pin!(timeout_sleep);
         let mut exit_rx = self.exit_tx.subscribe();
 
-        loop {
-            if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() {
+            self.remove_pending(request_id);
+            let _ = self.send_cancel(acp_session_id).await;
+            return Err(AcpError::Cancelled);
+        }
+        if *exit_rx.borrow() {
+            self.remove_pending(request_id);
+            return Err(AcpError::ProcessExited);
+        }
+
+        tokio::select! {
+            biased;
+            response = &mut response_rx => {
+                return match response {
+                    Ok(Ok(result)) => self.finish_prompt_result(result),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AcpError::ProcessExited),
+                };
+            }
+            _ = &mut timeout_sleep => {
+                tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
+                self.remove_pending(request_id);
+                let _ = self.send_cancel(acp_session_id).await;
+                return Err(AcpError::TimedOut);
+            }
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
                 self.remove_pending(request_id);
                 let _ = self.send_cancel(acp_session_id).await;
                 return Err(AcpError::Cancelled);
             }
-            if *exit_rx.borrow() {
+            _ = wait_for_exit(&mut exit_rx) => {
                 self.remove_pending(request_id);
                 return Err(AcpError::ProcessExited);
-            }
-
-            tokio::select! {
-                biased;
-                response = &mut response_rx => {
-                    return match response {
-                        Ok(Ok(result)) => self.finish_prompt_result(result),
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(AcpError::ProcessExited),
-                    };
-                }
-                _ = &mut timeout_sleep => {
-                    tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
-                    self.remove_pending(request_id);
-                    let _ = self.send_cancel(acp_session_id).await;
-                    return Err(AcpError::TimedOut);
-                }
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
-                    self.remove_pending(request_id);
-                    let _ = self.send_cancel(acp_session_id).await;
-                    return Err(AcpError::Cancelled);
-                }
-                _ = wait_for_exit(&mut exit_rx) => {
-                    self.remove_pending(request_id);
-                    return Err(AcpError::ProcessExited);
-                }
             }
         }
     }
@@ -1192,7 +1193,7 @@ fn fail_pending(pending_requests: &Mutex<HashMap<u64, oneshot::Sender<Result<Val
 
 async fn read_stdout(
     stdout: ChildStdout,
-    pending_requests: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpError>>>>>,
+    pending_requests: PendingRequestMap,
     event_sink: Arc<Mutex<Option<mpsc::UnboundedSender<AcpIncoming>>>>,
     accumulator: Arc<Mutex<TurnAccumulator>>,
     exit_tx: watch::Sender<bool>,
