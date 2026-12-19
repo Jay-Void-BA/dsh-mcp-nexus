@@ -389,7 +389,9 @@ async fn spawn_test_server(
     pool.set_bind_addr(address.to_string());
     let app = build_app(pool.clone());
     tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test gateway");
+        axum::serve(listener, app)
+            .await
+            .expect("serve test gateway");
     });
 
     let base_url = format!("http://{address}");
@@ -397,11 +399,7 @@ async fn spawn_test_server(
     (base_url, ws_url, pool, tmpdir)
 }
 
-async fn post_mcp(
-    client: &reqwest::Client,
-    base_url: &str,
-    request: Value,
-) -> Value {
+async fn post_mcp(client: &reqwest::Client, base_url: &str, request: Value) -> Value {
     let response = client
         .post(format!("{base_url}/mcp/dsh"))
         .json(&request)
@@ -421,12 +419,7 @@ async fn post_mcp(
     body
 }
 
-async fn mcp_tool(
-    client: &reqwest::Client,
-    base_url: &str,
-    name: &str,
-    arguments: Value,
-) -> Value {
+async fn mcp_tool(client: &reqwest::Client, base_url: &str, name: &str, arguments: Value) -> Value {
     let id = NEXT_RPC_ID.fetch_add(1, Ordering::SeqCst);
     let body = post_mcp(
         client,
@@ -471,7 +464,10 @@ async fn get_snapshot(client: &reqwest::Client, base_url: &str) -> Value {
         200,
         "unexpected /api/snapshot status"
     );
-    response.json().await.expect("decode /api/snapshot response")
+    response
+        .json()
+        .await
+        .expect("decode /api/snapshot response")
 }
 
 async fn wait_for_snapshot<F>(
@@ -590,11 +586,7 @@ fn message_deltas(events: &[Value]) -> String {
     text
 }
 
-async fn session_history(
-    client: &reqwest::Client,
-    base_url: &str,
-    session_id: &str,
-) -> Vec<Value> {
+async fn session_history(client: &reqwest::Client, base_url: &str, session_id: &str) -> Vec<Value> {
     let result = mcp_tool(
         client,
         base_url,
@@ -684,9 +676,7 @@ async fn test_eight_way_concurrent_run_and_batch() {
         }));
     }
 
-    let batch_tokens: Vec<String> = (0..4)
-        .map(|index| format!("BATCH-{index}-TOKEN"))
-        .collect();
+    let batch_tokens: Vec<String> = (0..4).map(|index| format!("BATCH-{index}-TOKEN")).collect();
     let tasks: Vec<Value> = batch_tokens
         .iter()
         .map(|token| json!({"prompt": format!("SLEEP:250 {token}"), "cwd": cwd.clone()}))
@@ -700,10 +690,7 @@ async fn test_eight_way_concurrent_run_and_batch() {
         )
         .await,
     );
-    let batch_id = spawned["batch_id"]
-        .as_str()
-        .expect("batch id")
-        .to_string();
+    let batch_id = spawned["batch_id"].as_str().expect("batch id").to_string();
     let batch_session_ids: Vec<String> = spawned["session_ids"]
         .as_array()
         .expect("batch session ids")
@@ -727,7 +714,10 @@ async fn test_eight_way_concurrent_run_and_batch() {
         let (token, result) = handle.await.expect("join dsh_run task");
         assert_eq!(result["status"].as_str(), Some("completed"));
         let output = result["output"].as_str().unwrap_or_default();
-        assert!(output.contains(&token), "missing {token} in output: {output}");
+        assert!(
+            output.contains(&token),
+            "missing {token} in output: {output}"
+        );
         for other in &run_tokens {
             if other != &token {
                 assert!(
@@ -881,10 +871,15 @@ async fn test_jsonrpc_batch_concurrent_execution() {
     let started = Instant::now();
     let body = post_mcp(&client, &base_url, Value::Array(requests)).await;
     let elapsed = started.elapsed();
-    let responses = body.as_array().expect("JSON-RPC batch must return an array");
+    let responses = body
+        .as_array()
+        .expect("JSON-RPC batch must return an array");
     assert_eq!(responses.len(), 4);
     for (index, response) in responses.iter().enumerate() {
-        assert!(response.get("error").is_none(), "batch item error: {response}");
+        assert!(
+            response.get("error").is_none(),
+            "batch item error: {response}"
+        );
         let result = response.get("result").expect("batch item result");
         let run = tool_result_json(result);
         assert_eq!(run["status"].as_str(), Some("completed"));
@@ -957,13 +952,8 @@ async fn test_graceful_drain_eight_to_four() {
         "expected a draining running count: {patch}"
     );
 
-    let drained = wait_for_sessions_terminal(
-        &client,
-        &base_url,
-        &first_ids,
-        Duration::from_secs(15),
-    )
-    .await;
+    let drained =
+        wait_for_sessions_terminal(&client, &base_url, &first_ids, Duration::from_secs(15)).await;
     for session_id in &first_ids {
         assert_eq!(
             session_status(&drained, session_id).as_deref(),
@@ -1071,7 +1061,10 @@ async fn test_cancel_and_permission_resolve_race() {
         .await
         .expect("POST cancel");
     assert_eq!(cancel_response.status().as_u16(), 200);
-    let cancel_body: Value = cancel_response.json().await.expect("decode cancel response");
+    let cancel_body: Value = cancel_response
+        .json()
+        .await
+        .expect("decode cancel response");
     assert!(
         matches!(
             cancel_body["status"].as_str(),
@@ -1125,9 +1118,13 @@ async fn test_cancel_and_permission_resolve_race() {
         tool_result_json(&result)
     });
 
-    let second_approval =
-        wait_for_pending_approval(&client, &base_url, Some(&request_id), Duration::from_secs(8))
-            .await;
+    let second_approval = wait_for_pending_approval(
+        &client,
+        &base_url,
+        Some(&request_id),
+        Duration::from_secs(8),
+    )
+    .await;
     let second_request_id = second_approval["request_id"]
         .as_str()
         .expect("second approval request id");
@@ -1190,11 +1187,10 @@ async fn test_ws_last_event_id_replay_and_gap_exceeded() {
     );
     let last_event_id = latest_seq - 2;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-        "{ws_url}?last_event_id={last_event_id}"
-    ))
-    .await
-    .expect("connect replay websocket");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_url}?last_event_id={last_event_id}"))
+            .await
+            .expect("connect replay websocket");
     let mut saw_replay_start = false;
     let mut saw_replay_end = false;
     let mut replayed_frames = 0usize;
@@ -1226,23 +1222,17 @@ async fn test_ws_last_event_id_replay_and_gap_exceeded() {
     drop(ws);
 
     for index in 0..16 {
-        pool.events().publish(
-            "test_gap_fill",
-            None,
-            None,
-            json!({"index": index}),
-        );
+        pool.events()
+            .publish("test_gap_fill", None, None, json!({"index": index}));
     }
     assert!(
         pool.events().latest_seq() > latest_seq + 8,
         "not enough events to evict the ring buffer"
     );
 
-    let (mut gap_ws, _) = tokio_tungstenite::connect_async(format!(
-        "{ws_url}?last_event_id=1"
-    ))
-    .await
-    .expect("connect gap websocket");
+    let (mut gap_ws, _) = tokio_tungstenite::connect_async(format!("{ws_url}?last_event_id=1"))
+        .await
+        .expect("connect gap websocket");
     let mut gap_phase: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -1291,13 +1281,7 @@ async fn test_host_and_origin_security_middleware() {
         "non-loopback Origin should be forbidden"
     );
     assert_eq!(
-        oneshot_status(
-            app.clone(),
-            "127.0.0.1:3081",
-            None,
-            Some("cross-site")
-        )
-        .await,
+        oneshot_status(app.clone(), "127.0.0.1:3081", None, Some("cross-site")).await,
         StatusCode::FORBIDDEN,
         "cross-site Sec-Fetch-Site should be forbidden"
     );
@@ -1422,17 +1406,14 @@ async fn test_all_ten_mcp_tools_and_40min_default_timeout() {
         .await,
     );
     assert_eq!(wait["timed_out"].as_bool(), Some(false));
-    assert!(
-        wait["ready"]
-            .as_array()
-            .map(|items| !items.is_empty())
-            .unwrap_or(false)
-    );
+    assert!(wait["ready"]
+        .as_array()
+        .map(|items| !items.is_empty())
+        .unwrap_or(false));
     wait_for_sessions_terminal(&client, &base_url, &session_ids, Duration::from_secs(10)).await;
 
-    let sessions = tool_result_json(
-        &mcp_tool(&client, &base_url, "dsh_sessions", json!({"limit": 50})).await,
-    );
+    let sessions =
+        tool_result_json(&mcp_tool(&client, &base_url, "dsh_sessions", json!({"limit": 50})).await);
     let session_items = sessions["items"].as_array().expect("session items");
     for session_id in &session_ids {
         assert!(
@@ -1493,10 +1474,11 @@ async fn test_all_ten_mcp_tools_and_40min_default_timeout() {
         ),
         "unexpected dsh_cancel status: {cancel_result}"
     );
-    let final_snapshot = wait_for_snapshot(&client, &base_url, Duration::from_secs(10), |snapshot| {
-        is_terminal_status(session_status(snapshot, &cancel_session).as_deref())
-    })
-    .await;
+    let final_snapshot =
+        wait_for_snapshot(&client, &base_url, Duration::from_secs(10), |snapshot| {
+            is_terminal_status(session_status(snapshot, &cancel_session).as_deref())
+        })
+        .await;
     assert_eq!(
         session_status(&final_snapshot, &cancel_session).as_deref(),
         Some("cancelled")

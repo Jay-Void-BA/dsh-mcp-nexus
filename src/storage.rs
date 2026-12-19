@@ -196,11 +196,10 @@ impl Storage {
 
     pub fn max_seq_id(&self) -> Result<u64, StorageError> {
         let conn = self.lock()?;
-        let max_id: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq_id), 0) FROM events",
-            [],
-            |row| row.get(0),
-        )?;
+        let max_id: i64 =
+            conn.query_row("SELECT COALESCE(MAX(seq_id), 0) FROM events", [], |row| {
+                row.get(0)
+            })?;
         Ok(u64::try_from(max_id).unwrap_or(0))
     }
 
@@ -570,10 +569,8 @@ impl Storage {
 
         {
             let conn = self.lock()?;
-            let events_deleted = conn.execute(
-                "DELETE FROM events WHERE ts_ms < ?1",
-                params![cutoff_ms],
-            )?;
+            let events_deleted =
+                conn.execute("DELETE FROM events WHERE ts_ms < ?1", params![cutoff_ms])?;
             let sessions_deleted = conn.execute(
                 "DELETE FROM sessions
                  WHERE status IN ('completed', 'error', 'cancelled')

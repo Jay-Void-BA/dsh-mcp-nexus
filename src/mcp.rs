@@ -253,7 +253,9 @@ impl CancelOnDropGuard {
     }
 
     fn clone_guard(&self) -> Self {
-        Self { tx: self.tx.clone() }
+        Self {
+            tx: self.tx.clone(),
+        }
     }
 }
 
@@ -452,9 +454,8 @@ async fn execute_tool_call(pool: &WorkerPool, name: &str, params: &Value) -> Val
         TOOL_DSH_SESSIONS => {
             let query = crate::models::SessionsQuery {
                 q: optional_string(params, "q"),
-                status: optional_string(params, "status").and_then(|value| {
-                    value.split(',').find_map(|token| parse_status(token))
-                }),
+                status: optional_string(params, "status")
+                    .and_then(|value| value.split(',').find_map(|token| parse_status(token))),
                 cwd: optional_string(params, "cwd"),
                 limit: optional_usize(params, "limit"),
                 ..Default::default()
@@ -478,13 +479,15 @@ async fn execute_tool_call(pool: &WorkerPool, name: &str, params: &Value) -> Val
             };
             let limit = optional_usize(params, "limit").unwrap_or(200);
             let max_text_chars = optional_usize(params, "max_text_chars");
-            match pool.storage().query_session_events(&session_id, None, None, limit) {
+            match pool
+                .storage()
+                .query_session_events(&session_id, None, None, limit)
+            {
                 Ok(events) => {
                     let trimmed: Vec<Value> = events
                         .iter()
                         .map(|event| {
-                            let mut value =
-                                serde_json::to_value(event).unwrap_or(Value::Null);
+                            let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
                             if let Some(limit) = max_text_chars {
                                 if let Some(payload) =
                                     value.get_mut("payload").and_then(Value::as_object_mut)
@@ -495,7 +498,8 @@ async fn execute_tool_call(pool: &WorkerPool, name: &str, params: &Value) -> Val
                                         .unwrap_or_default();
                                     if text.chars().count() > limit {
                                         let truncated: String = text.chars().take(limit).collect();
-                                        payload.insert("text".to_string(), Value::String(truncated));
+                                        payload
+                                            .insert("text".to_string(), Value::String(truncated));
                                     }
                                 }
                             }
@@ -795,8 +799,7 @@ pub async fn mcp_dsh_handler(
                 return sse.into_response();
             }
             let (guard, cancel_rx) = CancelOnDropGuard::new();
-            let response =
-                run_json_request(pool.clone(), single, cancel_rx, guard).await;
+            let response = run_json_request(pool.clone(), single, cancel_rx, guard).await;
             response.into_response()
         }
     }
@@ -823,5 +826,3 @@ async fn run_json_request(
 pub async fn mcp_dsh_delete_handler() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
-
-

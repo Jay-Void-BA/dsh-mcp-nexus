@@ -18,9 +18,10 @@ use crate::events::{EventBus, POOL_METRICS_EVENT_TYPE};
 use crate::metrics::{MetricsCollector, ProcessResourceCollector};
 use crate::models::{
     BatchCancelItem, BatchCancelResponse, BatchSummary, CancelResponse, ConcurrencyPatchResponse,
-    ConfigPatchRequest, ConflictSeverity, GatewayMeta, HealthResponse, PendingApproval, PoolMetrics,
-    ResolveApprovalResponse, SessionMode, SessionSummary, SystemSnapshot, WorkerStatus,
-    WorkspaceConflict, CANCEL_STATUS_CANCELLED, CANCEL_STATUS_CANCELLING, HEALTH_STATUS_OK,
+    ConfigPatchRequest, ConflictSeverity, GatewayMeta, HealthResponse, PendingApproval,
+    PoolMetrics, ResolveApprovalResponse, SessionMode, SessionSummary, SystemSnapshot,
+    WorkerStatus, WorkspaceConflict, CANCEL_STATUS_CANCELLED, CANCEL_STATUS_CANCELLING,
+    HEALTH_STATUS_OK,
 };
 use crate::storage::{PermissionRecord, Storage, StorageError};
 
@@ -567,9 +568,7 @@ impl WorkerPool {
         if let Some(value) = patch.default_model {
             candidate.default_model = value.trim().to_string();
         }
-        candidate
-            .validate()
-            .map_err(PoolError::InvalidConfig)?;
+        candidate.validate().map_err(PoolError::InvalidConfig)?;
         let normalized = candidate.normalized();
         *config_guard = normalized.clone();
         drop(config_guard);
@@ -989,9 +988,7 @@ impl WorkerPool {
     ) -> Result<WaitAnyResponse, PoolError> {
         if let Some(selector) = batch_id.map(str::trim).filter(|value| !value.is_empty()) {
             if self.batch_runtime(selector).is_none() {
-                return Err(PoolError::NotFound(format!(
-                    "batch not found: {selector}"
-                )));
+                return Err(PoolError::NotFound(format!("batch not found: {selector}")));
             }
         }
         let target_ids = self.resolve_target_ids(batch_id, session_ids, false);
@@ -1285,7 +1282,10 @@ impl WorkerPool {
             );
         };
         let cfg = self.config();
-        let provider = effective_value(Some(summary_before.provider.as_str()), &cfg.default_provider);
+        let provider = effective_value(
+            Some(summary_before.provider.as_str()),
+            &cfg.default_provider,
+        );
         let model = effective_value(Some(summary_before.model.as_str()), &cfg.default_model);
         let mut target_cwd = initial_cwd.to_path_buf();
 
@@ -1629,11 +1629,7 @@ impl WorkerPool {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         if let Some(action_id) = trimmed_action {
-            if let Some(existing) = self
-                .inner
-                .storage
-                .find_permission_by_action_id(action_id)?
-            {
+            if let Some(existing) = self.inner.storage.find_permission_by_action_id(action_id)? {
                 return Ok(ResolveApprovalResponse {
                     request_id: existing.request_id,
                     decision: existing.decision,
@@ -1659,9 +1655,7 @@ impl WorkerPool {
                     .get(request_id)
                     .map(|entry| entry.metadata.clone())
                     .ok_or_else(|| {
-                        PoolError::NotFound(format!(
-                            "approval request not found: {request_id}"
-                        ))
+                        PoolError::NotFound(format!("approval request not found: {request_id}"))
                     })?;
                 let record = PermissionRecord {
                     request_id: request_id.to_string(),
@@ -1671,19 +1665,13 @@ impl WorkerPool {
                     client_action_id: trimmed_action.map(str::to_string),
                     resolved_at_ms: now_ms(),
                 };
-                self.inner
-                    .storage
-                    .record_permission_resolution(&record)?;
+                self.inner.storage.record_permission_resolution(&record)?;
                 let entry = pending.remove(request_id).ok_or_else(|| {
-                    PoolError::NotFound(format!(
-                        "approval request not found: {request_id}"
-                    ))
+                    PoolError::NotFound(format!("approval request not found: {request_id}"))
                 })?;
                 let remaining = pending
                     .values()
-                    .filter(|candidate| {
-                        candidate.metadata.session_id == metadata.session_id
-                    })
+                    .filter(|candidate| candidate.metadata.session_id == metadata.session_id)
                     .count();
                 (entry, remaining)
             } else {
@@ -1725,12 +1713,7 @@ impl WorkerPool {
             summary.updated_at_ms = now;
             summary.duration_ms = now.saturating_sub(summary.started_at_ms).max(0);
         });
-        self.publish_permission_resolved(
-            &metadata,
-            wire_decision,
-            resolved_by,
-            trimmed_action,
-        );
+        self.publish_permission_resolved(&metadata, wire_decision, resolved_by, trimmed_action);
 
         Ok(ResolveApprovalResponse {
             request_id: request_id.to_string(),
@@ -1789,11 +1772,7 @@ impl WorkerPool {
                 client_action_id: None,
                 resolved_at_ms: now,
             };
-            if let Err(err) = self
-                .inner
-                .storage
-                .record_permission_resolution(&record)
-            {
+            if let Err(err) = self.inner.storage.record_permission_resolution(&record) {
                 tracing::warn!(
                     request_id = %entry.metadata.request_id,
                     error = %err,
@@ -1842,11 +1821,7 @@ impl WorkerPool {
             client_action_id: None,
             resolved_at_ms: now,
         };
-        if let Err(err) = self
-            .inner
-            .storage
-            .record_permission_resolution(&record)
-        {
+        if let Err(err) = self.inner.storage.record_permission_resolution(&record) {
             tracing::warn!(
                 request_id = %metadata.request_id,
                 error = %err,
@@ -1941,11 +1916,12 @@ impl WorkerPool {
         match event {
             AcpEvent::UserPrompt { .. } => {}
             AcpEvent::AgentThoughtChunk { delta, .. } => {
-                let old_status = self.session_summary(session_id).map(|summary| summary.status);
-                let status_changed = matches!(
-                    old_status,
-                    Some(WorkerStatus::Queued | WorkerStatus::Idle)
-                ) || old_status.is_none();
+                let old_status = self
+                    .session_summary(session_id)
+                    .map(|summary| summary.status);
+                let status_changed =
+                    matches!(old_status, Some(WorkerStatus::Queued | WorkerStatus::Idle))
+                        || old_status.is_none();
                 let now = now_ms();
                 let _ = self.update_session(session_id, status_changed, false, |summary| {
                     if status_changed {
@@ -1964,11 +1940,12 @@ impl WorkerPool {
                 }
             }
             AcpEvent::AgentMessageChunk { delta, .. } => {
-                let old_status = self.session_summary(session_id).map(|summary| summary.status);
-                let status_changed = matches!(
-                    old_status,
-                    Some(WorkerStatus::Queued | WorkerStatus::Idle)
-                ) || old_status.is_none();
+                let old_status = self
+                    .session_summary(session_id)
+                    .map(|summary| summary.status);
+                let status_changed =
+                    matches!(old_status, Some(WorkerStatus::Queued | WorkerStatus::Idle))
+                        || old_status.is_none();
                 let now = now_ms();
                 let _ = self.update_session(session_id, status_changed, false, |summary| {
                     if status_changed {
@@ -2033,9 +2010,7 @@ impl WorkerPool {
                             summary.active_tool = None;
                             status_or_tool_changed = true;
                         }
-                        if summary.status != WorkerStatus::AwaitingApproval
-                            || pending_count == 0
-                        {
+                        if summary.status != WorkerStatus::AwaitingApproval || pending_count == 0 {
                             if summary.status != WorkerStatus::Thinking {
                                 summary.status = WorkerStatus::Thinking;
                                 status_or_tool_changed = true;
@@ -2133,13 +2108,9 @@ impl WorkerPool {
 
         let policy = self.config().approval_policy;
         let args_text = serde_json::to_string(&args).unwrap_or_default();
-        let denied = policy
-            .deny_patterns
-            .iter()
-            .any(|pattern| {
-                pattern_matches_ci(pattern, &tool_name)
-                    || pattern_matches_ci(pattern, &args_text)
-            });
+        let denied = policy.deny_patterns.iter().any(|pattern| {
+            pattern_matches_ci(pattern, &tool_name) || pattern_matches_ci(pattern, &args_text)
+        });
         if denied {
             self.apply_auto_permission(
                 session_id,
@@ -2314,9 +2285,7 @@ impl WorkerPool {
     }
 
     fn session_runtime(&self, session_id: &str) -> Option<Arc<SessionRuntime>> {
-        read_unpoison(&self.inner.sessions)
-            .get(session_id)
-            .cloned()
+        read_unpoison(&self.inner.sessions).get(session_id).cloned()
     }
 
     fn insert_runtime(&self, session_id: &str, runtime: Arc<SessionRuntime>) {
@@ -2339,9 +2308,7 @@ impl WorkerPool {
     }
 
     fn batch_runtime(&self, batch_id: &str) -> Option<Arc<BatchRuntime>> {
-        read_unpoison(&self.inner.batches)
-            .get(batch_id)
-            .cloned()
+        read_unpoison(&self.inner.batches).get(batch_id).cloned()
     }
 
     fn all_session_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
@@ -2657,7 +2624,8 @@ impl WorkerPool {
                 *current = conflicts.clone();
             }
             let count = conflicts.len();
-            let conflicts_value = serde_json::to_value(&conflicts).unwrap_or(Value::Array(Vec::new()));
+            let conflicts_value =
+                serde_json::to_value(&conflicts).unwrap_or(Value::Array(Vec::new()));
             let payload = json!({
                 "conflicts": conflicts_value,
                 "count": count,
@@ -2969,9 +2937,7 @@ impl WorkerPool {
                         && entry.model == model
                     {
                         entry.in_use.store(true, Ordering::SeqCst);
-                        entry
-                            .last_used_ms
-                            .store(now_ms_u64(), Ordering::SeqCst);
+                        entry.last_used_ms.store(now_ms_u64(), Ordering::SeqCst);
                         acquired = Some(AcquiredWorker {
                             worker: entry.worker.clone(),
                             acp_session_id: entry.acp_session_id.clone(),
@@ -3139,9 +3105,7 @@ impl WorkerPool {
             if let Some(entry) = live.get_mut(session_id) {
                 if Arc::ptr_eq(&entry.worker, worker) {
                     entry.in_use.store(false, Ordering::SeqCst);
-                    entry
-                        .last_used_ms
-                        .store(now_ms_u64(), Ordering::SeqCst);
+                    entry.last_used_ms.store(now_ms_u64(), Ordering::SeqCst);
                     true
                 } else {
                     false
@@ -3214,9 +3178,7 @@ impl WorkerPool {
         let branch = format!("dsh-nexus/{short_id}");
         let worktree_base = std::env::temp_dir().join("dsh-nexus-worktrees");
         std::fs::create_dir_all(&worktree_base).map_err(|err| {
-            PoolError::Internal(format!(
-                "unable to create worktree base directory: {err}"
-            ))
+            PoolError::Internal(format!("unable to create worktree base directory: {err}"))
         })?;
         let worktree_dir = worktree_base.join(short_id);
         if worktree_dir.exists() {
@@ -3327,8 +3289,7 @@ fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn read_unpoison<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn write_unpoison<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
@@ -3399,10 +3360,7 @@ fn resolve_cwd(raw: Option<&str>) -> Result<PathBuf, PoolError> {
         })?,
     };
     let canonical = std::fs::canonicalize(&path).map_err(|err| {
-        PoolError::InvalidRequest(format!(
-            "cwd is not accessible ({}): {err}",
-            path.display()
-        ))
+        PoolError::InvalidRequest(format!("cwd is not accessible ({}): {err}", path.display()))
     })?;
     if !canonical.is_dir() {
         return Err(PoolError::InvalidRequest(format!(
@@ -3575,7 +3533,14 @@ pub fn is_write_tool_name(tool_name: &str) -> bool {
 fn is_terminal_tool_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "complete" | "done" | "failed" | "error" | "cancelled" | "canceled" | "success"
+        "completed"
+            | "complete"
+            | "done"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "success"
     )
 }
 
@@ -3659,12 +3624,7 @@ fn permission_scope(params: &Value) -> &Value {
 fn permission_tool_name(params: &Value) -> String {
     let scope = permission_scope(params);
     first_string_field(scope, &["toolName", "tool_name", "name", "title"])
-        .or_else(|| {
-            first_string_field(
-                params,
-                &["toolName", "tool_name", "name", "title"],
-            )
-        })
+        .or_else(|| first_string_field(params, &["toolName", "tool_name", "name", "title"]))
         .unwrap_or_else(|| "unknown_tool".to_string())
 }
 
@@ -3690,9 +3650,7 @@ fn permission_tool_args(params: &Value) -> Value {
 fn permission_summary_text(params: &Value, tool_name: &str) -> String {
     let scope = permission_scope(params);
     first_string_field(scope, &["summary", "description", "title"])
-        .or_else(|| {
-            first_string_field(params, &["summary", "description"])
-        })
+        .or_else(|| first_string_field(params, &["summary", "description"]))
         .map(|text| truncate_chars(&text, 200))
         .unwrap_or_else(|| format!("Tool '{tool_name}' requests permission"))
 }
@@ -3700,12 +3658,7 @@ fn permission_summary_text(params: &Value, tool_name: &str) -> String {
 fn permission_cwd(params: &Value) -> Option<String> {
     let scope = permission_scope(params);
     first_string_field(scope, &["cwd", "workingDirectory", "working_directory"])
-        .or_else(|| {
-            first_string_field(
-                params,
-                &["cwd", "workingDirectory", "working_directory"],
-            )
-        })
+        .or_else(|| first_string_field(params, &["cwd", "workingDirectory", "working_directory"]))
 }
 
 fn permission_outcome(decision: ApprovalDecision, params: &Value) -> Value {
@@ -3718,13 +3671,7 @@ fn permission_outcome(decision: ApprovalDecision, params: &Value) -> Value {
             "approved",
             "allow_always",
         ],
-        ApprovalDecision::RejectOnce => &[
-            "reject_once",
-            "reject-once",
-            "reject",
-            "deny",
-            "denied",
-        ],
+        ApprovalDecision::RejectOnce => &["reject_once", "reject-once", "reject", "deny", "denied"],
         ApprovalDecision::Cancelled => return json!({"outcome": "cancelled"}),
     };
 
@@ -3786,7 +3733,3 @@ fn worktree_cleanup_enabled() -> bool {
         Err(_) => false,
     }
 }
-
-
-
-

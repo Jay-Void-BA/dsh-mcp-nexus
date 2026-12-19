@@ -5,13 +5,13 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+use dsh_mcp_nexus::build_app;
 use dsh_mcp_nexus::config::{CliArgs, PatchOverlayGuard, RuntimeConfig};
 use dsh_mcp_nexus::events::{EventBus, DEFAULT_RING_CAPACITY};
 use dsh_mcp_nexus::metrics::MetricsCollector;
 use dsh_mcp_nexus::pool::WorkerPool;
 use dsh_mcp_nexus::security;
 use dsh_mcp_nexus::storage::Storage;
-use dsh_mcp_nexus::build_app;
 
 fn default_db_path() -> PathBuf {
     let home = std::env::var_os("HOME")
@@ -70,10 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     overlay_guard.apply_to(&mut config);
 
-    let db_path = cli
-        .db_path
-        .clone()
-        .unwrap_or_else(default_db_path);
+    let db_path = cli.db_path.clone().unwrap_or_else(default_db_path);
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

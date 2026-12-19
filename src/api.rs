@@ -20,7 +20,7 @@ use crate::config::ApprovalPolicy;
 use crate::events::{EventBus, ReplayResult};
 use crate::mcp::{mcp_dsh_delete_handler, mcp_dsh_handler};
 use crate::models::{
-    BatchCancelRequest, CancelRequest, ConfigPatchRequest, ConcurrencyPatchRequest, EventsQuery,
+    BatchCancelRequest, CancelRequest, ConcurrencyPatchRequest, ConfigPatchRequest, EventsQuery,
     HealthResponse, ResolveApprovalRequest, SessionMode, SessionsQuery, SystemSnapshot,
     WorkerStatus, WsEnvelope,
 };
@@ -71,10 +71,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/permissions/:id/resolve",
             post(resolve_approval_handler),
         )
-        .route(
-            "/api/config/concurrency",
-            patch(update_concurrency_handler),
-        )
+        .route("/api/config/concurrency", patch(update_concurrency_handler))
         .route("/api/config", patch(update_config_handler))
         .route(
             "/api/config/approval-policy",
@@ -305,9 +302,7 @@ async fn resolve_approval_handler(
         )
             .into_response(),
         Err(PoolError::NotFound(message)) => error_response(StatusCode::NOT_FOUND, message),
-        Err(PoolError::InvalidRequest(message)) => {
-            error_response(StatusCode::BAD_REQUEST, message)
-        }
+        Err(PoolError::InvalidRequest(message)) => error_response(StatusCode::BAD_REQUEST, message),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -349,9 +344,7 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
 
 fn storage_error_response(err: StorageError) -> Response {
     match err {
-        StorageError::InvalidCursor(message) => {
-            error_response(StatusCode::BAD_REQUEST, message)
-        }
+        StorageError::InvalidCursor(message) => error_response(StatusCode::BAD_REQUEST, message),
         other => error_response(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }
@@ -553,10 +546,7 @@ async fn send_replay(
     }
 }
 
-async fn send_sync_control(
-    sender: &mut SplitSink<WebSocket, Message>,
-    payload: Value,
-) -> bool {
+async fn send_sync_control(sender: &mut SplitSink<WebSocket, Message>, payload: Value) -> bool {
     let envelope = sync_control_envelope(payload);
     send_envelope(sender, &envelope).await
 }
@@ -572,10 +562,7 @@ fn sync_control_envelope(payload: Value) -> WsEnvelope {
     }
 }
 
-async fn send_envelope(
-    sender: &mut SplitSink<WebSocket, Message>,
-    envelope: &WsEnvelope,
-) -> bool {
+async fn send_envelope(sender: &mut SplitSink<WebSocket, Message>, envelope: &WsEnvelope) -> bool {
     let Ok(text) = serde_json::to_string(envelope) else {
         return false;
     };

@@ -34,9 +34,9 @@ fn is_valid_port(port: &str) -> bool {
 
 fn is_valid_authority_chars(authority: &str) -> bool {
     !authority.is_empty()
-        && authority.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-        })
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
 fn is_allowed_host_port(authority: &str) -> bool {

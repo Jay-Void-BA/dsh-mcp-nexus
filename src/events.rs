@@ -43,11 +43,7 @@ pub struct EventBus {
 
 impl fmt::Debug for EventBus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ring_len = self
-            .ring
-            .read()
-            .map(|ring| ring.len())
-            .unwrap_or_default();
+        let ring_len = self.ring.read().map(|ring| ring.len()).unwrap_or_default();
         f.debug_struct("EventBus")
             .field("latest_seq", &self.latest_seq())
             .field("ring_len", &ring_len)
@@ -155,8 +151,7 @@ impl EventBus {
                 requested_seq: last_event_id,
                 oldest_available_seq,
                 latest_seq,
-                dropped_count: oldest_available_seq
-                    .saturating_sub(last_event_id.saturating_add(1)),
+                dropped_count: oldest_available_seq.saturating_sub(last_event_id.saturating_add(1)),
             };
         };
 
@@ -165,8 +160,7 @@ impl EventBus {
                 requested_seq: last_event_id,
                 oldest_available_seq,
                 latest_seq,
-                dropped_count: oldest_available_seq
-                    .saturating_sub(last_event_id.saturating_add(1)),
+                dropped_count: oldest_available_seq.saturating_sub(last_event_id.saturating_add(1)),
             };
         }
 

@@ -28,7 +28,10 @@ impl WorkerStatus {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Thinking | Self::ToolRunning | Self::AwaitingApproval)
+        matches!(
+            self,
+            Self::Thinking | Self::ToolRunning | Self::AwaitingApproval
+        )
     }
 }
 
@@ -205,10 +208,7 @@ impl BatchCancelRequest {
         self.batch_id
             .as_deref()
             .is_some_and(|batch_id| !batch_id.trim().is_empty())
-            || self
-                .session_ids
-                .as_ref()
-                .is_some_and(|ids| !ids.is_empty())
+            || self.session_ids.as_ref().is_some_and(|ids| !ids.is_empty())
     }
 }
 

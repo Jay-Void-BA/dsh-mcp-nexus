@@ -297,10 +297,7 @@ fn parse_probe_target(raw: &str) -> Result<ProbeTarget, String> {
             "upstream url authority contains invalid characters: {authority}"
         ));
     }
-    let base_path = path_and_more
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
+    let base_path = path_and_more.split(['?', '#']).next().unwrap_or("");
     if base_path
         .chars()
         .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -327,7 +324,9 @@ fn parse_probe_target(raw: &str) -> Result<ProbeTarget, String> {
 fn parse_authority_host_port(authority: &str) -> Result<(String, u16), String> {
     if let Some(rest) = authority.strip_prefix('[') {
         let Some(close) = rest.find(']') else {
-            return Err(format!("invalid bracketed host in upstream url: {authority}"));
+            return Err(format!(
+                "invalid bracketed host in upstream url: {authority}"
+            ));
         };
         let host = &rest[..close];
         let remainder = &rest[close + 1..];
@@ -578,7 +577,8 @@ impl MetricsCollector {
     }
 
     pub fn record_upstream_sample(&self, latency_ms: u64, status_code: Option<u16>) {
-        self.upstream.record_upstream_sample(latency_ms, status_code);
+        self.upstream
+            .record_upstream_sample(latency_ms, status_code);
     }
 
     pub fn upstream_stats(&self) -> UpstreamProbeSnapshot {

@@ -153,12 +153,9 @@ impl AcpEvent {
                 }
             }
             "tool_call_update" => {
-                let (tool_call_id, _, _, parsed_args, parsed_result) =
-                    parse_tool_call(scope);
-                let tool_name = lookup_tool_string(
-                    scope,
-                    &["toolName", "tool_name", "name", "title", "kind"],
-                );
+                let (tool_call_id, _, _, parsed_args, parsed_result) = parse_tool_call(scope);
+                let tool_name =
+                    lookup_tool_string(scope, &["toolName", "tool_name", "name", "title", "kind"]);
                 let tool_status =
                     lookup_tool_string(scope, &["status", "toolStatus", "tool_status", "state"]);
                 let args = if parsed_args.is_null() {
@@ -178,8 +175,7 @@ impl AcpEvent {
                 let usage = lookup_value(scope, &["usage"])
                     .cloned()
                     .unwrap_or(Value::Null);
-                let (context_tokens, context_limit, output_tokens) =
-                    extract_usage_counts(scope);
+                let (context_tokens, context_limit, output_tokens) = extract_usage_counts(scope);
                 Self::UsageUpdate {
                     usage,
                     context_tokens,
@@ -465,11 +461,7 @@ impl AcpWorker {
 
         let first_params = build_new_session_params(config, requested.is_some());
         let result = match self
-            .request_with_timeout(
-                "session/new",
-                first_params,
-                ACP_INITIALIZE_TIMEOUT,
-            )
+            .request_with_timeout("session/new", first_params, ACP_INITIALIZE_TIMEOUT)
             .await
         {
             Ok(result) => result,
@@ -479,13 +471,9 @@ impl AcpWorker {
                     "acp session/new with resume id failed; retrying without sessionId"
                 );
                 let fallback_params = build_new_session_params(config, false);
-                self.request_with_timeout(
-                    "session/new",
-                    fallback_params,
-                    ACP_INITIALIZE_TIMEOUT,
-                )
-                .await
-                .map_err(|_| first_error)?
+                self.request_with_timeout("session/new", fallback_params, ACP_INITIALIZE_TIMEOUT)
+                    .await
+                    .map_err(|_| first_error)?
             }
             Err(error) => return Err(error),
         };
@@ -566,18 +554,11 @@ impl AcpWorker {
     }
 
     pub async fn send_cancel(&self, acp_session_id: &str) -> Result<(), AcpError> {
-        self.send_notification(
-            "session/cancel",
-            json!({"sessionId": acp_session_id}),
-        )
-        .await
+        self.send_notification("session/cancel", json!({"sessionId": acp_session_id}))
+            .await
     }
 
-    pub async fn respond_permission(
-        &self,
-        rpc_id: Value,
-        outcome: Value,
-    ) -> Result<(), AcpError> {
+    pub async fn respond_permission(&self, rpc_id: Value, outcome: Value) -> Result<(), AcpError> {
         let message = json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -624,11 +605,11 @@ impl AcpWorker {
             "sessionId": acp_session_id,
             "prompt": [{"type": "text", "text": prompt}],
         });
-        let (request_id, mut response_rx) =
-            match self.start_request("session/prompt", params).await {
-                Ok(pair) => pair,
-                Err(err) => return Err(err),
-            };
+        let (request_id, mut response_rx) = match self.start_request("session/prompt", params).await
+        {
+            Ok(pair) => pair,
+            Err(err) => return Err(err),
+        };
 
         let timeout_sleep = tokio::time::sleep(timeout);
         tokio::pin!(timeout_sleep);
@@ -685,8 +666,7 @@ impl AcpWorker {
         }
 
         let accumulator = lock_unpoison(&self.turn_accumulator).clone();
-        let (response_context, response_limit, response_output) =
-            extract_usage_counts(&result);
+        let (response_context, response_limit, response_output) = extract_usage_counts(&result);
         let context_tokens = if response_context > 0 {
             response_context
         } else {
@@ -845,10 +825,7 @@ fn build_new_session_params(config: &AcpSpawnConfig, include_session_id: bool) -
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        params.insert(
-            "provider".to_string(),
-            Value::String(provider.to_string()),
-        );
+        params.insert("provider".to_string(), Value::String(provider.to_string()));
     }
     if let Some(model) = config
         .model
@@ -933,11 +910,8 @@ fn parse_tool_call(scope: &Value) -> (String, String, String, Value, Option<Valu
         &["toolCallId", "tool_call_id", "callId", "call_id", "id"],
     )
     .unwrap_or_default();
-    let tool_name = lookup_tool_string(
-        scope,
-        &["toolName", "tool_name", "name", "title", "kind"],
-    )
-    .unwrap_or_else(|| "unknown_tool".to_string());
+    let tool_name = lookup_tool_string(scope, &["toolName", "tool_name", "name", "title", "kind"])
+        .unwrap_or_else(|| "unknown_tool".to_string());
     let tool_status = lookup_tool_string(scope, &["status", "toolStatus", "tool_status", "state"])
         .unwrap_or_else(|| "in_progress".to_string());
     let args = lookup_tool_value(
@@ -1055,12 +1029,22 @@ fn extract_usage_counts(scope: &Value) -> (u64, u64, u64) {
     .unwrap_or(0);
     let output_tokens = lookup_u64(
         source,
-        &["outputTokens", "output_tokens", "completionTokens", "completion_tokens"],
+        &[
+            "outputTokens",
+            "output_tokens",
+            "completionTokens",
+            "completion_tokens",
+        ],
     )
     .or_else(|| {
         lookup_u64(
             scope,
-            &["outputTokens", "output_tokens", "completionTokens", "completion_tokens"],
+            &[
+                "outputTokens",
+                "output_tokens",
+                "completionTokens",
+                "completion_tokens",
+            ],
         )
     })
     .unwrap_or(0);
