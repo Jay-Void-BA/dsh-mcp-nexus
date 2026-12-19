@@ -1287,7 +1287,7 @@ export class ConsoleStore implements ConsoleActions {
         ),
       }));
       try {
-        const response = await apiCancelSession(sessionId, {});
+        const response = await apiCancelSession(sessionId);
         this.patch((state) => ({
           sessions: state.sessions.map((session) =>
             session.session_id === sessionId

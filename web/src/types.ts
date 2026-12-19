@@ -283,7 +283,8 @@ export type SessionEventsQuery = {
 
 export interface SessionEventsResponse {
   session_id?: string;
-  events: EventEnvelope[];
+  /** Correlated envelope union: `type` narrows `payload` (unlike EventEnvelope<ConsoleEventType>). */
+  events: ConsoleEvent[];
   has_more?: boolean;
   next_before_seq?: number | null;
 }
@@ -591,9 +592,14 @@ export interface Toast extends ToastMessage {
   timeoutMs: number;
 }
 
-export type ToastInput = Omit<Toast, 'id' | 'createdAt' | 'tone' | 'text'> & {
+export type ToastInput = Omit<
+  Toast,
+  'id' | 'createdAt' | 'timeoutMs' | 'tone' | 'text'
+> & {
   id?: string;
   createdAt?: number;
+  /** Auto-dismiss delay in ms; createToast() supplies the default when omitted. */
+  timeoutMs?: number;
 };
 
 export type SystemNoticeKind = 'info' | 'warning' | 'error' | 'sync';
