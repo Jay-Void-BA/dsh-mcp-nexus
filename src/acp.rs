@@ -30,6 +30,10 @@ const CANCEL_ACK_GRACE_MS: u64 = 5_000;
 /// A worker that has stopped reading stdin must not be able to block the
 /// cancellation path before the acknowledgement grace window even starts.
 const CANCEL_SEND_TIMEOUT_MS: u64 = 500;
+/// Linux can transiently report `ETXTBSY` when a concurrently forked test
+/// process still inherits the write handle of a freshly created mock script.
+const SPAWN_ETXTBSY_MAX_RETRIES: u32 = 5;
+const SPAWN_ETXTBSY_BACKOFF_MS: u64 = 20;
 
 /// Configuration used to spawn one isolated DSH ACP worker process group.
 #[derive(Debug, Clone)]
@@ -373,30 +377,66 @@ pub struct AcpWorker {
     pid: Option<u32>,
 }
 
-impl AcpWorker {
-    pub async fn spawn(config: AcpSpawnConfig) -> Result<Self, AcpError> {
-        let mut command = Command::new(&config.dsh_bin);
-        command.arg("--profile").arg("acp");
-        if let Some(overlay_path) = &config.overlay_path {
-            command.arg("--patch").arg(overlay_path);
+/// Build a fresh worker command for one spawn attempt.
+fn worker_command(config: &AcpSpawnConfig) -> Command {
+    let mut command = Command::new(&config.dsh_bin);
+    command.arg("--profile").arg("acp");
+    if let Some(overlay_path) = &config.overlay_path {
+        command.arg("--patch").arg(overlay_path);
+    }
+    if let Ok(extra_args) = std::env::var("DSH_EXTRA_ARGS") {
+        for arg in extra_args.split_whitespace() {
+            command.arg(arg);
         }
-        if let Ok(extra_args) = std::env::var("DSH_EXTRA_ARGS") {
-            for arg in extra_args.split_whitespace() {
-                command.arg(arg);
+    }
+    command.current_dir(&config.cwd);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    command.kill_on_drop(true);
+    command
+}
+
+#[cfg(unix)]
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file_busy(_err: &std::io::Error) -> bool {
+    false
+}
+
+/// Spawn the worker, rebuilding `Command` and backing off on Linux `ETXTBSY`.
+async fn spawn_worker_child(config: &AcpSpawnConfig) -> Result<Child, AcpError> {
+    let mut retries = 0;
+    loop {
+        let mut command = worker_command(config);
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) => {
+                if !is_executable_file_busy(&err) || retries >= SPAWN_ETXTBSY_MAX_RETRIES {
+                    return Err(AcpError::Spawn(format!(
+                        "unable to start '{}': {err}",
+                        config.dsh_bin
+                    )));
+                }
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(
+                    SPAWN_ETXTBSY_BACKOFF_MS * u64::from(retries),
+                ))
+                .await;
             }
         }
-        command.current_dir(&config.cwd);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        command.process_group(0);
-        command.kill_on_drop(true);
+    }
+}
 
-        let mut child = command.spawn().map_err(|err| {
-            AcpError::Spawn(format!("unable to start '{}': {err}", config.dsh_bin))
-        })?;
+impl AcpWorker {
+    pub async fn spawn(config: AcpSpawnConfig) -> Result<Self, AcpError> {
+        let mut child = spawn_worker_child(&config).await?;
         let pid = child.id();
         let (stdin, stdout, stderr) =
             match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
@@ -1810,6 +1850,15 @@ mod tests {
 
     fn tool_result(scope: &Value) -> Option<Value> {
         parse_tool_call(scope).4
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn etxtbsy_is_classified_as_retryable_spawn_error() {
+        let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        assert!(is_executable_file_busy(&busy));
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!is_executable_file_busy(&denied));
     }
 
     #[test]
