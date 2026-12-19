@@ -238,6 +238,9 @@ const ENV_REFERENCE_KEY: &str = "apikeyenv";
 /// Entry of a Cordis top-level patch sequence that pins the default model.
 const CORDIS_DEFAULT_MODEL_ENTRY: &str = "agent-default-model";
 
+/// ACP profile plugin entry that pins its own provider/model route.
+const CORDIS_ACP_ENTRY: &str = "acp";
+
 fn normalize_key_name(key: &str) -> String {
     let mut normalized = String::with_capacity(key.len());
     for ch in key.chars() {
@@ -404,7 +407,10 @@ fn is_acp_overlay_entry(map: &Mapping) -> bool {
     if excluded {
         return false;
     }
-    id_lower == CORDIS_DEFAULT_MODEL_ENTRY || id_lower == "llm" || id_lower.starts_with("llm-")
+    id_lower == CORDIS_ACP_ENTRY
+        || id_lower == CORDIS_DEFAULT_MODEL_ENTRY
+        || id_lower == "llm"
+        || id_lower.starts_with("llm-")
 }
 
 fn filter_acp_overlay_entries(entries: &[Value]) -> Vec<Value> {
@@ -450,6 +456,78 @@ fn collect_sequence_defaults(
     for entry in entries {
         collect_defaults(entry, provider, model);
     }
+}
+
+fn insert_if_missing(map: &mut Mapping, field: &str, value: Option<&str>) {
+    let Some(value) = value else {
+        return;
+    };
+    if mapping_child(map, field).is_some() {
+        return;
+    }
+    let _ = map.insert(
+        Value::String(field.to_string()),
+        Value::String(value.to_string()),
+    );
+}
+
+fn acp_config(provider: Option<&str>, model: Option<&str>) -> Mapping {
+    let mut config = Mapping::new();
+    insert_if_missing(&mut config, "provider", provider);
+    insert_if_missing(&mut config, "model", model);
+    config
+}
+
+fn apply_acp_config_defaults(map: &mut Mapping, provider: Option<&str>, model: Option<&str>) {
+    for (key, value) in map.iter_mut() {
+        let is_config = key.as_str().is_some_and(|name| name.eq_ignore_ascii_case("config"));
+        if !is_config {
+            continue;
+        }
+        match value {
+            Value::Mapping(config) => {
+                insert_if_missing(config, "provider", provider);
+                insert_if_missing(config, "model", model);
+            }
+            other => *other = Value::Mapping(acp_config(provider, model)),
+        }
+        return;
+    }
+    let _ = map.insert(
+        Value::String("config".to_string()),
+        Value::Mapping(acp_config(provider, model)),
+    );
+}
+
+/// The ACP profile ships its own `acp` plugin entry that pins a provider/model
+/// route independently of `agent-default-model`, so the overlay must patch that
+/// entry too or `--profile acp` keeps the built-in route.
+fn apply_acp_entry_defaults(entries: &mut Vec<Value>, provider: Option<&str>, model: Option<&str>) {
+    if provider.is_none() && model.is_none() {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        let Value::Mapping(map) = entry else {
+            continue;
+        };
+        let is_acp = mapping_string_field(map, "id")
+            .is_some_and(|id| id.eq_ignore_ascii_case(CORDIS_ACP_ENTRY));
+        if !is_acp {
+            continue;
+        }
+        apply_acp_config_defaults(map, provider, model);
+        return;
+    }
+    let mut acp_entry = Mapping::new();
+    let _ = acp_entry.insert(
+        Value::String("id".to_string()),
+        Value::String(CORDIS_ACP_ENTRY.to_string()),
+    );
+    let _ = acp_entry.insert(
+        Value::String("config".to_string()),
+        Value::Mapping(acp_config(provider, model)),
+    );
+    entries.push(Value::Mapping(acp_entry));
 }
 
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -597,13 +675,14 @@ impl PatchOverlayGuard {
         };
         let (overlay_value, provider, model) = match &parsed {
             Value::Sequence(entries) => {
-                let kept = filter_acp_overlay_entries(entries);
+                let mut kept = filter_acp_overlay_entries(entries);
                 let mut provider = None;
                 let mut model = None;
                 cordis_sequence_defaults(&kept, &mut provider, &mut model);
                 if provider.is_none() || model.is_none() {
                     collect_sequence_defaults(&kept, &mut provider, &mut model);
                 }
+                apply_acp_entry_defaults(&mut kept, provider.as_deref(), model.as_deref());
                 if kept.is_empty() && provider.is_none() && model.is_none() {
                     return Self::disabled();
                 }
@@ -745,6 +824,18 @@ mod tests {
     reasoningEffort: max
 "#;
 
+    const CORDIS_SEQUENCE_PATCH_WITH_ACP: &str = r#"- id: acp
+  name: "@deepseek-ai/dsh-acp"
+  inject:
+    - acpAppStartup
+  config:
+    provider: deepseek-official
+- id: agent-default-model
+  config:
+    provider: aa
+    model: baoma
+"#;
+
     const FLAT_MAPPING_PATCH: &str = concat!(
         "default_provider: legacy-flat\n",
         "default_model: legacy-model\n",
@@ -844,10 +935,15 @@ mod tests {
         };
 
         let mut ids = entry_ids(entries);
-        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.len(), 4);
         ids.sort();
-        let expected = ["agent-default-model", "llm-deepseek", "llm-pi-ai"];
+        let expected = ["acp", "agent-default-model", "llm-deepseek", "llm-pi-ai"];
         assert_eq!(ids, expected);
+
+        let acp = entry_for(entries, "acp");
+        let acp_entry_config = child_mapping(acp, "config");
+        assert_text_field(acp_entry_config, "provider", "aa");
+        assert_text_field(acp_entry_config, "model", "baoma");
         let excluded_ids = [
             "ui-settings-general",
             "dsh-mcp-expose",
@@ -879,6 +975,30 @@ mod tests {
         assert!(!content.contains("apiKey:"));
         assert!(!content.contains("token:"));
         assert!(!content.contains("secret:"));
+
+        drop(guard);
+        assert!(!overlay_path.exists(), "overlay must be removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cordis_sequence_patch_fills_existing_acp_entry_defaults() {
+        let dir = temp_patch_dir();
+        let patch_path = write_patch(&dir, CORDIS_SEQUENCE_PATCH_WITH_ACP);
+
+        let guard = PatchOverlayGuard::from_path(&patch_path);
+        let overlay_path = guard
+            .overlay_path()
+            .expect("cordis patch must produce an overlay")
+            .to_path_buf();
+        let overlay = parse_yaml(&read_text(&overlay_path));
+        let Value::Sequence(entries) = &overlay else {
+            panic!("overlay must stay a cordis top-level sequence");
+        };
+        assert_eq!(entry_ids(entries).len(), 2);
+        let acp_entry_config = child_mapping(entry_for(entries, "acp"), "config");
+        assert_text_field(acp_entry_config, "provider", "deepseek-official");
+        assert_text_field(acp_entry_config, "model", "baoma");
 
         drop(guard);
         assert!(!overlay_path.exists(), "overlay must be removed");
