@@ -25,6 +25,10 @@
             set -euo pipefail
             export DEBIAN_FRONTEND=noninteractive
 
+            # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
+            # 报 "detected dubious ownership" 而无法校验工作区是否干净。
+            git config --global --add safe.directory /workspace || true
+
             # All caches and artifacts stay under /tmp/build, outside /workspace,
             # so the CNB git-backup feature never sees generated files.
             mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
@@ -88,9 +92,15 @@
             # Keep the checkout pristine for CNB git-backup.
             git -C /workspace checkout -- . >/dev/null 2>&1 || true
             git -C /workspace clean -fd >/dev/null 2>&1 || true
-            if [ -n "$(git -C /workspace status --porcelain)" ]; then
+            # 失败即关闭：git status 本身失败（例如 dubious ownership）不能被当成
+            # “工作区为空”而静默放行。
+            if ! workspace_status="$(git -C /workspace status --porcelain)"; then
+              echo "ERROR: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              exit 1
+            fi
+            if [ -n "$workspace_status" ]; then
               echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
-              git -C /workspace status --porcelain >&2
+              printf '%s\n' "$workspace_status" >&2
               exit 1
             fi
 
@@ -116,6 +126,10 @@
             set -euo pipefail
             export DEBIAN_FRONTEND=noninteractive
 
+            # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
+            # 报 "detected dubious ownership" 而无法校验工作区是否干净。
+            git config --global --add safe.directory /workspace || true
+
             # All caches and artifacts stay under /tmp/build, outside /workspace,
             # so the CNB git-backup feature never sees generated files.
             mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
@@ -179,9 +193,15 @@
             # Keep the checkout pristine for CNB git-backup.
             git -C /workspace checkout -- . >/dev/null 2>&1 || true
             git -C /workspace clean -fd >/dev/null 2>&1 || true
-            if [ -n "$(git -C /workspace status --porcelain)" ]; then
+            # 失败即关闭：git status 本身失败（例如 dubious ownership）不能被当成
+            # “工作区为空”而静默放行。
+            if ! workspace_status="$(git -C /workspace status --porcelain)"; then
+              echo "ERROR: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              exit 1
+            fi
+            if [ -n "$workspace_status" ]; then
               echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
-              git -C /workspace status --porcelain >&2
+              printf '%s\n' "$workspace_status" >&2
               exit 1
             fi
 
@@ -207,6 +227,10 @@
             set -euo pipefail
             export DEBIAN_FRONTEND=noninteractive
 
+            # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
+            # 报 "detected dubious ownership" 而无法校验工作区是否干净。
+            git config --global --add safe.directory /workspace || true
+
             # All caches and artifacts stay under /tmp/build, outside /workspace,
             # so the CNB git-backup feature never sees generated files.
             mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
@@ -270,9 +294,15 @@
             # Keep the checkout pristine for CNB git-backup.
             git -C /workspace checkout -- . >/dev/null 2>&1 || true
             git -C /workspace clean -fd >/dev/null 2>&1 || true
-            if [ -n "$(git -C /workspace status --porcelain)" ]; then
+            # 失败即关闭：git status 本身失败（例如 dubious ownership）不能被当成
+            # “工作区为空”而静默放行。
+            if ! workspace_status="$(git -C /workspace status --porcelain)"; then
+              echo "ERROR: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              exit 1
+            fi
+            if [ -n "$workspace_status" ]; then
               echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
-              git -C /workspace status --porcelain >&2
+              printf '%s\n' "$workspace_status" >&2
               exit 1
             fi
 

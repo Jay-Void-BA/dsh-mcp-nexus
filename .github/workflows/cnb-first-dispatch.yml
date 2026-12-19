@@ -1,0 +1,210 @@
+name: CNB-first Dispatch (Linux)
+
+# CNB 优先 + 三级配额自动降级的 Linux CI 调度：
+#   1. Tier 1：CNB 1600h 开发池（api_trigger_build_devpool，services: [vscode]）
+#   2. Tier 2：CNB 160h 构建池（api_trigger_build_cipool，无 services: [vscode]）
+#   3. Tier 3：GitHub Actions 兜底（门控关闭 / 双池不足 / CNB API 不可达时）
+#
+# 所有分支 push 与 pull_request 的前端检查（pnpm typecheck/build）和 Rust
+# fmt/clippy/test 都优先在 CNB Linux ARM64 16 核节点执行；只有 CNB 明确回退时，
+# fallback-linux-ci 才会在同一 runner 上重跑同样的检查。dispatch 与 fallback 两个
+# job 通过 executed_on 严格二选一；若 CNB 构建启动后状态 API 失联，脚本会先尽力
+# 回收 Tier 1 工作区再回退，此时 CNB 侧可能仍有构建在跑（已知残余风险）。
+#
+# 人工门控双保险：只有仓库变量 CNB_TRIGGER_ENABLED == 'true' 且配置了
+# secrets.CNB_TOKEN 时，.github/scripts/cnb-dispatch.sh 才会远程调用 CNB OpenAPI；
+# 否则脚本直接输出 executed_on=fallback_github，由 fallback-linux-ci 兜底。
+#
+# macOS ARM64 Mach-O 二进制与 GitHub Release 仍在 .github/workflows/ci-release.yml
+# 的 macos-15 runner 上完成，本工作流不触碰任何 macOS 构建。
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnb-first-dispatch-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cnb-dispatch:
+    name: Dispatch Linux checks (CNB first)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    outputs:
+      executed_on: ${{ steps.dispatch.outputs.executed_on }}
+      cnb_sn: ${{ steps.dispatch.outputs.cnb_sn }}
+      cnb_status: ${{ steps.dispatch.outputs.cnb_status }}
+      fallback_reason: ${{ steps.dispatch.outputs.fallback_reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # 把目标 ref 同步到 CNB，保证 build/start 能用 branch/sha 固定到同一提交。
+      # 仅在门控开启、Token 存在且非 fork PR 时推送；--force 只作用于目标分支，
+      # -o ci.skip 确保这次同步不会触发 CNB 流水线。任何失败都只写 sync_ok=false，
+      # 由下一步把门控降为 false，让脚本安全输出 fallback_github，不中断 job。
+      - name: Sync target ref to CNB (-o ci.skip)
+        id: cnb_sync
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_TRIGGER_ENABLED: ${{ vars.CNB_TRIGGER_ENABLED || 'false' }}
+          CNB_REMOTE: https://cnb.cool/sladjkhfjklashfas/dsh-mcp-nexus.git
+          TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "${CNB_TRIGGER_ENABLED:-false}" != "true" ]; then
+            echo "::notice title=CNB sync skipped::CNB_TRIGGER_ENABLED 未设为 true，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=trigger_gate_disabled" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::notice title=CNB sync skipped::未配置 secrets.CNB_TOKEN，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=missing_cnb_token" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${IS_FORK_PR:-false}" = "true" ]; then
+            echo "::notice title=CNB sync skipped::fork PR 不向 CNB 推送，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=fork_pr" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${TARGET_BRANCH:-}" ]; then
+            echo "::warning title=CNB sync failed::无法确定目标分支，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=missing_target_branch" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 临时 askpass：文件里只有读取环境变量的脚本，Token 不落盘、不回显。
+          askpass=""
+          cleanup_askpass() {
+            if [ -n "$askpass" ]; then
+              rm -f "$askpass"
+            fi
+          }
+          trap cleanup_askpass EXIT
+
+          if {
+            askpass="$(mktemp "${RUNNER_TEMP:-/tmp}/cnb-askpass.XXXXXX")"
+            chmod 700 "$askpass"
+            {
+              printf '%s\n' '#!/bin/sh'
+              printf '%s\n' 'case "$1" in'
+              printf '%s\n' '  *Username*) printf "%s\n" "cnb" ;;'
+              printf '%s\n' '  *Password*) printf "%s\n" "$CNB_TOKEN" ;;'
+              printf '%s\n' 'esac'
+            } >"$askpass"
+            chmod 700 "$askpass"
+
+            export GIT_ASKPASS="$askpass"
+            export GIT_TERMINAL_PROMPT=0
+
+            # 限时 120s，避免网络挂起把整个 job 拖到 110 分钟超时；
+            # 超时/失败都会走下面的 sync_ok=false 优雅回退路径。
+            timeout --kill-after=10 120 git push --force -o ci.skip "$CNB_REMOTE" "HEAD:refs/heads/${TARGET_BRANCH}"
+          }; then
+            echo "sync_ok=true" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=synced" >> "$GITHUB_OUTPUT"
+            echo "CNB ref 同步完成：HEAD -> refs/heads/${TARGET_BRANCH}"
+          else
+            echo "::warning title=CNB sync failed::向 CNB 推送 ${TARGET_BRANCH} 失败，将安全回退 GitHub Actions Tier 3。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=push_failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dispatch with tiered fallback
+        id: dispatch
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          # 同步失败时强制关闭门控，让脚本输出 fallback_github，而不是对陈旧 ref 启动构建。
+          CNB_TRIGGER_ENABLED: ${{ steps.cnb_sync.outputs.sync_ok == 'false' && 'false' || vars.CNB_TRIGGER_ENABLED || 'false' }}
+          CNB_SYNC_REASON: ${{ steps.cnb_sync.outputs.sync_reason }}
+          CNB_DEVPOOL_EVENT: api_trigger_build_devpool
+          CNB_CIPOOL_EVENT: api_trigger_build_cipool
+          CNB_TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          CNB_TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CNB_EXPECTED_STAGES: '1'
+        run: bash .github/scripts/cnb-dispatch.sh
+
+  # ---------------------------------------------------------------------------
+  # Tier 3 兜底：dispatch 与 fallback 两个 job 通过 executed_on 严格二选一，
+  # 只在 CNB 明确回退时执行。
+  # ---------------------------------------------------------------------------
+  fallback-linux-ci:
+    name: Fallback Linux CI (GitHub Actions)
+    needs: cnb-dispatch
+    if: needs.cnb-dispatch.outputs.executed_on == 'fallback_github'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust stable with rustfmt and clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Frontend typecheck and build
+        working-directory: web
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ]; then
+            echo "::warning::web/package.json is absent in this checkout; skipping frontend checks."
+            exit 0
+          fi
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install
+          fi
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Check Rust formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --all-targets

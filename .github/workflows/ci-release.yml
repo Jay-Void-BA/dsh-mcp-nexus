@@ -1,12 +1,17 @@
+# macOS ARM64 release pipeline.
+#
+# Linux 前端检查（pnpm typecheck/build）与 Rust fmt/clippy/test 已由
+# .github/workflows/cnb-first-dispatch.yml 优先在 CNB 1600h 开发池执行，
+# 需要时自动回退 GitHub Actions。本工作流因此只保留 macOS 15 / ARM64 的
+# 最终 Mach-O 二进制构建、打包与 GitHub Release 发布。
 name: CI and Release
 
 on:
   push:
     branches:
-      - "**"
+      - "main"
     tags:
       - "v*"
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,7 +19,7 @@ permissions:
 
 concurrency:
   group: ci-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,17 +66,18 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Set up Rust stable with rustfmt and clippy
+      # 仅用于 cargo build --release；fmt/clippy/test 已在 CNB 上完成。
+      - name: Set up Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "."
 
+      # rust-embed 在编译期嵌入 web/dist，因此 macOS 打包前必须重新生成前端产物。
       - name: Build web console
         working-directory: web
         shell: bash
@@ -88,15 +94,6 @@ jobs:
           pnpm run typecheck
           pnpm run build
 
-      - name: Check Rust formatting
-        run: cargo fmt --check
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --all-targets
-
       - name: Build release binary
         run: cargo build --release
 
@@ -107,6 +104,12 @@ jobs:
           cp target/release/dsh-mcp-nexus dsh-mcp-nexus-darwin-arm64
           chmod +x dsh-mcp-nexus-darwin-arm64
           file dsh-mcp-nexus-darwin-arm64
+          archs="$(lipo -archs dsh-mcp-nexus-darwin-arm64)"
+          echo "Mach-O architectures: ${archs}"
+          if [ "$archs" != "arm64" ]; then
+            echo "::error title=Unexpected architecture::expected arm64, got ${archs}"
+            exit 1
+          fi
           shasum -a 256 dsh-mcp-nexus-darwin-arm64 > SHA256SUMS
           cat SHA256SUMS
 
