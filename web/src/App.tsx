@@ -553,14 +553,10 @@ export default function App() {
   useEffect(() => {
     if (!helpOpen && batchCancelTarget === null) return;
     const onEscapeCapture = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.key === "Process"
-      ) {
-        return;
-      }
+      // Chinese IME guard: composing keys and legacy keyCode 229 must never
+      // be treated as Escape.
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
       if (helpOpen) {
