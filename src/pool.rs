@@ -367,6 +367,8 @@ impl DynamicGate {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let mut granted = false;
+            let mut wake_next = false;
             {
                 let mut state = lock_unpoison(&self.state);
                 if !state.queued_order.contains(&ticket) {
@@ -378,8 +380,23 @@ impl DynamicGate {
                     state.queued_order.pop_front();
                     state.running = state.running.saturating_add(1);
                     ticket_guard.armed = false;
-                    return Ok(PermitGuard { gate: self });
+                    granted = true;
+                    let capacity_left = state.running < state.max_concurrency;
+                    let queue_pending = !state.queued_order.is_empty();
+                    wake_next = capacity_left && queue_pending;
                 }
+            }
+            // Granting a permit does not by itself wake the ticket that just
+            // became the new head: parked waiters only re-check the queue when
+            // the gate notifies them. Without this chained wake the next head
+            // sleeps until some unrelated event (permit drop, cancel, or a
+            // concurrency patch) happens to fire notify_waiters, which serialises
+            // a batch that should run concurrently.
+            if granted && wake_next {
+                self.notify.notify_waiters();
+            }
+            if granted {
+                return Ok(PermitGuard { gate: self });
             }
             tokio::select! {
                 biased;
