@@ -4831,11 +4831,11 @@ mod tests {
             CANCEL_REASON_USER_CANCELLED
         );
         assert_eq!(
-            classify_cancel_reason(&AcpError::Cancelled, Some("client_disconnected")),
+            classify_cancel_reason(&AcpError::Cancelled, Some("client_disconnected".to_string())),
             CANCEL_REASON_CLIENT_DISCONNECTED
         );
         assert_eq!(
-            classify_cancel_reason(&AcpError::Cancelled, Some("batch_cancel")),
+            classify_cancel_reason(&AcpError::Cancelled, Some("batch_cancel".to_string())),
             "batch_cancel"
         );
         assert_eq!(
@@ -4843,11 +4843,11 @@ mod tests {
             CANCEL_REASON_TIMEOUT
         );
         assert_eq!(
-            classify_cancel_reason(&AcpError::TimedOut, Some("client_disconnected")),
+            classify_cancel_reason(&AcpError::TimedOut, Some("client_disconnected".to_string())),
             CANCEL_REASON_TIMEOUT
         );
         assert_eq!(
-            classify_cancel_reason(&AcpError::Cancelled, Some("   ")),
+            classify_cancel_reason(&AcpError::Cancelled, Some("   ".to_string())),
             CANCEL_REASON_USER_CANCELLED
         );
     }
