@@ -4831,7 +4831,10 @@ mod tests {
             CANCEL_REASON_USER_CANCELLED
         );
         assert_eq!(
-            classify_cancel_reason(&AcpError::Cancelled, Some("client_disconnected".to_string())),
+            classify_cancel_reason(
+                &AcpError::Cancelled,
+                Some("client_disconnected".to_string())
+            ),
             CANCEL_REASON_CLIENT_DISCONNECTED
         );
         assert_eq!(
