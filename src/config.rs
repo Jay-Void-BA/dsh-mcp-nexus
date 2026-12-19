@@ -480,7 +480,9 @@ fn acp_config(provider: Option<&str>, model: Option<&str>) -> Mapping {
 
 fn apply_acp_config_defaults(map: &mut Mapping, provider: Option<&str>, model: Option<&str>) {
     for (key, value) in map.iter_mut() {
-        let is_config = key.as_str().is_some_and(|name| name.eq_ignore_ascii_case("config"));
+        let is_config = key
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("config"));
         if !is_config {
             continue;
         }
@@ -489,7 +491,8 @@ fn apply_acp_config_defaults(map: &mut Mapping, provider: Option<&str>, model: O
                 insert_if_missing(config, "provider", provider);
                 insert_if_missing(config, "model", model);
             }
-            other => *other = Value::Mapping(acp_config(provider, model)),
+            Value::Null => *value = Value::Mapping(acp_config(provider, model)),
+            _ => {}
         }
         return;
     }
@@ -836,6 +839,14 @@ mod tests {
     model: baoma
 "#;
 
+    const CORDIS_SEQUENCE_PATCH_NULL_ACP_CONFIG: &str = r#"- id: acp
+  config:
+- id: agent-default-model
+  config:
+    provider: aa
+    model: baoma
+"#;
+
     const FLAT_MAPPING_PATCH: &str = concat!(
         "default_provider: legacy-flat\n",
         "default_model: legacy-model\n",
@@ -998,6 +1009,29 @@ mod tests {
         assert_eq!(entry_ids(entries).len(), 2);
         let acp_entry_config = child_mapping(entry_for(entries, "acp"), "config");
         assert_text_field(acp_entry_config, "provider", "deepseek-official");
+        assert_text_field(acp_entry_config, "model", "baoma");
+
+        drop(guard);
+        assert!(!overlay_path.exists(), "overlay must be removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cordis_sequence_patch_fills_null_acp_config() {
+        let dir = temp_patch_dir();
+        let patch_path = write_patch(&dir, CORDIS_SEQUENCE_PATCH_NULL_ACP_CONFIG);
+
+        let guard = PatchOverlayGuard::from_path(&patch_path);
+        let overlay_path = guard
+            .overlay_path()
+            .expect("cordis patch must produce an overlay")
+            .to_path_buf();
+        let overlay = parse_yaml(&read_text(&overlay_path));
+        let Value::Sequence(entries) = &overlay else {
+            panic!("overlay must stay a cordis top-level sequence");
+        };
+        let acp_entry_config = child_mapping(entry_for(entries, "acp"), "config");
+        assert_text_field(acp_entry_config, "provider", "aa");
         assert_text_field(acp_entry_config, "model", "baoma");
 
         drop(guard);
