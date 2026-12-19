@@ -102,8 +102,7 @@ pub async fn require_mcp_token(
     let Some(expected) = pool.config().auth_token else {
         return next.run(request).await;
     };
-    let presented = bearer_token(request.headers())
-        .or_else(|| query_token(request.uri().query()));
+    let presented = bearer_token(request.headers()).or_else(|| query_token(request.uri().query()));
     match presented {
         Some(token) if token_matches(&expected, &token) => next.run(request).await,
         _ => unauthorized_response(),

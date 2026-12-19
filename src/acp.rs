@@ -212,7 +212,9 @@ impl AcpEvent {
                 }
             }
             "usage_update" => {
-                let usage = lookup_nested_usage(scope).cloned().unwrap_or_else(|| scope.clone());
+                let usage = lookup_nested_usage(scope)
+                    .cloned()
+                    .unwrap_or_else(|| scope.clone());
                 let (context_tokens, context_limit, output_tokens) = extract_usage_counts(scope);
                 Self::UsageUpdate {
                     usage,
@@ -1824,7 +1826,10 @@ mod tests {
             "toolName": "read",
             "raw_output": "snake output text",
         });
-        assert_eq!(tool_result(&raw_output_snake), Some(json!("snake output text")));
+        assert_eq!(
+            tool_result(&raw_output_snake),
+            Some(json!("snake output text"))
+        );
 
         let response = json!({
             "toolCallId": "call-3",
@@ -1998,7 +2003,10 @@ mod tests {
             "context_limit": 22,
             "output_tokens": 33,
         });
-        assert_eq!(extract_usage_counts(&json!({"tokens": tokens})), (11, 22, 33));
+        assert_eq!(
+            extract_usage_counts(&json!({"tokens": tokens})),
+            (11, 22, 33)
+        );
 
         assert_eq!(
             extract_usage_counts(&json!({
@@ -2075,10 +2083,9 @@ mod tests {
             "ack gate returned before the worker response arrived"
         );
         match ack {
-            CancelAck::Response(Ok(result)) => assert_eq!(
-                extract_stop_reason(&result).as_deref(),
-                Some("cancelled")
-            ),
+            CancelAck::Response(Ok(result)) => {
+                assert_eq!(extract_stop_reason(&result).as_deref(), Some("cancelled"))
+            }
             other => panic!("expected a cancel acknowledgement, got {other:?}"),
         }
         responder.await.expect("join responder task");
@@ -2164,8 +2171,7 @@ for raw_line in sys.stdin:
             .expect("read mock worker metadata")
             .permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions)
-            .expect("make mock worker executable");
+        std::fs::set_permissions(&script, permissions).expect("make mock worker executable");
 
         let config = AcpSpawnConfig {
             dsh_bin: script.to_string_lossy().into_owned(),
@@ -2213,7 +2219,10 @@ for raw_line in sys.stdin:
 
     #[test]
     fn acp_error_codes_are_stable_and_low_cardinality() {
-        assert_eq!(AcpError::Spawn("x".to_string()).error_code(), "spawn_failed");
+        assert_eq!(
+            AcpError::Spawn("x".to_string()).error_code(),
+            "spawn_failed"
+        );
         assert_eq!(
             AcpError::Protocol("x".to_string()).error_code(),
             "protocol_error"
@@ -2308,8 +2317,7 @@ for raw_line in sys.stdin:
             .expect("read mock worker metadata")
             .permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions)
-            .expect("make mock worker executable");
+        std::fs::set_permissions(&script, permissions).expect("make mock worker executable");
 
         let config = AcpSpawnConfig {
             dsh_bin: script.to_string_lossy().into_owned(),

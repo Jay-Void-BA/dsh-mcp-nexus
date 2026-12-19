@@ -672,9 +672,7 @@ fn hydrate_session_summary(
              ORDER BY seq_id DESC LIMIT 5",
         )?;
         let payloads = stmt
-            .query_map(params![session_id.as_str()], |row| {
-                row.get::<_, String>(0)
-            })?
+            .query_map(params![session_id.as_str()], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, rusqlite::Error>>()?;
         for payload_json in payloads {
             let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
@@ -756,9 +754,7 @@ fn needs_error_hydration(summary: &SessionSummary) -> bool {
 }
 
 fn has_error_text(value: &Option<String>) -> bool {
-    value
-        .as_deref()
-        .is_some_and(|text| !text.trim().is_empty())
+    value.as_deref().is_some_and(|text| !text.trim().is_empty())
 }
 
 fn payload_string_field(payload: &Value, keys: &[&str]) -> Option<String> {
@@ -1058,7 +1054,9 @@ mod tests {
     fn legacy_error_rows_hydrate_from_lifecycle_events() {
         let storage = Storage::open_in_memory().expect("open storage");
         let summary = sample_summary("sess-legacy-event", WorkerStatus::Error);
-        storage.upsert_session(&summary).expect("persist legacy session");
+        storage
+            .upsert_session(&summary)
+            .expect("persist legacy session");
         storage
             .insert_event(&WsEnvelope {
                 seq_id: 1,
@@ -1120,7 +1118,9 @@ mod tests {
         let mut summary = sample_summary("sess-legacy-fallback", WorkerStatus::Error);
         summary.last_summary = "legacy summary fallback".to_string();
         summary.exit_reason = Some("worker_exited".to_string());
-        storage.upsert_session(&summary).expect("persist legacy session");
+        storage
+            .upsert_session(&summary)
+            .expect("persist legacy session");
         remove_diagnostic_keys(&storage, "sess-legacy-fallback");
 
         let loaded = storage

@@ -484,9 +484,9 @@ async fn scoped_mcp_tool(
         body.get("error").is_none(),
         "scoped MCP request returned a JSON-RPC error: {body}"
     );
-    body.get("result").cloned().unwrap_or_else(|| {
-        panic!("scoped MCP tools/call {name} returned no result: {body}")
-    })
+    body.get("result")
+        .cloned()
+        .unwrap_or_else(|| panic!("scoped MCP tools/call {name} returned no result: {body}"))
 }
 
 async fn scoped_mcp_json(
@@ -506,10 +506,7 @@ async fn scoped_mcp_json(
         200,
         "unexpected scoped MCP HTTP status for request {request}"
     );
-    response
-        .json()
-        .await
-        .expect("decode scoped MCP response")
+    response.json().await.expect("decode scoped MCP response")
 }
 
 fn total_sessions(snapshot: &Value) -> usize {
@@ -1897,7 +1894,9 @@ async fn test_export_control_plane_and_scoped_session_endpoint() {
     }
     for tool in scoped_tools {
         assert!(
-            tool["inputSchema"]["properties"].get("session_id").is_none(),
+            tool["inputSchema"]["properties"]
+                .get("session_id")
+                .is_none(),
             "scoped tool must not accept session_id: {tool}"
         );
     }
@@ -2085,7 +2084,10 @@ async fn test_mcp_token_auth_and_secret_redaction() {
     assert_eq!(unauth.status().as_u16(), 401);
     let unauth_body: Value = unauth.json().await.expect("decode 401 body");
     assert_eq!(unauth_body["error"]["code"].as_i64(), Some(-32001));
-    assert_eq!(unauth_body["error"]["message"].as_str(), Some("Unauthorized"));
+    assert_eq!(
+        unauth_body["error"]["message"].as_str(),
+        Some("Unauthorized")
+    );
     assert_eq!(unauth_body["id"], Value::Null);
 
     let wrong = client
@@ -2190,7 +2192,10 @@ async fn test_mcp_token_auth_and_secret_redaction() {
         .expect("PATCH config");
     assert_eq!(config_patch.status().as_u16(), 200);
     let config_text = config_patch.text().await.expect("read config patch body");
-    assert!(!config_text.contains(token), "config patch leaked the token");
+    assert!(
+        !config_text.contains(token),
+        "config patch leaked the token"
+    );
 
     pool.shutdown_all().await;
 }
@@ -2332,9 +2337,7 @@ async fn failed_runs_expose_sanitized_diagnostics_across_mcp_and_rest() {
     .expect("decode failed run result");
     assert_eq!(run["status"].as_str(), Some("error"));
     assert_eq!(run["error_code"].as_str(), Some("worker_exited"));
-    let stderr_tail = run["stderr_tail"]
-        .as_str()
-        .expect("run result stderr_tail");
+    let stderr_tail = run["stderr_tail"].as_str().expect("run result stderr_tail");
     assert!(stderr_tail.contains("[redacted]"));
     assert!(!stderr_tail.contains("supersecret"));
     assert!(!stderr_tail.contains("abc123"));

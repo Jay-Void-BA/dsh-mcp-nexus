@@ -840,13 +840,8 @@ impl WorkerPool {
     }
 
     pub fn session_snapshot(&self, session_id: &str) -> Option<SessionSummary> {
-        self.session_summary(session_id).or_else(|| {
-            self.inner
-                .storage
-                .get_session(session_id)
-                .ok()
-                .flatten()
-        })
+        self.session_summary(session_id)
+            .or_else(|| self.inner.storage.get_session(session_id).ok().flatten())
     }
 
     pub fn recent_sessions(&self, limit: usize) -> Vec<SessionSummary> {
@@ -1532,14 +1527,10 @@ impl WorkerPool {
             notified.as_mut().enable();
 
             if self.wait_all_ready(&target_ids) {
-                return Ok(self.build_wait_all_response(
-                    batch_id, &target_ids, &batch_ids, false,
-                ));
+                return Ok(self.build_wait_all_response(batch_id, &target_ids, &batch_ids, false));
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(self.build_wait_all_response(
-                    batch_id, &target_ids, &batch_ids, true,
-                ));
+                return Ok(self.build_wait_all_response(batch_id, &target_ids, &batch_ids, true));
             }
             tokio::select! {
                 _ = &mut notified => {}
@@ -1637,7 +1628,9 @@ impl WorkerPool {
             .as_ref()
             .map(|result| result.output.clone())
             .unwrap_or_default();
-        let stop_reason = cached.as_ref().and_then(|result| result.stop_reason.clone());
+        let stop_reason = cached
+            .as_ref()
+            .and_then(|result| result.stop_reason.clone());
         let error = cached
             .as_ref()
             .and_then(|result| result.error.clone())
@@ -1647,10 +1640,11 @@ impl WorkerPool {
             None => summary.exit_reason.clone(),
         };
         let stderr_tail = summary.stderr_tail;
-        let exit_reason = summary
-            .exit_reason
-            .clone()
-            .or_else(|| cached.as_ref().and_then(|result| result.exit_reason.clone()));
+        let exit_reason = summary.exit_reason.clone().or_else(|| {
+            cached
+                .as_ref()
+                .and_then(|result| result.exit_reason.clone())
+        });
         WaitAllSessionResult {
             session_id: summary.session_id,
             status: summary.status,
@@ -3036,8 +3030,7 @@ impl WorkerPool {
     }
 
     fn store_session_result(&self, session_id: &str, result: &RunTaskResult) {
-        lock_unpoison(&self.inner.session_results)
-            .insert(session_id.to_string(), result.clone());
+        lock_unpoison(&self.inner.session_results).insert(session_id.to_string(), result.clone());
     }
 
     fn record_session_turn(&self, session_id: &str) -> u32 {
@@ -3605,8 +3598,8 @@ impl WorkerPool {
         }
         // Give the same cancel-ack path used by the API a bounded chance to
         // observe `stopReason: "cancelled"` before any process is torn down.
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(SHUTDOWN_CANCEL_GRACE_MS);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(SHUTDOWN_CANCEL_GRACE_MS);
         loop {
             let all_terminal = session_ids.iter().all(|session_id| {
                 self.session_summary(session_id)
@@ -4416,8 +4409,7 @@ pub(crate) fn sanitize_error_line(raw: &str) -> String {
                 continue;
             }
             if value.is_empty()
-                && (crate::config::is_sensitive_key(name)
-                    || name.eq_ignore_ascii_case("bearer"))
+                && (crate::config::is_sensitive_key(name) || name.eq_ignore_ascii_case("bearer"))
             {
                 tokens.push(token.to_string());
                 redact_next = true;
@@ -4826,7 +4818,10 @@ mod tests {
 
         seed_runtime(&pool, "sess-explicit", 0, 0, 0);
         let _ = pool.cancel_session("sess-explicit", Some("shutdown"));
-        assert_eq!(pool.take_cancel_reason("sess-explicit").as_deref(), Some("shutdown"));
+        assert_eq!(
+            pool.take_cancel_reason("sess-explicit").as_deref(),
+            Some("shutdown")
+        );
     }
 
     #[test]
@@ -4843,7 +4838,10 @@ mod tests {
             classify_cancel_reason(&AcpError::Cancelled, Some("batch_cancel")),
             "batch_cancel"
         );
-        assert_eq!(classify_cancel_reason(&AcpError::TimedOut, None), CANCEL_REASON_TIMEOUT);
+        assert_eq!(
+            classify_cancel_reason(&AcpError::TimedOut, None),
+            CANCEL_REASON_TIMEOUT
+        );
         assert_eq!(
             classify_cancel_reason(&AcpError::TimedOut, Some("client_disconnected")),
             CANCEL_REASON_TIMEOUT
@@ -4859,7 +4857,9 @@ mod tests {
         let (pool, _dir) = test_pool();
         let runtime = seed_runtime(&pool, "sess-bridge", 0, 0, 0);
         let (source_tx, source_rx) = watch::channel(false);
-        let target_tx = lock_unpoison(&runtime.cancel_tx).clone().expect("cancel sender");
+        let target_tx = lock_unpoison(&runtime.cancel_tx)
+            .clone()
+            .expect("cancel sender");
         let mut target_rx = target_tx.subscribe();
         let handle = pool.spawn_cancel_bridge("sess-bridge", source_rx, target_tx);
 

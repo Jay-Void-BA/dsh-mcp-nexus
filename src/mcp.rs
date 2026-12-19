@@ -567,9 +567,8 @@ fn tool_history(pool: &WorkerPool, params: &Value, forced_session_id: Option<&st
                 .map(|event| {
                     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
                     if let Some(limit) = max_text_chars {
-                        if let Some(payload) = value
-                            .get_mut("payload")
-                            .and_then(Value::as_object_mut)
+                        if let Some(payload) =
+                            value.get_mut("payload").and_then(Value::as_object_mut)
                         {
                             let text = payload
                                 .get("text")
@@ -826,11 +825,7 @@ async fn execute_tool_call(
             let timeout_ms = Some(wait_timeout_ms);
             if wait_mode == "any" {
                 let response = match pool
-                    .wait_any(
-                        Some(&spawned.batch_id),
-                        &spawned.session_ids,
-                        timeout_ms,
-                    )
+                    .wait_any(Some(&spawned.batch_id), &spawned.session_ids, timeout_ms)
                     .await
                 {
                     Ok(response) => response,
@@ -856,11 +851,7 @@ async fn execute_tool_call(
                 return tool_text(text);
             }
             let response = match pool
-                .wait_all(
-                    Some(&spawned.batch_id),
-                    &spawned.session_ids,
-                    timeout_ms,
-                )
+                .wait_all(Some(&spawned.batch_id), &spawned.session_ids, timeout_ms)
                 .await
             {
                 Ok(response) => response,
@@ -1155,8 +1146,7 @@ async fn handle_mcp_request(
                 return sse.into_response();
             }
             let (guard, cancel_rx) = CancelOnDropGuard::new();
-            let response =
-                run_json_request(pool.clone(), single, cancel_rx, guard, scope).await;
+            let response = run_json_request(pool.clone(), single, cancel_rx, guard, scope).await;
             response.into_response()
         }
     }
@@ -1243,9 +1233,7 @@ pub async fn mcp_expose_api_post_handler(
             Err(ExportError::InvalidSessionId(message)) => {
                 expose_error_response(StatusCode::BAD_REQUEST, message)
             }
-            Err(err) => {
-                expose_error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
-            }
+            Err(err) => expose_error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         },
         "revoke" => match pool.exports().revoke(&session_id) {
             // `exported` reports the state after the action, not whether an
@@ -1261,9 +1249,7 @@ pub async fn mcp_expose_api_post_handler(
             Err(ExportError::InvalidSessionId(message)) => {
                 expose_error_response(StatusCode::BAD_REQUEST, message)
             }
-            Err(err) => {
-                expose_error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
-            }
+            Err(err) => expose_error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         },
         other => expose_error_response(
             StatusCode::BAD_REQUEST,
