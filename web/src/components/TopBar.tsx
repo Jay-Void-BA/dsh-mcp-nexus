@@ -452,7 +452,7 @@ export function TopBar({
             onChange={(event) => setDraftConcurrency(event.target.value)}
             onBlur={commitDraft}
             onKeyDown={(event) => {
-              if (event.isComposing || event.keyCode === 229) return;
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 commitDraft();
