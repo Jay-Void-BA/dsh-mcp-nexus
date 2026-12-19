@@ -74,7 +74,7 @@ const ALL_TOOL_NAMES: &[&str] = &[
     TOOL_DSH_WAIT_ANY,
 ];
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct ToolInputSchema {
     #[serde(rename = "type")]
     schema_type: String,
@@ -93,7 +93,7 @@ impl ToolInputSchema {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ToolDefinition {
+pub struct ToolDefinition {
     name: String,
     description: String,
     input_schema: ToolInputSchema,
@@ -716,7 +716,7 @@ fn wants_sse(headers: &HeaderMap) -> bool {
 struct SseStream {
     rx: ReceiverStream<Result<Event, Infallible>>,
     handle: tokio::task::JoinHandle<()>,
-    guard: CancelOnDropGuard,
+    _guard: CancelOnDropGuard,
 }
 
 impl Stream for SseStream {
@@ -789,7 +789,7 @@ pub async fn mcp_dsh_handler(
                 let stream = SseStream {
                     rx: ReceiverStream::new(rx),
                     handle,
-                    guard,
+                    _guard: guard,
                 };
                 let sse = Sse::new(stream).keep_alive(
                     KeepAlive::new()

@@ -11,7 +11,6 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -399,7 +398,7 @@ async fn handle_ws(socket: WebSocket, pool: WorkerPool, last_event_id: Option<u6
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                if sender.send(Message::Ping(Bytes::new())).await.is_err() {
+                if sender.send(Message::Ping(Vec::new())).await.is_err() {
                     break;
                 }
             }
@@ -566,7 +565,7 @@ async fn send_envelope(sender: &mut SplitSink<WebSocket, Message>, envelope: &Ws
     let Ok(text) = serde_json::to_string(envelope) else {
         return false;
     };
-    sender.send(Message::Text(text.into())).await.is_ok()
+    sender.send(Message::Text(text)).await.is_ok()
 }
 
 async fn static_assets_handler(request: Request) -> Response {

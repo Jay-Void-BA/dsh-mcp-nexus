@@ -13,7 +13,9 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use uuid::Uuid;
 
 use crate::acp::{AcpError, AcpEvent, AcpIncoming, AcpSpawnConfig, AcpWorker};
-use crate::config::{ApprovalPolicy, RuntimeConfig, APPROVAL_MODE_REJECT};
+use crate::config::{
+    ApprovalPolicy, RuntimeConfig, APPROVAL_MODE_REJECT, MAX_CONCURRENCY_LIMIT, MIN_CONCURRENCY,
+};
 use crate::events::{EventBus, POOL_METRICS_EVENT_TYPE};
 use crate::metrics::{MetricsCollector, ProcessResourceCollector};
 use crate::models::{
@@ -1151,7 +1153,7 @@ impl WorkerPool {
         let mut resuming = existing.is_some();
         if existing.is_none() {
             match self.inner.storage.get_session(session_id) {
-                Ok(Some(previous)) => {
+                Ok(Some(_previous)) => {
                     resuming = true;
                 }
                 Ok(None) => {}
@@ -1229,7 +1231,7 @@ impl WorkerPool {
         turn_id: &str,
         initial_cwd: &Path,
         ticket: u64,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
         resuming: bool,
     ) -> RunTaskResult {
         let permit = match self.inner.gate.acquire(ticket, cancel_rx.clone()).await {
@@ -2010,11 +2012,11 @@ impl WorkerPool {
                             summary.active_tool = None;
                             status_or_tool_changed = true;
                         }
-                        if summary.status != WorkerStatus::AwaitingApproval || pending_count == 0 {
-                            if summary.status != WorkerStatus::Thinking {
-                                summary.status = WorkerStatus::Thinking;
-                                status_or_tool_changed = true;
-                            }
+                        if (summary.status != WorkerStatus::AwaitingApproval || pending_count == 0)
+                            && summary.status != WorkerStatus::Thinking
+                        {
+                            summary.status = WorkerStatus::Thinking;
+                            status_or_tool_changed = true;
                         }
                     } else if summary.status != WorkerStatus::AwaitingApproval
                         && summary.status != WorkerStatus::ToolRunning
@@ -3006,6 +3008,7 @@ impl WorkerPool {
             self.finish_spawn_flight(session_id);
             match spawn_result {
                 Ok(worker) => {
+                    let worker = Arc::new(worker);
                     let acp_session_id = worker.acp_session_id().to_string();
                     let entry = LiveWorkerEntry {
                         worker: worker.clone(),
