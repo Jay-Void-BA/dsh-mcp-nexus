@@ -1541,7 +1541,7 @@ async fn handle_mcp_request(
                 let (guard, cancel_rx) = CancelOnDropGuard::new();
                 let task_scope = scope.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(4);
-                let _ = tokio::spawn(async move {
+                tokio::spawn(async move {
                     let response = run_one(&pool, &single, task_scope.as_deref(), cancel_rx).await;
                     let payload =
                         serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
