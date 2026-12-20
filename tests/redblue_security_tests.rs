@@ -142,7 +142,10 @@ fn assert_not_reflected(status: StatusCode, body: &str, forbidden: &str) {
         status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
         "expected 400/422 for malicious input, got {status}: {body}"
     );
-    assert!(!body.contains(forbidden), "response reflected {forbidden}: {body}");
+    assert!(
+        !body.contains(forbidden),
+        "response reflected {forbidden}: {body}"
+    );
 }
 
 async fn assert_mcp_rejected(client: &reqwest::Client, base: &str, request: Value) {
@@ -172,15 +175,27 @@ async fn r11_loopback_host_origin_referer_sec_fetch_site_guard() {
 
     let cases = [
         ("missing Host", get_request("/api/snapshot", None)),
-        ("evil Host", get_request("/api/snapshot", Some("evil.example:3081"))),
+        (
+            "evil Host",
+            get_request("/api/snapshot", Some("evil.example:3081")),
+        ),
         (
             "evil Origin",
-            guard_request("/api/snapshot", (header::ORIGIN.as_str(), "https://evil.example")),
+            guard_request(
+                "/api/snapshot",
+                (header::ORIGIN.as_str(), "https://evil.example"),
+            ),
         ),
-        ("cross-site", guard_request("/api/snapshot", ("sec-fetch-site", "cross-site"))),
+        (
+            "cross-site",
+            guard_request("/api/snapshot", ("sec-fetch-site", "cross-site")),
+        ),
         (
             "evil Referer",
-            guard_request("/api/snapshot", (header::REFERER.as_str(), "https://evil.example/pwn")),
+            guard_request(
+                "/api/snapshot",
+                (header::REFERER.as_str(), "https://evil.example/pwn"),
+            ),
         ),
     ];
     for (label, request) in cases {
@@ -208,7 +223,11 @@ async fn r12_unified_token_protects_mcp_api_ws_while_root_static_stays_open() {
 
     let root_url = format!("{base}/");
     let root = client.get(root_url).send().await.expect("GET root");
-    assert_eq!(root.status(), StatusCode::OK, "static console must stay open");
+    assert_eq!(
+        root.status(),
+        StatusCode::OK,
+        "static console must stay open"
+    );
     assert!(!root.text().await.expect("root body").contains(token));
 
     let endpoints = [
@@ -260,7 +279,11 @@ async fn r12_unified_token_protects_mcp_api_ws_while_root_static_stays_open() {
         .send()
         .await
         .expect("query token snapshot");
-    assert_eq!(query_api.status(), StatusCode::OK, "percent-decoded query token");
+    assert_eq!(
+        query_api.status(),
+        StatusCode::OK,
+        "percent-decoded query token"
+    );
     let ws_base = base.replacen("http://", "ws://", 1);
     let ws_url = format!("{ws_base}/ws/events?token={encoded}");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
@@ -339,13 +362,11 @@ async fn r15_jsonrpc_batch_limit_and_body_size_limit() {
         .expect("POST oversized batch");
     let status = resp.status();
     let body = resp.text().await.expect("batch body");
-    let code = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|value| {
-            value["error"]["code"]
-                .as_i64()
-                .or_else(|| value[0]["error"]["code"].as_i64())
-        });
+    let code = serde_json::from_str::<Value>(&body).ok().and_then(|value| {
+        value["error"]["code"]
+            .as_i64()
+            .or_else(|| value[0]["error"]["code"].as_i64())
+    });
     assert_eq!(status, StatusCode::OK);
     assert_eq!(code, Some(-32600), "oversized batch body: {body}");
 
@@ -361,7 +382,11 @@ async fn r15_jsonrpc_batch_limit_and_body_size_limit() {
         .send()
         .await
         .expect("POST oversized body");
-    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE, "413 expected");
+    assert_eq!(
+        too_large.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "413 expected"
+    );
     pool.shutdown_all().await;
     server.abort();
 }

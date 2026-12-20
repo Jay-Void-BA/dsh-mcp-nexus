@@ -830,9 +830,7 @@ fn tool_info(pool: &WorkerPool, session_id: &str) -> Value {
     let Some(summary) = pool.session_snapshot(&session_id) else {
         return tool_error(
             TOOL_DSH_INFO,
-            &crate::security::redact_sensitive_text(&format!(
-                "session not found: {session_id}"
-            )),
+            &crate::security::redact_sensitive_text(&format!("session not found: {session_id}")),
         );
     };
     let exported = pool.exports().get(&session_id);
@@ -1049,10 +1047,10 @@ async fn execute_tool_call(
                         .map(|item| {
                             let mut task = serde_json::from_value::<RunTaskRequest>(item.clone())
                                 .map_err(|err| {
-                                    crate::security::redact_sensitive_text(&format!(
-                                        "invalid task: {err}"
-                                    ))
-                                })?;
+                                crate::security::redact_sensitive_text(&format!(
+                                    "invalid task: {err}"
+                                ))
+                            })?;
                             if let Some(session_id) = task.session_id.as_deref() {
                                 task.session_id = Some(validate_session_arg(session_id)?);
                             }
@@ -1518,9 +1516,11 @@ async fn handle_mcp_request(
                 return Json(vec![invalid_request_response(Value::Null)]).into_response();
             }
             let (batch_guard, batch_cancel_rx) = CancelOnDropGuard::new();
-            let responses = join_all(items.iter().map(|item| {
-                run_one(&pool, item, scope.as_deref(), batch_cancel_rx.clone())
-            }))
+            let responses = join_all(
+                items
+                    .iter()
+                    .map(|item| run_one(&pool, item, scope.as_deref(), batch_cancel_rx.clone())),
+            )
             .await;
             drop(batch_guard);
             let filtered: Vec<Value> = responses

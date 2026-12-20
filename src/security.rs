@@ -205,7 +205,9 @@ pub fn validate_safe_id<'a>(id: &'a str, field_name: &str) -> Result<&'a str, St
         return Err(format!("{field_name} must be between 1 and 128 characters"));
     }
     if id.trim() != id {
-        return Err(format!("{field_name} must not have leading or trailing whitespace"));
+        return Err(format!(
+            "{field_name} must not have leading or trailing whitespace"
+        ));
     }
     if id.contains("..") || id.bytes().any(|b| matches!(b, b'/' | b'\\' | b'\0')) {
         return Err(format!("{field_name} contains forbidden path characters"));

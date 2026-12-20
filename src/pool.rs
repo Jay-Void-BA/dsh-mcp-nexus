@@ -3809,9 +3809,9 @@ impl WorkerPool {
         {
             let mut locks = lock_unpoison(&self.inner.session_locks);
             for session_id in &removed {
-                let removable = locks.get(session_id).is_some_and(|lock| {
-                    Arc::strong_count(lock) == 1 && lock.try_lock().is_ok()
-                });
+                let removable = locks
+                    .get(session_id)
+                    .is_some_and(|lock| Arc::strong_count(lock) == 1 && lock.try_lock().is_ok());
                 if removable {
                     locks.remove(session_id);
                 }
@@ -5568,7 +5568,9 @@ mod tests {
 
     #[test]
     fn unsafe_identifiers_are_rejected_for_session_and_batch() {
-        for invalid in ["../x", ".hidden", "a..b", ".", "-bad", "a/b", "a\\b", "a\0b"] {
+        for invalid in [
+            "../x", ".hidden", "a..b", ".", "-bad", "a/b", "a\\b", "a\0b",
+        ] {
             assert!(
                 validate_safe_session_id(invalid).is_err(),
                 "session_id should reject {invalid:?}"

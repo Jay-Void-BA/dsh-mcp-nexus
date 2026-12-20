@@ -1,11 +1,6 @@
 use dsh_mcp_nexus::{
-    build_app,
-    config::RuntimeConfig,
-    events::EventBus,
-    metrics::MetricsCollector,
-    models::MAX_BATCH_TASKS,
-    pool::WorkerPool,
-    storage::Storage,
+    build_app, config::RuntimeConfig, events::EventBus, metrics::MetricsCollector,
+    models::MAX_BATCH_TASKS, pool::WorkerPool, storage::Storage,
 };
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -448,7 +443,10 @@ async fn r10_cold_session_resume_and_boot_id_consistency() {
     assert!(resume.get("result").is_some(), "resume failed: {resume}");
     let log_text = std::fs::read_to_string(&mock.log).expect("mock log");
     assert!(log_text.contains("session/resume"), "no resume attempt");
-    assert!(log_text.contains("session/new"), "no fallback to session/new");
+    assert!(
+        log_text.contains("session/new"),
+        "no fallback to session/new"
+    );
     let health_url = format!("{base}/api/health");
     let health_resp = client.get(health_url).send().await.expect("health");
     let health: Value = health_resp.json().await.expect("health json");

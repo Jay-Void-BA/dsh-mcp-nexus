@@ -1057,11 +1057,7 @@ impl AcpWorker {
                 close_params,
                 Duration::from_millis(SESSION_CLOSE_TIMEOUT_MS),
             );
-            match tokio::time::timeout(
-                Duration::from_millis(SESSION_CLOSE_TIMEOUT_MS),
-                close,
-            )
-            .await
+            match tokio::time::timeout(Duration::from_millis(SESSION_CLOSE_TIMEOUT_MS), close).await
             {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {

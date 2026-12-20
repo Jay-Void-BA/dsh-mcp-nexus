@@ -223,9 +223,7 @@ async fn probe_upstream_http(upstream_url: &str) -> (Option<u16>, Option<String>
                 "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n",
                 "Accept: application/json\r\nConnection: close\r\n\r\n"
             ),
-            target.request_path,
-            target.host_header,
-            UPSTREAM_USER_AGENT
+            target.request_path, target.host_header, UPSTREAM_USER_AGENT
         );
         stream
             .write_all(request.as_bytes())
@@ -535,9 +533,7 @@ impl ResourceRequest {
 
 fn resource_request_sender() -> Option<(u64, mpsc::Sender<ResourceRequest>)> {
     let slot = RESOURCE_REQUEST_TX.get_or_init(|| Mutex::new(None));
-    let mut slot = slot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((gen, sender)) = slot.as_ref() {
         return Some((*gen, sender.clone()));
     }
@@ -566,9 +562,7 @@ fn clear_resource_request_sender(dead_gen: u64) {
     let Some(slot) = RESOURCE_REQUEST_TX.get() else {
         return;
     };
-    let mut slot = slot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.as_ref().is_some_and(|(gen, _)| *gen == dead_gen) {
         *slot = None;
     }

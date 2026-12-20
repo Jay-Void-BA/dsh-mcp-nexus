@@ -986,10 +986,7 @@ fn prepare_event(env: &WsEnvelope) -> Result<PreparedEvent<'_>, StorageError> {
     })
 }
 
-fn insert_prepared_event(
-    conn: &Connection,
-    event: &PreparedEvent<'_>,
-) -> Result<(), StorageError> {
+fn insert_prepared_event(conn: &Connection, event: &PreparedEvent<'_>) -> Result<(), StorageError> {
     conn.execute(
         INSERT_EVENT_SQL,
         params![
@@ -1366,7 +1363,10 @@ mod tests {
                 },
             )
             .expect("read extended columns");
-        assert_eq!(row.last_thought_preview.as_deref(), Some("thinking about tests"));
+        assert_eq!(
+            row.last_thought_preview.as_deref(),
+            Some("thinking about tests")
+        );
         assert_eq!(row.stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(row.truncated_incomplete, 1);
         assert_eq!(row.continuation_rounds, 3);
@@ -1450,7 +1450,10 @@ mod tests {
         }
 
         let storage = Storage::open(&path).expect("migrate legacy db");
-        assert!(storage.wal_ok(), "disk-backed storage should cache WAL mode");
+        assert!(
+            storage.wal_ok(),
+            "disk-backed storage should cache WAL mode"
+        );
         {
             let conn = storage.lock().expect("lock storage");
             let mut stmt = conn

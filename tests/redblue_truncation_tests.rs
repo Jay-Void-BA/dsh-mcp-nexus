@@ -125,9 +125,7 @@ async fn spawn_mock_server(mode: &str) -> (TempDir, String) {
     let script = dir.path().join("mock_acp.py");
     let body = MOCK_PY.replace("__MODE__", mode);
     std::fs::write(&script, body).expect("write mock script");
-    let mut perms = std::fs::metadata(&script)
-        .expect("meta")
-        .permissions();
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).expect("chmod");
     let program = script.to_string_lossy().to_string();
@@ -177,9 +175,7 @@ async fn start_stack(
 }
 
 fn tool_json(v: &Value) -> Value {
-    let raw = v["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("{}");
+    let raw = v["result"]["content"][0]["text"].as_str().unwrap_or("{}");
     serde_json::from_str(raw).unwrap_or_else(|_| json!({ "raw": raw }))
 }
 
@@ -313,8 +309,7 @@ async fn r4_midstream_eof_redacts_secrets_and_idle_timeout_triggers() {
     );
 
     let (dir2, program2) = spawn_mock_server("MODE_IDLE_HANG").await;
-    let (pool2, server2, base2, client2) =
-        start_stack(&dir2, &program2, 3, 400).await;
+    let (pool2, server2, base2, client2) = start_stack(&dir2, &program2, 3, 400).await;
     let res = timeout(
         Duration::from_secs(10),
         call_tool(
