@@ -76,7 +76,7 @@ def handle(msg):
     elif method in ("session/new", "session/resume"):
         sid = str(params.get("sessionId", ""))
         record({"method": method, "sessionId": sid})
-        if method == "session/resume" and "fallback" in sid:
+        if method == "session/resume" and ("fallback" in sid or sid.startswith("s-")):
             err = {"code": -32601, "message": "not supported"}
             reply({"jsonrpc": "2.0", "id": rid, "error": err})
             return
