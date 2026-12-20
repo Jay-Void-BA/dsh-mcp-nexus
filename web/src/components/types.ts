@@ -1,6 +1,7 @@
 import type { I18nRef, TranslationKey } from "../i18n";
 import type {
   AuthState as RootAuthState,
+  BatchSummary,
   ConflictGroup as RootConflictGroup,
   ConflictSeverity as RootConflictSeverity,
   ConnectionState as RootConnectionState,
