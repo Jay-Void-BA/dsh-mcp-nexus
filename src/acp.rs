@@ -813,7 +813,7 @@ impl AcpWorker {
         tokio::select! {
             biased;
             response = &mut response_rx => {
-                return match response {
+                match response {
                     Ok(Ok(result)) => {
                         let stop_reason = extract_stop_reason(&result);
                         if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
@@ -831,37 +831,35 @@ impl AcpWorker {
                     }
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(AcpError::ProcessExited),
-                };
+                }
             }
             _ = &mut timeout_sleep => {
                 tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
-                return self
-                    .await_cancel_ack(
-                        acp_session_id,
-                        turn_id,
-                        request_id,
-                        &mut response_rx,
-                        &mut exit_rx,
-                        true,
-                    )
-                    .await;
+                self.await_cancel_ack(
+                    acp_session_id,
+                    turn_id,
+                    request_id,
+                    &mut response_rx,
+                    &mut exit_rx,
+                    true,
+                )
+                .await
             }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
-                return self
-                    .await_cancel_ack(
-                        acp_session_id,
-                        turn_id,
-                        request_id,
-                        &mut response_rx,
-                        &mut exit_rx,
-                        false,
-                    )
-                    .await;
+                self.await_cancel_ack(
+                    acp_session_id,
+                    turn_id,
+                    request_id,
+                    &mut response_rx,
+                    &mut exit_rx,
+                    false,
+                )
+                .await
             }
             _ = wait_for_exit(&mut exit_rx) => {
                 self.remove_pending(request_id);
-                return Err(AcpError::ProcessExited);
+                Err(AcpError::ProcessExited)
             }
             _ = wait_for_idle(&mut activity_rx, idle_duration), if idle_enabled => {
                 tracing::warn!(
@@ -882,7 +880,7 @@ impl AcpWorker {
                         false,
                     )
                     .await;
-                return Err(AcpError::IdleTimedOut);
+                Err(AcpError::IdleTimedOut)
             }
         }
     }
