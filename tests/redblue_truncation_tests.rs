@@ -250,7 +250,10 @@ async fn r2_thought_only_premature_end_turn_recovers_and_separates_preview() {
     assert!(text.len() < 10_000, "thought leaked into final text");
     let summary = fetch_summary(&client, &base, sid).await;
     let preview = summary["last_thought_preview"].as_str().unwrap_or("");
-    assert!(!preview.is_empty() && preview.len() < 5_000, "preview not separated/truncated");
+    assert!(
+        !preview.is_empty() && preview.len() < 5_000,
+        "preview not separated/truncated"
+    );
     pool.shutdown_all().await;
     server.abort();
 }
