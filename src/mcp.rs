@@ -331,12 +331,6 @@ impl CancelOnDropGuard {
     fn signal(&self) {
         let _ = self.tx.send_replace(true);
     }
-
-    fn clone_guard(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-        }
-    }
 }
 
 impl Drop for CancelOnDropGuard {
@@ -1396,12 +1390,11 @@ fn wants_sse(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// SSE stream that aborts the worker task and cancels the ACP prompt when the
+/// SSE stream that signals the worker task to cancel the ACP prompt when the
 /// client disconnects and the stream is dropped.
 struct SseStream {
     rx: ReceiverStream<Result<Event, Infallible>>,
-    handle: tokio::task::JoinHandle<()>,
-    _guard: CancelOnDropGuard,
+    guard: CancelOnDropGuard,
 }
 
 impl Stream for SseStream {
@@ -1414,7 +1407,7 @@ impl Stream for SseStream {
 
 impl Drop for SseStream {
     fn drop(&mut self) {
-        self.handle.abort();
+        self.guard.signal();
     }
 }
 
@@ -1546,11 +1539,9 @@ async fn handle_mcp_request(
             }
             if wants_sse(&headers) {
                 let (guard, cancel_rx) = CancelOnDropGuard::new();
-                let task_guard = guard.clone_guard();
                 let task_scope = scope.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(4);
-                let handle = tokio::spawn(async move {
-                    let _task_guard = task_guard;
+                let _ = tokio::spawn(async move {
                     let response = run_one(&pool, &single, task_scope.as_deref(), cancel_rx).await;
                     let payload =
                         serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
@@ -1559,8 +1550,7 @@ async fn handle_mcp_request(
                 });
                 let stream = SseStream {
                     rx: ReceiverStream::new(rx),
-                    handle,
-                    _guard: guard,
+                    guard,
                 };
                 let sse = Sse::new(stream).keep_alive(
                     KeepAlive::new()

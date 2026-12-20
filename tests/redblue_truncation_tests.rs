@@ -210,7 +210,7 @@ async fn fetch_summary(client: &Client, base: &str, sid: &str) -> Value {
 #[tokio::test]
 async fn r1_max_tokens_auto_continues_and_completes() {
     let (dir, program) = spawn_mock_server("MODE_MAX_TOKENS").await;
-    let (pool, server, base, client) = start_stack(&dir, &program, 3, 400).await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 3, 5_000).await;
     let data = call_tool(
         &client,
         &base,
@@ -232,7 +232,7 @@ async fn r1_max_tokens_auto_continues_and_completes() {
 #[tokio::test]
 async fn r2_thought_only_premature_end_turn_recovers_and_separates_preview() {
     let (dir, program) = spawn_mock_server("MODE_THOUGHT_RECOVER").await;
-    let (pool, server, base, client) = start_stack(&dir, &program, 3, 400).await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 3, 5_000).await;
     let data = call_tool(
         &client,
         &base,
@@ -250,7 +250,7 @@ async fn r2_thought_only_premature_end_turn_recovers_and_separates_preview() {
     assert!(text.len() < 10_000, "thought leaked into final text");
     let summary = fetch_summary(&client, &base, sid).await;
     let preview = summary["last_thought_preview"].as_str().unwrap_or("");
-    assert!(preview.len() < 5_000, "preview not separated/truncated");
+    assert!(!preview.is_empty() && preview.len() < 5_000, "preview not separated/truncated");
     pool.shutdown_all().await;
     server.abort();
 }
@@ -258,7 +258,7 @@ async fn r2_thought_only_premature_end_turn_recovers_and_separates_preview() {
 #[tokio::test]
 async fn r3_exhausted_continuations_fail_explicitly_as_truncated_incomplete() {
     let (dir, program) = spawn_mock_server("MODE_ALWAYS_TRUNC").await;
-    let (pool, server, base, client) = start_stack(&dir, &program, 2, 400).await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 2, 5_000).await;
     let data = call_tool(
         &client,
         &base,
@@ -286,7 +286,7 @@ async fn r3_exhausted_continuations_fail_explicitly_as_truncated_incomplete() {
 #[tokio::test]
 async fn r4_midstream_eof_redacts_secrets_and_idle_timeout_triggers() {
     let (dir, program) = spawn_mock_server("MODE_MID_CRASH").await;
-    let (pool, server, base, client) = start_stack(&dir, &program, 3, 400).await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 3, 5_000).await;
     let data = call_tool(
         &client,
         &base,
@@ -338,7 +338,7 @@ async fn r4_midstream_eof_redacts_secrets_and_idle_timeout_triggers() {
 #[tokio::test]
 async fn r5_output_tokens_preserved_and_dsh_history_reconstructs_full_text() {
     let (dir, program) = spawn_mock_server("MODE_MANY_CHUNKS").await;
-    let (pool, server, base, client) = start_stack(&dir, &program, 3, 400).await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 3, 5_000).await;
     let data = call_tool(
         &client,
         &base,

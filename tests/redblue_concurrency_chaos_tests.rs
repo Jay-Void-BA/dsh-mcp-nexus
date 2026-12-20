@@ -11,12 +11,12 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 const MOCK_PY: &str = r#"
-import json, os, sys, threading, time
+import fcntl, json, os, sys, threading, time
 LOG = __LOG_PATH__
 PEAK = __PEAK_PATH__
+STATE = PEAK + ".state"
+LOCK = PEAK + ".lock"
 lock = threading.Lock()
-active = 0
-peak = 0
 sessions = {}
 sess_active = {}
 active_ids = {}
@@ -42,8 +42,32 @@ def reply(msg):
     with lock:
         print(json.dumps(msg), flush=True)
 
+def read_int(path):
+    try:
+        with open(path, "r") as f:
+            return int(f.read().strip() or "0")
+    except (OSError, ValueError):
+        return 0
+
+def bump_active(delta):
+    with lock:
+        with open(LOCK, "a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                active = max(0, read_int(STATE) + delta)
+                with open(STATE, "w") as f:
+                    f.write(str(active))
+                peak = read_int(PEAK)
+                if active > peak:
+                    peak = active
+                    tmp = f"{PEAK}.{os.getpid()}.tmp"
+                    with open(tmp, "w") as f:
+                        f.write(str(peak))
+                    os.replace(tmp, PEAK)
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
 def handle(msg):
-    global active, peak
     method = msg.get("method")
     rid = msg.get("id")
     params = msg.get("params") or {}
@@ -85,12 +109,6 @@ def handle(msg):
                 sess_active[sid] = sess_active.get(sid, 0) + 1
                 sessions[sid] = ev
                 active_ids[sid] = rid
-                active += 1
-                peak = max(peak, active)
-                tmp = PEAK + ".tmp"
-                with open(tmp, "w") as f:
-                    f.write(str(peak))
-                os.replace(tmp, PEAK)
                 with open(LOG, "a") as f:
                     f.write(json.dumps({
                         "method": "session/prompt",
@@ -98,17 +116,23 @@ def handle(msg):
                         "prompt": text,
                         "overlap": overlap,
                     }) + "\n")
-            deadline = time.time() + ms / 1000.0
             cancelled = False
-            while time.time() < deadline:
-                if ev.wait(0.01):
-                    cancelled = True
-                    break
-            with lock:
-                active -= 1
-                sess_active[sid] = max(0, sess_active.get(sid, 1) - 1)
-                if active_ids.get(sid) == rid:
-                    active_ids.pop(sid, None)
+            entered = False
+            try:
+                entered = True
+                bump_active(1)
+                deadline = time.time() + ms / 1000.0
+                while time.time() < deadline:
+                    if ev.wait(0.01):
+                        cancelled = True
+                        break
+            finally:
+                if entered:
+                    bump_active(-1)
+                with lock:
+                    sess_active[sid] = max(0, sess_active.get(sid, 1) - 1)
+                    if active_ids.get(sid) == rid:
+                        active_ids.pop(sid, None)
             if not cancelled:
                 update = {
                     "jsonrpc": "2.0",
@@ -142,12 +166,31 @@ def handle(msg):
     elif rid is not None:
         reply({"jsonrpc": "2.0", "id": rid, "result": {}})
 
+def run_handle(msg):
+    try:
+        handle(msg)
+    except Exception as exc:
+        print(f"mock handler error: {exc!r}", file=sys.stderr, flush=True)
+        rid = msg.get("id")
+        if rid is not None:
+            try:
+                err = {"code": -32603, "message": f"mock error: {exc}"}
+                reply({"jsonrpc": "2.0", "id": rid, "error": err})
+            except Exception as reply_exc:
+                msg = f"mock reply error: {reply_exc!r}"
+                print(msg, file=sys.stderr, flush=True)
+
 def main():
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-        threading.Thread(target=handle, args=(json.loads(line),), daemon=True).start()
+        try:
+            msg = json.loads(line)
+        except Exception as exc:
+            print(f"mock json error: {exc!r}", file=sys.stderr, flush=True)
+            continue
+        threading.Thread(target=run_handle, args=(msg,), daemon=True).start()
 
 if __name__ == "__main__":
     main()
@@ -195,6 +238,14 @@ async fn start_app(
         spawn_jitter_ms: 0,
         exports_path: Some(exports),
         ..cfg
+    };
+    let cfg = if cfg.default_timeout_ms == 2_400_000 {
+        RuntimeConfig {
+            default_timeout_ms: 30_000,
+            ..cfg
+        }
+    } else {
+        cfg
     };
     let events = EventBus::new(storage.clone(), 64);
     let metrics = MetricsCollector::new();

@@ -1214,6 +1214,8 @@ impl WorkerPool {
         let mut bridge_guard = RunSyncBridgeGuard {
             handle: bridge_handle.take(),
             runtime,
+            pool: self.clone(),
+            session_id: session_id.clone(),
             armed: true,
         };
         let result = self
@@ -4046,6 +4048,37 @@ impl WorkerPool {
             .worker_change_tx
             .send_replace(current.wrapping_add(1));
     }
+
+    fn mark_abandoned_session_cancelled(&self, session_id: &str) {
+        let Some(runtime) = self.session_runtime(session_id) else {
+            return;
+        };
+        let now = now_ms();
+        let summary = {
+            let mut guard = lock_unpoison(&runtime.summary);
+            if guard.status.is_terminal() {
+                return;
+            }
+            guard.status = WorkerStatus::Cancelled;
+            guard.cancelling = false;
+            guard.active_tool = None;
+            guard.active_turn_id = None;
+            guard.exit_reason = Some(CANCEL_REASON_CLIENT_DISCONNECTED.to_string());
+            guard.updated_at_ms = now;
+            guard.ended_at_ms = Some(now);
+            guard.duration_ms = now.saturating_sub(guard.started_at_ms).max(0);
+            guard.clone()
+        };
+        if let Err(err) = self.inner.storage.upsert_session(&summary) {
+            tracing::warn!(
+                session_id = %summary.session_id,
+                error = %err,
+                "failed to persist session summary"
+            );
+        }
+        self.emit_session_lifecycle(&summary, None);
+        self.inner.batch_notify.notify_waiters();
+    }
 }
 
 /// Aborts the cancel bridge and propagates cancellation to the underlying ACP
@@ -4053,6 +4086,8 @@ impl WorkerPool {
 struct RunSyncBridgeGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Arc<SessionRuntime>,
+    pool: WorkerPool,
+    session_id: String,
     armed: bool,
 }
 
@@ -4068,6 +4103,7 @@ impl Drop for RunSyncBridgeGuard {
         if let Some(sender) = cancel_tx {
             let _ = sender.send_replace(true);
         }
+        self.pool.mark_abandoned_session_cancelled(&self.session_id);
     }
 }
 
@@ -5477,6 +5513,32 @@ mod tests {
         assert!(completed.error_code.is_none());
         assert!(completed.error_message.is_none());
         assert!(completed.stderr_tail.is_none());
+    }
+
+    #[test]
+    fn abandoned_run_sync_bridge_marks_session_cancelled() {
+        let (pool, _dir) = test_pool();
+        let runtime = seed_runtime(&pool, "sess-abandoned", 0, 0, 0);
+        let guard = RunSyncBridgeGuard {
+            handle: None,
+            runtime,
+            pool: pool.clone(),
+            session_id: "sess-abandoned".to_string(),
+            armed: true,
+        };
+        drop(guard);
+
+        let summary = pool.session_summary("sess-abandoned").expect("summary");
+        assert_eq!(summary.status, WorkerStatus::Cancelled);
+        assert!(!summary.cancelling);
+        assert!(summary.active_tool.is_none());
+        assert!(summary.active_turn_id.is_none());
+        assert_eq!(
+            summary.exit_reason.as_deref(),
+            Some(CANCEL_REASON_CLIENT_DISCONNECTED)
+        );
+        assert!(summary.ended_at_ms.is_some());
+        assert_eq!(pool.health().active_sessions, 0);
     }
 
     #[test]

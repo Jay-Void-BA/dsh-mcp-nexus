@@ -370,20 +370,16 @@ async fn r15_jsonrpc_batch_limit_and_body_size_limit() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(code, Some(-32600), "oversized batch body: {body}");
 
-    let huge = json!({
-        "jsonrpc": "2.0",
-        "id": 5,
-        "method": "ping",
-        "params": {"pad": "x".repeat(5 * 1024 * 1024)},
-    });
-    let too_large = client
-        .post(format!("{base}/mcp/dsh"))
-        .json(&huge)
-        .send()
-        .await
-        .expect("POST oversized body");
+    let app = build_app(pool.clone());
+    let huge_request = Request::builder()
+        .method("POST")
+        .uri("/mcp/dsh")
+        .header(header::HOST, "127.0.0.1:3081")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(vec![b'a'; 5 * 1024 * 1024]))
+        .expect("build oversized body request");
     assert_eq!(
-        too_large.status(),
+        oneshot_status(&app, huge_request).await,
         StatusCode::PAYLOAD_TOO_LARGE,
         "413 expected"
     );
