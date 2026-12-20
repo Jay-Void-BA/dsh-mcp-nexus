@@ -537,7 +537,7 @@ fn resource_request_sender() -> Option<(u64, mpsc::Sender<ResourceRequest>)> {
     if let Some((gen, sender)) = slot.as_ref() {
         return Some((*gen, sender.clone()));
     }
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::channel::<ResourceRequest>();
     let spawn = std::thread::Builder::new()
         .name("dsh-resource-sampler".to_string())
         .spawn(move || {
