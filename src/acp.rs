@@ -810,81 +810,79 @@ impl AcpWorker {
             return Err(AcpError::ProcessExited);
         }
 
-        loop {
-            tokio::select! {
-                biased;
-                response = &mut response_rx => {
-                    return match response {
-                        Ok(Ok(result)) => {
-                            let stop_reason = extract_stop_reason(&result);
-                            if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
-                                tracing::info!(
-                                    session_id = %acp_session_id,
-                                    turn_id = %turn_id,
-                                    worker_pid = ?self.pid,
-                                    request_id,
-                                    stop_reason = ?stop_reason,
-                                    graceful_ack = true,
-                                    "acp prompt ended cancelled by worker"
-                                );
-                            }
-                            self.finish_prompt_result(result)
+        tokio::select! {
+            biased;
+            response = &mut response_rx => {
+                return match response {
+                    Ok(Ok(result)) => {
+                        let stop_reason = extract_stop_reason(&result);
+                        if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
+                            tracing::info!(
+                                session_id = %acp_session_id,
+                                turn_id = %turn_id,
+                                worker_pid = ?self.pid,
+                                request_id,
+                                stop_reason = ?stop_reason,
+                                graceful_ack = true,
+                                "acp prompt ended cancelled by worker"
+                            );
                         }
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(AcpError::ProcessExited),
-                    };
-                }
-                _ = &mut timeout_sleep => {
-                    tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
-                    return self
-                        .await_cancel_ack(
-                            acp_session_id,
-                            turn_id,
-                            request_id,
-                            &mut response_rx,
-                            &mut exit_rx,
-                            true,
-                        )
-                        .await;
-                }
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
-                    return self
-                        .await_cancel_ack(
-                            acp_session_id,
-                            turn_id,
-                            request_id,
-                            &mut response_rx,
-                            &mut exit_rx,
-                            false,
-                        )
-                        .await;
-                }
-                _ = wait_for_exit(&mut exit_rx) => {
-                    self.remove_pending(request_id);
-                    return Err(AcpError::ProcessExited);
-                }
-                _ = wait_for_idle(&mut activity_rx, idle_duration), if idle_enabled => {
-                    tracing::warn!(
-                        session_id = %acp_session_id,
-                        turn_id = %turn_id,
-                        worker_pid = ?self.pid,
+                        self.finish_prompt_result(result)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AcpError::ProcessExited),
+                };
+            }
+            _ = &mut timeout_sleep => {
+                tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
+                return self
+                    .await_cancel_ack(
+                        acp_session_id,
+                        turn_id,
                         request_id,
-                        idle_timeout_ms,
-                        "acp response stream idle timeout"
-                    );
-                    let _ = self
-                        .await_cancel_ack(
-                            acp_session_id,
-                            turn_id,
-                            request_id,
-                            &mut response_rx,
-                            &mut exit_rx,
-                            false,
-                        )
-                        .await;
-                    return Err(AcpError::IdleTimedOut);
-                }
+                        &mut response_rx,
+                        &mut exit_rx,
+                        true,
+                    )
+                    .await;
+            }
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
+                return self
+                    .await_cancel_ack(
+                        acp_session_id,
+                        turn_id,
+                        request_id,
+                        &mut response_rx,
+                        &mut exit_rx,
+                        false,
+                    )
+                    .await;
+            }
+            _ = wait_for_exit(&mut exit_rx) => {
+                self.remove_pending(request_id);
+                return Err(AcpError::ProcessExited);
+            }
+            _ = wait_for_idle(&mut activity_rx, idle_duration), if idle_enabled => {
+                tracing::warn!(
+                    session_id = %acp_session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?self.pid,
+                    request_id,
+                    idle_timeout_ms,
+                    "acp response stream idle timeout"
+                );
+                let _ = self
+                    .await_cancel_ack(
+                        acp_session_id,
+                        turn_id,
+                        request_id,
+                        &mut response_rx,
+                        &mut exit_rx,
+                        false,
+                    )
+                    .await;
+                return Err(AcpError::IdleTimedOut);
             }
         }
     }
@@ -1869,7 +1867,7 @@ async fn read_stdout(
         match read_stdout_line(&mut reader, &mut line, MAX_STDOUT_LINE_BYTES).await {
             Ok(BoundedLine::Eof) => break,
             Ok(BoundedLine::Line) => {
-                let _ = activity_tx.send_modify(|sequence| {
+                activity_tx.send_modify(|sequence| {
                     *sequence = sequence.wrapping_add(1);
                 });
                 let Some(trimmed) = std::str::from_utf8(&line)
@@ -1904,7 +1902,7 @@ async fn read_stdout(
                 line.clear();
             }
             Ok(BoundedLine::Oversized) => {
-                let _ = activity_tx.send_modify(|sequence| {
+                activity_tx.send_modify(|sequence| {
                     *sequence = sequence.wrapping_add(1);
                 });
                 tracing::warn!(
@@ -2465,7 +2463,7 @@ mod tests {
         let bumper = tokio::spawn(async move {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                let _ = activity_tx.send_modify(|sequence| {
+                activity_tx.send_modify(|sequence| {
                     *sequence = sequence.wrapping_add(1);
                 });
             }

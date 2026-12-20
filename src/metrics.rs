@@ -410,8 +410,9 @@ struct ResourceRequest {
 // `collect` only reads this cache and enqueues one coalesced refresh per tick;
 // the single sampler thread performs all potentially slow `/proc`/libproc IO.
 const RESOURCE_REFRESH_INTERVAL: Duration = Duration::from_millis(900);
-static RESOURCE_REQUEST_TX: OnceLock<Mutex<Option<(u64, mpsc::Sender<ResourceRequest>)>>> =
-    OnceLock::new();
+type ResourceSenderEntry = (u64, mpsc::Sender<ResourceRequest>);
+type ResourceRequestSlot = OnceLock<Mutex<Option<ResourceSenderEntry>>>;
+static RESOURCE_REQUEST_TX: ResourceRequestSlot = OnceLock::new();
 static RESOURCE_SENDER_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
