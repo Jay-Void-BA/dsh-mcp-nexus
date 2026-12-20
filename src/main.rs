@@ -76,7 +76,11 @@ fn raise_nofile_limit() {
     limit.rlim_cur = desired;
     let set_rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
     if set_rc == 0 {
-        tracing::info!(old_cur, new_cur = desired, "raised RLIMIT_NOFILE soft limit");
+        tracing::info!(
+            old_cur,
+            new_cur = desired,
+            "raised RLIMIT_NOFILE soft limit"
+        );
         return;
     }
     let fallback = if limit.rlim_max == libc::RLIM_INFINITY {

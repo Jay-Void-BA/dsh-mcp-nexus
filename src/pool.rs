@@ -4682,7 +4682,10 @@ const TRUNCATED_TOOL_JSON_CONTINUATION_PROMPT: &str =
 
 fn is_recoverable_truncated_tool_json_error(err: &AcpError) -> bool {
     match err {
-        AcpError::Rpc { code: -32603, message } => {
+        AcpError::Rpc {
+            code: -32603,
+            message,
+        } => {
             let lower = message.to_ascii_lowercase();
             let truncated_json = lower.contains("unterminated string in json")
                 || lower.contains("unexpected end of json")
