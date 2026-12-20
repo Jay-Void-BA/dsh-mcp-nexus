@@ -47,6 +47,65 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received; draining worker pool");
 }
 
+#[cfg(unix)]
+fn raise_nofile_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 65_536;
+    const FALLBACK_NOFILE: libc::rlim_t = 10_240;
+
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let get_rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if get_rc != 0 {
+        tracing::debug!("failed to query RLIMIT_NOFILE");
+        return;
+    }
+    if limit.rlim_cur >= TARGET_NOFILE {
+        return;
+    }
+    let old_cur = limit.rlim_cur;
+    let desired = if limit.rlim_max == libc::RLIM_INFINITY {
+        TARGET_NOFILE
+    } else {
+        TARGET_NOFILE.min(limit.rlim_max)
+    };
+    if desired <= old_cur {
+        return;
+    }
+    limit.rlim_cur = desired;
+    let set_rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    if set_rc == 0 {
+        tracing::info!(old_cur, new_cur = desired, "raised RLIMIT_NOFILE soft limit");
+        return;
+    }
+    let fallback = if limit.rlim_max == libc::RLIM_INFINITY {
+        FALLBACK_NOFILE
+    } else {
+        FALLBACK_NOFILE.min(limit.rlim_max)
+    };
+    if fallback > old_cur && fallback < desired {
+        limit.rlim_cur = fallback;
+        let retry_rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        if retry_rc == 0 {
+            tracing::info!(
+                old_cur,
+                new_cur = fallback,
+                "raised RLIMIT_NOFILE soft limit to fallback cap"
+            );
+            return;
+        }
+    }
+    tracing::debug!(
+        old_cur,
+        rlim_max = limit.rlim_max,
+        "unable to raise RLIMIT_NOFILE soft limit"
+    );
+}
+
+#[cfg(not(unix))]
+fn raise_nofile_limit() {}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = CliArgs::parse();
@@ -56,6 +115,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    raise_nofile_limit();
 
     let ip: IpAddr = security::validate_loopback_host(&cli.host).map_err(|err| {
         tracing::error!(host = %cli.host, error = %err, "invalid loopback bind host");

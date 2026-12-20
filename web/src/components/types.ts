@@ -511,6 +511,10 @@ export interface HistoryReplayProps {
   density?: Density;
   loading?: boolean;
   eventsLoading?: boolean;
+  hasMoreEvents?: boolean;
+  loadingOlderEvents?: boolean;
+  onLoadOlderEvents?: () => void | Promise<void>;
+  maxContinuationRounds?: number;
   onSelectSession: (sessionId: string) => void;
   onQueryChange?: (filters: HistoryFilters) => void;
   className?: string;
@@ -522,6 +526,10 @@ export interface SessionDetailStreamProps {
   pendingApproval?: ApprovalRequest | null;
   density?: Density;
   readOnly?: boolean;
+  hasMoreEvents?: boolean;
+  loadingOlderEvents?: boolean;
+  onLoadOlderEvents?: () => void | Promise<void>;
+  maxContinuationRounds?: number;
   onCancelSession?: (sessionId: string) => void | Promise<void>;
   batchSessions?: readonly WorkerSession[];
   onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;

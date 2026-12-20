@@ -12,14 +12,22 @@ import {
   setStoredAuthToken,
 } from "../api";
 import { ConsoleStore } from "../store";
-import { applyUpdateToSession, detectRestart } from "../storeLogic";
+import {
+  applyUpdateToSession,
+  detectRestart,
+  mergeLifecycleSession,
+} from "../storeLogic";
 import {
   buildErrorDiagnosis,
   buildSessionBadges,
   selectSessionPreviews,
 } from "../components/streamModel";
-import { sessionErrorSummary } from "../components/treeModel";
-import type { SessionSummary, SessionUpdatePayload } from "../types";
+import { sessionDiagnostics, sessionErrorSummary } from "../components/treeModel";
+import type {
+  SessionLifecyclePayload,
+  SessionSummary,
+  SessionUpdatePayload,
+} from "../types";
 
 const XSS_SCRIPT = "<script>alert(1)</script>";
 const XSS_IMAGE = "<img src=x onerror=alert(1)>";
@@ -328,7 +336,7 @@ describe("R18 restart detection, thought/message isolation, and truncation diagn
 
     expect(afterThought.last_thought_preview).toBe("private reasoning");
     expect(afterThought.last_summary).toBe("visible answer");
-    expect(afterThought.thought_chars).toBe(base.thought_chars);
+    expect(afterThought.thought_chars).toBe(12 + "private reasoning".length);
     expect(afterThought.message_chars).toBe(base.message_chars);
     expect(afterThought.updated_at_ms).toBe(2000);
 
@@ -343,8 +351,8 @@ describe("R18 restart detection, thought/message isolation, and truncation diagn
 
     expect(afterMessage.last_summary).toBe("visible answer final answer");
     expect(afterMessage.last_thought_preview).toBe("private reasoning");
-    expect(afterMessage.thought_chars).toBe(base.thought_chars);
-    expect(afterMessage.message_chars).toBe(base.message_chars);
+    expect(afterMessage.thought_chars).toBe(12 + "private reasoning".length);
+    expect(afterMessage.message_chars).toBe(14 + " final answer".length);
     expect(afterMessage.updated_at_ms).toBe(3000);
   });
 
@@ -408,5 +416,103 @@ describe("R18 restart detection, thought/message isolation, and truncation diagn
       unknownMessage: "Unknown error",
     });
     expect(diagnosis.showBanner).toBe(false);
+  });
+
+  it("clears ended_at_ms on resume and adopts lifecycle summary fields", () => {
+    const finished = makeSession({
+      status: "completed",
+      ended_at_ms: 9000,
+      prompt_preview: "old prompt",
+      last_summary: "old answer",
+      tool_call_count: 5,
+    });
+    const resumedPayload: SessionLifecyclePayload = {
+      session_id: "sess-1",
+      batch_id: null,
+      label: null,
+      status: "thinking",
+      mode: "sync",
+      cwd: "/workspace",
+      workspace_key: "/workspace",
+      worktree_path: null,
+      worktree_branch: null,
+      provider: "deepseek",
+      model: "deepseek-chat",
+      queue_rank: null,
+      active_turn_id: "turn-2",
+      active_tool: null,
+      exit_reason: null,
+      cancelling: false,
+      pending_approval_count: 0,
+      duration_ms: 50,
+      started_at_ms: 10000,
+      ended_at_ms: null,
+      prompt_preview: "new prompt",
+      last_summary: "fresh answer",
+      tool_call_count: 2,
+      pid: 42,
+    };
+
+    const merged = mergeLifecycleSession(resumedPayload, 10050, finished);
+    expect(merged.ended_at_ms).toBeNull();
+    expect(merged.started_at_ms).toBe(10000);
+    expect(merged.prompt_preview).toBe("new prompt");
+    expect(merged.last_summary).toBe("fresh answer");
+    expect(merged.tool_call_count).toBe(2);
+  });
+
+  it("transitions tool-running back to thinking on thought and message chunks", () => {
+    const running = makeSession({
+      status: "tool-running",
+      active_tool: "bash",
+      thought_chars: 0,
+      message_chars: 0,
+    });
+    const afterThought = applyUpdateToSession(
+      running,
+      {
+        kind: "agent_thought_chunk",
+        turn_id: "turn-1",
+        block_id: null,
+        delta: "thinking",
+        content: "thinking",
+      },
+      2000,
+    );
+    expect(afterThought.status).toBe("thinking");
+    expect(afterThought.active_tool).toBeNull();
+    expect(afterThought.thought_chars).toBe(8);
+
+    const afterDone = applyUpdateToSession(
+      running,
+      {
+        kind: "tool_call_update",
+        turn_id: "turn-1",
+        tool_call_id: "call-1",
+        tool_name: "bash",
+        tool_status: "success",
+        args: null,
+        result: "ok",
+      },
+      2100,
+    );
+    expect(afterDone.active_tool).toBeNull();
+  });
+
+  it("respects custom maxContinuationRounds in badges and tree diagnostics", () => {
+    const session = makeSession({
+      status: "error",
+      truncated_incomplete: true,
+      continuation_rounds: 2,
+      auto_continue_active: false,
+    });
+
+    const badges = buildSessionBadges(session, 3);
+    expect(badges.maxContinuationRounds).toBe(3);
+    expect(badges.continuationExhausted).toBe(false);
+
+    const diag = sessionDiagnostics(session, 3);
+    expect(diag.autoContinueMax).toBe(3);
+    expect(diag.autoContinueRound).toBe(2);
   });
 });

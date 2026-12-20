@@ -63,6 +63,8 @@ const selectAuthRequired = (state: ConsoleState) => state.authRequired;
 const selectPendingApprovals = (state: ConsoleState) => state.pendingApprovals;
 const selectSelectedSessionId = (state: ConsoleState) => state.selectedSessionId;
 const selectEventsLoading = (state: ConsoleState) => state.eventsLoading;
+const selectEventsHasMore = (state: ConsoleState) => state.eventsHasMore;
+const selectLoadingOlder = (state: ConsoleState) => state.loadingOlder;
 const selectDensity = (state: ConsoleState) => state.density;
 const selectFocusMode = (state: ConsoleState) => state.focusMode;
 const selectCancelConfirm = (state: ConsoleState) => state.cancelConfirm;
@@ -105,6 +107,8 @@ export default function App() {
   const conflicts = useConsoleSelector(selectConflicts);
   const selectedSessionId = useConsoleSelector(selectSelectedSessionId);
   const eventsLoading = useConsoleSelector(selectEventsLoading);
+  const eventsHasMore = useConsoleSelector(selectEventsHasMore);
+  const loadingOlder = useConsoleSelector(selectLoadingOlder);
   const filter = useConsoleSelector(selectFilter);
   const density = useConsoleSelector(selectDensity);
   const focusMode = useConsoleSelector(selectFocusMode);
@@ -276,6 +280,11 @@ export default function App() {
   const handleRefreshSnapshot = useCallback(() => {
     void actions.refreshSnapshot();
   }, [actions]);
+
+  const handleLoadOlderEvents = useCallback(() => {
+    if (!selectedSessionId) return;
+    void actions.loadOlderEvents(selectedSessionId);
+  }, [actions, selectedSessionId]);
 
   const handleOpenApprovals = useCallback(
     (requestId?: string) => {
@@ -678,6 +687,10 @@ export default function App() {
             density={density}
             loading={connection === "hydrating"}
             eventsLoading={selectedSessionId ? eventsLoading[selectedSessionId] ?? false : false}
+            hasMoreEvents={selectedSessionId ? eventsHasMore[selectedSessionId] ?? false : false}
+            loadingOlderEvents={selectedSessionId ? loadingOlder[selectedSessionId] ?? false : false}
+            onLoadOlderEvents={handleLoadOlderEvents}
+            maxContinuationRounds={config?.max_continuation_rounds}
             onSelectSession={actions.selectSession}
             className="dsn-app__history"
           />
@@ -793,6 +806,10 @@ export default function App() {
                 events={streamEvents}
                 pendingApproval={pendingApproval}
                 density={density}
+                hasMoreEvents={selectedSessionId ? eventsHasMore[selectedSessionId] ?? false : false}
+                loadingOlderEvents={selectedSessionId ? loadingOlder[selectedSessionId] ?? false : false}
+                onLoadOlderEvents={handleLoadOlderEvents}
+                maxContinuationRounds={config?.max_continuation_rounds}
                 batchSessions={batchSessions}
                 onCancelSession={handleCancelSession}
                 onCancelBatch={runBatchCancel}

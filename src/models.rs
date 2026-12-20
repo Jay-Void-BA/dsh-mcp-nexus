@@ -58,6 +58,8 @@ pub enum SessionMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub session_id: String,
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
     pub batch_id: Option<String>,
     pub label: Option<String>,
     pub status: WorkerStatus,

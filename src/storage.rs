@@ -20,6 +20,7 @@ const MS_PER_DAY: i64 = 86_400_000;
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    acp_session_id TEXT,
     batch_id TEXT,
     label TEXT,
     status TEXT NOT NULL,
@@ -99,6 +100,7 @@ const SESSION_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("thought_chars", "INTEGER NOT NULL DEFAULT 0"),
     ("message_chars", "INTEGER NOT NULL DEFAULT 0"),
     ("auth_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("acp_session_id", "TEXT"),
 ];
 
 const UPSERT_SESSION_SQL: &str = "
@@ -109,12 +111,14 @@ INSERT INTO sessions (
     last_thought_preview, stop_reason, truncated_incomplete, continuation_rounds,
     auto_continue_rounds, auto_continue_active, thought_chars, message_chars,
     auth_enabled, tool_call_count, context_tokens, context_limit, output_tokens,
-    exit_reason, summary_json
+    exit_reason, summary_json, acp_session_id
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
+    ?33
 )
 ON CONFLICT(session_id) DO UPDATE SET
+    acp_session_id = excluded.acp_session_id,
     batch_id = excluded.batch_id,
     label = excluded.label,
     status = excluded.status,
@@ -335,6 +339,7 @@ impl Storage {
                 u64_to_i64(summary.output_tokens),
                 summary.exit_reason,
                 summary_json,
+                summary.acp_session_id,
             ],
         )?;
         Ok(())
@@ -580,6 +585,9 @@ impl Storage {
         ));
         params_vec.push(SqlValue::Integer(usize_to_i64(limit.saturating_add(1))));
 
+        if query.q.as_deref().is_some_and(|raw| !raw.trim().is_empty()) {
+            self.wait_for_event_flush();
+        }
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
@@ -819,8 +827,9 @@ fn backfill_session_columns(conn: &Connection) -> Result<(), StorageError> {
         "UPDATE sessions SET last_thought_preview = ?1, stop_reason = ?2,
              truncated_incomplete = ?3, continuation_rounds = ?4,
              auto_continue_rounds = ?5, auto_continue_active = ?6,
-             thought_chars = ?7, message_chars = ?8, auth_enabled = ?9
-         WHERE session_id = ?10",
+             thought_chars = ?7, message_chars = ?8, auth_enabled = ?9,
+             acp_session_id = ?10
+         WHERE session_id = ?11",
     )?;
     for (session_id, summary_json) in rows {
         let Ok(summary) = serde_json::from_str::<SessionSummary>(&summary_json) else {
@@ -836,6 +845,7 @@ fn backfill_session_columns(conn: &Connection) -> Result<(), StorageError> {
             u64_to_i64(summary.thought_chars),
             u64_to_i64(summary.message_chars),
             bool_to_i64(summary.auth_enabled),
+            summary.acp_session_id,
             session_id,
         ])?;
     }
@@ -1194,6 +1204,7 @@ mod tests {
     fn sample_summary(session_id: &str, status: WorkerStatus) -> SessionSummary {
         SessionSummary {
             session_id: session_id.to_string(),
+            acp_session_id: None,
             batch_id: None,
             label: None,
             status,

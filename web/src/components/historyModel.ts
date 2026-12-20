@@ -289,13 +289,18 @@ export function stopReasonLabel(
 export function summarizeDiagnostics(
   source: DiagnosticSource,
   t: TranslateFn,
+  maxContinuationRounds: number = AUTO_CONTINUE_MAX_ROUNDS,
 ): DiagnosticSummary {
+  const effectiveMax =
+    Number.isFinite(maxContinuationRounds) && maxContinuationRounds > 0
+      ? Math.floor(maxContinuationRounds)
+      : AUTO_CONTINUE_MAX_ROUNDS;
   const stopReason = source.stop_reason ?? null;
   const stopLabel = stopReasonLabel(stopReason, t);
   const truncatedIncomplete = source.truncated_incomplete === true;
   const continuationRounds = continuationRoundsOf(source);
   const continuationExhausted =
-    truncatedIncomplete && continuationRounds >= AUTO_CONTINUE_MAX_ROUNDS;
+    truncatedIncomplete && continuationRounds >= effectiveMax;
   const errorMessage = source.error_message?.trim() || null;
   const errorCode = source.error_code?.trim() || null;
   const stderrTail = source.stderr_tail ?? "";
@@ -313,10 +318,10 @@ export function summarizeDiagnostics(
     continuationLabel:
       continuationRounds > 0
         ? continuationExhausted
-          ? t("session.autoContinueExhausted", { max: AUTO_CONTINUE_MAX_ROUNDS })
+          ? t("session.autoContinueExhausted", { max: effectiveMax })
           : t("session.autoContinuing", {
               round: continuationRounds,
-              max: AUTO_CONTINUE_MAX_ROUNDS,
+              max: effectiveMax,
             })
         : null,
     continuationExhausted,

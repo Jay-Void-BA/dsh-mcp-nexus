@@ -546,6 +546,7 @@ interface SessionRowProps {
   pathTone: string;
   conflict: "shared" | "write_risk" | null;
   nowMs: number;
+  maxContinuationRounds: number;
   onSelect: (sessionId: string) => void;
   onToggleSelected: (sessionId: string) => void;
   onStatusFilter?: (status: WorkerStatus | "all") => void;
@@ -565,6 +566,7 @@ const SessionRow = memo(function SessionRow({
   pathTone,
   conflict,
   nowMs,
+  maxContinuationRounds,
   onSelect,
   onToggleSelected,
   onStatusFilter,
@@ -593,7 +595,7 @@ const SessionRow = memo(function SessionRow({
   const duration = terminalStatus(session.status)
     ? session.duration_ms
     : Math.max(session.duration_ms, elapsed);
-  const diagnostics = sessionDiagnostics(session);
+  const diagnostics = sessionDiagnostics(session, maxContinuationRounds);
   const activity = resolveSessionActivity(session, diagnostics);
   const activityText = activity.kind === "error"
     ? t("tree.errorSummary", { message: activity.text })
@@ -622,14 +624,14 @@ const SessionRow = memo(function SessionRow({
     ? (`session.stopReason.${session.stop_reason}` as TranslationKey)
     : null;
   const stopReasonLabel = stopReasonKey ? t(stopReasonKey) : null;
-  const truncatedTitle = diagnostics.autoContinueRound >= AUTO_CONTINUE_MAX_ROUNDS
-    ? t("session.autoContinueExhausted", { max: AUTO_CONTINUE_MAX_ROUNDS })
+  const truncatedTitle = diagnostics.autoContinueRound >= diagnostics.autoContinueMax
+    ? t("session.autoContinueExhausted", { max: diagnostics.autoContinueMax })
     : t("session.truncated_incompleteHint", {
         reason: stopReasonLabel ?? t("errorBanner.codeUnknown"),
       });
   const autoContinueTitle = t("session.autoContinuingAria", {
     round: diagnostics.autoContinueRound,
-    max: AUTO_CONTINUE_MAX_ROUNDS,
+    max: diagnostics.autoContinueMax,
   });
   return (
     <div
@@ -745,7 +747,7 @@ const SessionRow = memo(function SessionRow({
             >
               {t("session.autoContinuing", {
                 round: diagnostics.autoContinueRound,
-                max: AUTO_CONTINUE_MAX_ROUNDS,
+                max: diagnostics.autoContinueMax,
               })}
             </span>
           ) : null}
@@ -880,6 +882,9 @@ export function TopologySwimlanes({
   );
   const storeSelectedSessionId = useConsoleSelector(
     (state) => state.selectedSessionId,
+  );
+  const maxContinuationRounds = useConsoleSelector(
+    (state) => state.config?.max_continuation_rounds ?? AUTO_CONTINUE_MAX_ROUNDS,
   );
 
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -1041,12 +1046,10 @@ export function TopologySwimlanes({
   const selectedRowHeight = selectedRow?.height ?? laneHeight;
 
   const isOnSelectedPath = (row: TreeRow): boolean => {
-    if (selectedOffset === null || row.offset >= selectedOffset) return false;
+    if (selectedOffset === null || row.offset > selectedOffset) return false;
     if (row.kind === "batch") {
       return selectedBatchId !== null && row.group.batchId === selectedBatchId;
     }
-    // Only the selected leaf and its parent batch form the active path. Every
-    // unrelated batch/sync leaf above the selection must keep the neutral line.
     return row.session.session_id === activeSelectedId;
   };
 
@@ -1446,6 +1449,7 @@ export function TopologySwimlanes({
                   conflictBySession.get(session.session_id) ??
                   null}
                 nowMs={terminalStatus(session.status) ? 0 : nowMs}
+                maxContinuationRounds={maxContinuationRounds}
                 onSelect={onSelectSession}
                 onToggleSelected={toggleSelected}
                 onStatusFilter={onFilterStatus ? applyStatusFilter : undefined}

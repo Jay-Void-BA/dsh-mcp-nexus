@@ -1233,9 +1233,6 @@ async fn execute_tool_call(
                 changed = wait_cancel_rx.changed() => {
                     let _ = changed;
                     if *wait_cancel_rx.borrow() {
-                        for session_id in &session_ids {
-                            let _ = pool.cancel_session(session_id, Some("client disconnected"));
-                        }
                         tool_error(name, "request cancelled: client disconnected")
                     } else {
                         tool_error(name, "wait interrupted before completion")
@@ -1534,7 +1531,7 @@ async fn handle_mcp_request(
         }
         single => {
             let is_notification = !has_id(&single);
-            if is_notification && !wants_sse(&headers) {
+            if is_notification {
                 return StatusCode::ACCEPTED.into_response();
             }
             if wants_sse(&headers) {

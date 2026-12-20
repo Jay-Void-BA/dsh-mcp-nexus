@@ -292,6 +292,8 @@ export const zhCN: Record<TranslationKey, string> = {
   "stream.contextUnavailable": "上下文窗口不可用",
   "stream.sessionStatus": "会话 {status}",
   "stream.emptySession": "此会话尚未捕获任何事件。",
+  "stream.loadOlder": "加载更早事件",
+  "stream.loadingOlder": "正在加载更早事件…",
   "stream.selectLane": "选择 Worker 分支以查看其实时流。",
   "stream.batchDialogTitle": "取消批次 {batch}？",
   "stream.batchDialogSubtitle":

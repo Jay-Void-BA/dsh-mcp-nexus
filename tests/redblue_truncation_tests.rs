@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, time::timeout};
 
 const MOCK_PY: &str = r#"#!/usr/bin/env python3
-import json, select, sys, time
+import json, os, select, sys, time
 MODE = "__MODE__"
 sid = "mock-session-1"
 turn = 0
@@ -54,10 +54,17 @@ for line in sys.stdin:
     if m == "initialize":
         result(i, {"protocolVersion": 1, "agentCapabilities": {}})
     elif m == "session/new":
-        sid = msg.get("params", {}).get("sessionId", sid)
+        if MODE == "MODE_COLD_RESUME":
+            sid = "uuid-dsh-real-1234"
+        else:
+            sid = msg.get("params", {}).get("sessionId", sid)
         result(i, {"sessionId": sid})
     elif m == "session/resume":
         sid = msg.get("params", {}).get("sessionId", sid)
+        if MODE == "MODE_COLD_RESUME":
+            log_path = os.path.join(os.path.dirname(__file__), "resume_log.txt")
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{sid}\n")
         result(i, {"sessionId": sid})
     elif m == "session/close":
         if i is not None:
@@ -113,6 +120,79 @@ for line in sys.stdin:
                 chunk("agent_message_chunk", f"seg-{n};")
             usage(321)
             usage(0)
+            result(i, {"stopReason": "end_turn"})
+        elif MODE == "MODE_MULTI_STEP_THOUGHT":
+            if turn == 1:
+                update({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-ms-1",
+                    "toolName": "bash",
+                    "status": "in_progress",
+                    "rawInput": {"command": "echo check"},
+                })
+                update({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-ms-1",
+                    "toolName": "bash",
+                    "status": "completed",
+                    "result": "ok",
+                })
+                chunk("agent_thought_chunk", "T" * 20000)
+                result(i, {"stopReason": "end_turn"})
+            else:
+                chunk("agent_message_chunk", "MULTI_STEP_OK")
+                result(i, {"stopReason": "end_turn"})
+        elif MODE == "MODE_PRE_TOOL_NARRATION_THOUGHT":
+            if turn == 1:
+                chunk("agent_message_chunk", "Checking files...")
+                update({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-pt-1",
+                    "toolName": "bash",
+                    "status": "in_progress",
+                    "rawInput": {"command": "ls"},
+                })
+                update({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-pt-1",
+                    "toolName": "bash",
+                    "status": "completed",
+                    "result": "done",
+                })
+                chunk("agent_thought_chunk", "T" * 10000)
+                result(i, {"stopReason": "end_turn"})
+            else:
+                chunk("agent_message_chunk", "FINAL_REPORT_OK")
+                result(i, {"stopReason": "end_turn"})
+        elif MODE == "MODE_TRUNC_TOOL_JSON":
+            if turn == 1:
+                update({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-json-1",
+                    "toolName": "bash",
+                    "status": "in_progress",
+                    "rawInput": {"command": "echo hi"},
+                })
+                send({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "error": {
+                        "code": -32603,
+                        "message": (
+                            'Internal error: turn failed: Tool call "bash": '
+                            "Unterminated string in JSON at position 3141"
+                        ),
+                    },
+                })
+            else:
+                chunk("agent_message_chunk", "CHUNKED_OK")
+                result(i, {"stopReason": "end_turn"})
+        elif MODE == "MODE_COLD_RESUME":
+            chunk("agent_message_chunk", f"COLD_TURN_{turn}")
+            result(i, {"stopReason": "end_turn"})
+        elif MODE == "MODE_SLOW_FINISH":
+            time.sleep(0.8)
+            chunk("agent_message_chunk", "BG_DONE")
             result(i, {"stopReason": "end_turn"})
         else:
             result(i, {"stopReason": "end_turn"})
@@ -370,6 +450,195 @@ async fn r5_output_tokens_preserved_and_dsh_history_reconstructs_full_text() {
         .to_string();
     assert!(blob.contains("seg-0;"), "history missing start");
     assert!(blob.contains("seg-259;"), "history missing tail");
+    pool.shutdown_all().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn r17_multi_step_tool_turn_thought_only_recovers() {
+    let (dir, program) = spawn_mock_server("MODE_MULTI_STEP_THOUGHT").await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 2, 5_000).await;
+    let data = call_tool(
+        &client,
+        &base,
+        "dsh_run",
+        json!({
+            "prompt": "analyze",
+            "cwd": dir.path().to_string_lossy(),
+            "session_id": "sess-r17"
+        }),
+    )
+    .await;
+    assert_eq!(data["status"], json!("completed"), "data: {data}");
+    let text = data["output"].as_str().unwrap_or("");
+    assert!(text.contains("MULTI_STEP_OK"), "text: {text}");
+    let summary = fetch_summary(&client, &base, "sess-r17").await;
+    assert_eq!(summary["continuation_rounds"], json!(1));
+    let last_summary = summary["last_summary"].as_str().unwrap_or("");
+    assert!(
+        !last_summary.contains("Running tool:"),
+        "last_summary corrupted: {last_summary}"
+    );
+    pool.shutdown_all().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn r18_pre_tool_narration_then_post_tool_thought_truncation_recovers() {
+    let (dir, program) = spawn_mock_server("MODE_PRE_TOOL_NARRATION_THOUGHT").await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 2, 5_000).await;
+    let data = call_tool(
+        &client,
+        &base,
+        "dsh_run",
+        json!({
+            "prompt": "check",
+            "cwd": dir.path().to_string_lossy(),
+            "session_id": "sess-r18"
+        }),
+    )
+    .await;
+    assert_eq!(data["status"], json!("completed"), "data: {data}");
+    let text = data["output"].as_str().unwrap_or("");
+    assert!(text.contains("FINAL_REPORT_OK"), "text: {text}");
+    let summary = fetch_summary(&client, &base, "sess-r18").await;
+    assert_eq!(summary["continuation_rounds"], json!(1));
+    pool.shutdown_all().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn r19_truncated_tool_json_rpc_32603_recovers() {
+    let (dir, program) = spawn_mock_server("MODE_TRUNC_TOOL_JSON").await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 2, 5_000).await;
+    let data = call_tool(
+        &client,
+        &base,
+        "dsh_run",
+        json!({
+            "prompt": "edit large file",
+            "cwd": dir.path().to_string_lossy(),
+            "session_id": "sess-r19"
+        }),
+    )
+    .await;
+    assert_eq!(data["status"], json!("completed"), "data: {data}");
+    let text = data["output"].as_str().unwrap_or("");
+    assert!(text.contains("CHUNKED_OK"), "text: {text}");
+    let summary = fetch_summary(&client, &base, "sess-r19").await;
+    assert_eq!(summary["continuation_rounds"], json!(1));
+    pool.shutdown_all().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn r20_cold_resume_preserves_persisted_acp_session_id() {
+    let (dir, program) = spawn_mock_server("MODE_COLD_RESUME").await;
+    let (pool1, server1, base1, client1) = start_stack(&dir, &program, 2, 5_000).await;
+    let turn1 = call_tool(
+        &client1,
+        &base1,
+        "dsh_run",
+        json!({
+            "prompt": "first",
+            "cwd": dir.path().to_string_lossy(),
+            "session_id": "dsh_cold_test"
+        }),
+    )
+    .await;
+    assert_eq!(turn1["status"], json!("completed"), "turn1: {turn1}");
+    pool1.shutdown_all().await;
+    server1.abort();
+
+    let (pool2, server2, base2, client2) = start_stack(&dir, &program, 2, 5_000).await;
+    let turn2 = call_tool(
+        &client2,
+        &base2,
+        "dsh_run",
+        json!({
+            "prompt": "second",
+            "cwd": dir.path().to_string_lossy(),
+            "session_id": "dsh_cold_test"
+        }),
+    )
+    .await;
+    assert_eq!(turn2["status"], json!("completed"), "turn2: {turn2}");
+    let log_path = dir.path().join("resume_log.txt");
+    let resume_log = std::fs::read_to_string(&log_path).expect("resume log exists");
+    assert!(
+        resume_log.contains("uuid-dsh-real-1234"),
+        "expected persisted ACP UUID, got: {resume_log}"
+    );
+    assert!(
+        !resume_log.contains("dsh_cold_test"),
+        "must not send external session id to resume: {resume_log}"
+    );
+    pool2.shutdown_all().await;
+    server2.abort();
+}
+
+#[tokio::test]
+async fn r21_notification_with_sse_accept_returns_202() {
+    let (dir, program) = spawn_mock_server("MODE_DEFAULT").await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 2, 5_000).await;
+    let resp = client
+        .post(format!("{base}/mcp/dsh"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .send()
+        .await
+        .expect("POST notification with SSE accept");
+    assert_eq!(resp.status().as_u16(), 202);
+    assert!(resp.text().await.unwrap_or_default().is_empty());
+    pool.shutdown_all().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn r22_wait_any_disconnect_does_not_cancel_background_session() {
+    let (dir, program) = spawn_mock_server("MODE_SLOW_FINISH").await;
+    let (pool, server, base, client) = start_stack(&dir, &program, 2, 5_000).await;
+    let spawned = call_tool(
+        &client,
+        &base,
+        "dsh_spawn_batch",
+        json!({
+            "tasks": [{
+                "prompt": "slow background task",
+                "cwd": dir.path().to_string_lossy()
+            }]
+        }),
+    )
+    .await;
+    let sid = spawned["session_ids"][0]
+        .as_str()
+        .expect("spawned session_id")
+        .to_string();
+    let _ = timeout(
+        Duration::from_millis(150),
+        call_tool(
+            &client,
+            &base,
+            "dsh_wait_any",
+            json!({ "session_ids": [sid], "timeout_ms": 10_000 }),
+        ),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut final_status = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let polled = call_tool(&client, &base, "dsh_poll", json!({ "session_ids": [sid] })).await;
+        if let Some(status) = polled["sessions"][0]["status"].as_str() {
+            final_status = status.to_string();
+            if matches!(status, "completed" | "error" | "cancelled") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_status, "completed", "session must finish cleanly");
     pool.shutdown_all().await;
     server.abort();
 }

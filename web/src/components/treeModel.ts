@@ -166,7 +166,14 @@ export interface SessionDiagnostics {
   activeTool: string | null;
 }
 
-export function sessionDiagnostics(session: WorkerSession): SessionDiagnostics {
+export function sessionDiagnostics(
+  session: WorkerSession,
+  maxContinuationRounds: number = AUTO_CONTINUE_MAX_ROUNDS,
+): SessionDiagnostics {
+  const autoContinueMax =
+    Number.isFinite(maxContinuationRounds) && maxContinuationRounds > 0
+      ? Math.floor(maxContinuationRounds)
+      : AUTO_CONTINUE_MAX_ROUNDS;
   const rawThought = session.last_thought_preview || session.thought_preview || "";
   const rawSummary = sessionSummaryText(session).trim();
   const thoughtPreview = typeof rawThought === "string" ? rawThought.trim() : "";
@@ -176,7 +183,7 @@ export function sessionDiagnostics(session: WorkerSession): SessionDiagnostics {
     : 0;
   const autoContinueActive = session.auto_continue_active === true;
   const autoContinueRound = Math.min(
-    AUTO_CONTINUE_MAX_ROUNDS,
+    autoContinueMax,
     Math.max(1, rounds > 0 ? rounds : 1),
   );
   return {
@@ -187,7 +194,7 @@ export function sessionDiagnostics(session: WorkerSession): SessionDiagnostics {
     truncatedIncomplete: session.truncated_incomplete === true,
     autoContinueActive,
     autoContinueRound,
-    autoContinueMax: AUTO_CONTINUE_MAX_ROUNDS,
+    autoContinueMax,
     promptText: sessionPromptText(session) || session.prompt_preview,
     activeTool: sessionToolName(session),
   };

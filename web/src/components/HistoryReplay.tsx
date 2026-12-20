@@ -104,6 +104,10 @@ export const HistoryReplay = memo(function HistoryReplay({
   density = "comfortable",
   loading = false,
   eventsLoading = false,
+  hasMoreEvents = false,
+  loadingOlderEvents = false,
+  onLoadOlderEvents,
+  maxContinuationRounds = AUTO_CONTINUE_MAX_ROUNDS,
   onSelectSession,
   className,
 }: HistoryReplayProps) {
@@ -274,8 +278,8 @@ export const HistoryReplay = memo(function HistoryReplay({
   );
 
   const selectedDiagnostics = useMemo(
-    () => (selectedSession ? summarizeDiagnostics(selectedSession, t) : null),
-    [selectedSession, t],
+    () => (selectedSession ? summarizeDiagnostics(selectedSession, t, maxContinuationRounds) : null),
+    [selectedSession, t, maxContinuationRounds],
   );
   const diagnosticEvent = useMemo(() => {
     for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -289,11 +293,11 @@ export const HistoryReplay = memo(function HistoryReplay({
         (source.continuation_rounds ?? 0) > 0 ||
         source.auto_continue_active
       ) {
-        return summarizeDiagnostics(source, t);
+        return summarizeDiagnostics(source, t, maxContinuationRounds);
       }
     }
     return null;
-  }, [events, t]);
+  }, [events, t, maxContinuationRounds]);
   const hasSelectedDiagnostics =
     selectedDiagnostics !== null &&
     (selectedDiagnostics.truncatedIncomplete ||
@@ -477,7 +481,7 @@ export const HistoryReplay = memo(function HistoryReplay({
                   const contextPercent = session.context_limit && session.context_limit > 0
                     ? (sessionContextUsed(session) / session.context_limit) * 100
                     : null;
-                  const rowDiagnostics = summarizeDiagnostics(session, t);
+                  const rowDiagnostics = summarizeDiagnostics(session, t, maxContinuationRounds);
                   const hasDiagnostics =
                     rowDiagnostics.truncatedIncomplete ||
                     rowDiagnostics.continuationRounds > 0 ||
@@ -523,7 +527,7 @@ export const HistoryReplay = memo(function HistoryReplay({
                                     ? rowDiagnostics.continuationLabel ?? undefined
                                     : t("session.autoContinuingAria", {
                                         round: rowDiagnostics.continuationRounds,
-                                        max: AUTO_CONTINUE_MAX_ROUNDS,
+                                        max: maxContinuationRounds,
                                       })
                                 }
                               >
@@ -704,6 +708,10 @@ export const HistoryReplay = memo(function HistoryReplay({
                   events={filteredReplayEvents}
                   density={density}
                   readOnly
+                  hasMoreEvents={hasMoreEvents}
+                  loadingOlderEvents={loadingOlderEvents}
+                  onLoadOlderEvents={onLoadOlderEvents}
+                  maxContinuationRounds={maxContinuationRounds}
                   jumpToSeq={jumpRequest?.seq ?? null}
                   onJumpComplete={handleJumpComplete}
                   emptyMessage={t("history.emptyFilter")}

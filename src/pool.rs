@@ -1824,10 +1824,12 @@ impl WorkerPool {
         let workspace_key = workspace_key_for(cwd);
         let existing = self.session_runtime(session_id);
         let mut resuming = existing.is_some();
+        let mut cold_acp_session_id: Option<String> = None;
         if existing.is_none() {
             match self.inner.storage.get_session(session_id) {
-                Ok(Some(_previous)) => {
+                Ok(Some(previous)) => {
                     resuming = true;
+                    cold_acp_session_id = previous.acp_session_id.clone();
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1882,6 +1884,7 @@ impl WorkerPool {
                     &req.prompt,
                     now,
                 );
+                summary.acp_session_id = cold_acp_session_id;
                 summary.auth_enabled = self.config().auth_token.is_some();
                 summary.queue_rank = Some(rank);
                 let runtime = Arc::new(SessionRuntime {
@@ -2126,6 +2129,7 @@ impl WorkerPool {
         };
 
         let _ = self.update_session(session_id, true, true, |summary| {
+            summary.acp_session_id = Some(acp_session_id.clone());
             summary.pid = worker.pid();
             summary.provider = provider.clone();
             summary.model = model.clone();
@@ -2148,6 +2152,8 @@ impl WorkerPool {
         let mut output_tokens: u64 = 0;
         let mut last_stop_reason: Option<String> = None;
         let mut last_error: Option<AcpError> = None;
+        let mut continuation_prompt: Option<&'static str> = None;
+        let mut truncated_tool_json_failed = false;
         let current = self.session_summary(session_id);
         if let Some(summary) = current.as_ref() {
             context_tokens = summary.context_tokens;
@@ -2164,7 +2170,9 @@ impl WorkerPool {
             let prompt_text = if round == 0 {
                 req.prompt.clone()
             } else {
-                "Your previous turn was truncated or stopped after reasoning without emitting the final answer or tool calls. Continue directly from where you left off and provide the complete final result concisely.".to_string()
+                continuation_prompt
+                    .unwrap_or(DEFAULT_CONTINUATION_PROMPT)
+                    .to_string()
             };
             let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AcpIncoming>();
             let prompt_future = worker.run_prompt(
@@ -2194,6 +2202,51 @@ impl WorkerPool {
             let turn_result = match prompt_result {
                 Ok(turn_result) => turn_result,
                 Err(err) => {
+                    if is_recoverable_truncated_tool_json_error(&err) {
+                        let partial = worker.turn_snapshot();
+                        if !partial.output_text.is_empty() {
+                            combined_text.push_str(&partial.output_text);
+                        }
+                        total_thought_chars =
+                            total_thought_chars.saturating_add(partial.thought_chars);
+                        total_message_chars =
+                            total_message_chars.saturating_add(partial.message_chars);
+                        total_tool_calls = total_tool_calls.saturating_add(partial.tool_call_count);
+                        if partial.context_tokens > 0 {
+                            context_tokens = partial.context_tokens;
+                        }
+                        if partial.context_limit > 0 {
+                            context_limit = partial.context_limit;
+                        }
+                        if partial.output_tokens > 0 {
+                            output_tokens = partial.output_tokens;
+                        }
+                        if !worker.is_exited() && round < max_continuation_rounds {
+                            let next_round = round + 1;
+                            continuation_prompt = Some(TRUNCATED_TOOL_JSON_CONTINUATION_PROMPT);
+                            let _ = self.update_session(session_id, true, false, |summary| {
+                                summary.auto_continue_active = true;
+                                summary.continuation_rounds = next_round;
+                                summary.auto_continue_rounds = next_round;
+                                summary.thought_chars = total_thought_chars;
+                                summary.message_chars = total_message_chars;
+                                summary.updated_at_ms = now_ms();
+                            });
+                            if let Some(updated) = self.session_summary(session_id) {
+                                self.publish_session_lifecycle(&updated);
+                            }
+                            continue;
+                        }
+                        truncated_tool_json_failed = true;
+                        let _ = self.update_session(session_id, false, false, |summary| {
+                            summary.truncated_incomplete = true;
+                            summary.auto_continue_active = false;
+                            summary.continuation_rounds = round;
+                            summary.auto_continue_rounds = round;
+                            summary.thought_chars = total_thought_chars;
+                            summary.message_chars = total_message_chars;
+                        });
+                    }
                     last_error = Some(err);
                     break;
                 }
@@ -2215,29 +2268,47 @@ impl WorkerPool {
             }
             last_stop_reason = turn_result.stop_reason.clone();
             let stop_reason = turn_result.stop_reason.as_deref();
+            let is_refusal = stop_reason == Some(crate::models::STOP_REASON_REFUSAL);
             let is_max_tokens = matches!(
                 stop_reason,
                 Some(crate::models::STOP_REASON_MAX_TOKENS)
                     | Some(crate::models::STOP_REASON_MAX_TURN_REQUESTS)
             );
             let is_thought_only_empty = total_message_chars == 0
-                && total_tool_calls == 0
                 && total_thought_chars > 0
-                && combined_text.trim().is_empty();
+                && combined_text.trim().is_empty()
+                && !is_refusal;
+            let is_trailing_thought_truncation = turn_result.tool_call_count > 0
+                && turn_result.trailing_thought_chars > 0
+                && turn_result.trailing_message_chars == 0
+                && !is_refusal;
+            let is_tool_only_empty = total_message_chars == 0
+                && total_tool_calls > 0
+                && total_thought_chars == 0
+                && combined_text.trim().is_empty()
+                && !is_refusal;
             let is_pure_empty = total_message_chars == 0
                 && total_tool_calls == 0
                 && total_thought_chars == 0
                 && combined_text.trim().is_empty()
-                && stop_reason != Some(crate::models::STOP_REASON_REFUSAL);
+                && !is_refusal;
 
-            if is_max_tokens || is_thought_only_empty || is_pure_empty {
+            if is_max_tokens
+                || is_thought_only_empty
+                || is_trailing_thought_truncation
+                || is_tool_only_empty
+                || is_pure_empty
+            {
                 if round < max_continuation_rounds {
                     let next_round = round + 1;
+                    continuation_prompt = Some(DEFAULT_CONTINUATION_PROMPT);
                     let _ = self.update_session(session_id, true, false, |summary| {
                         summary.auto_continue_active = true;
                         summary.continuation_rounds = next_round;
                         summary.auto_continue_rounds = next_round;
                         summary.stop_reason = last_stop_reason.clone();
+                        summary.thought_chars = total_thought_chars;
+                        summary.message_chars = total_message_chars;
                         summary.updated_at_ms = now_ms();
                     });
                     if let Some(updated) = self.session_summary(session_id) {
@@ -2477,13 +2548,20 @@ impl WorkerPool {
             err => {
                 let _ = self.expire_session_approvals(session_id, "worker_error");
                 let safe_error = sanitize_error_message(&err.to_string());
-                let error_code = err.error_code();
+                let (exit_reason, error_code) = if truncated_tool_json_failed {
+                    (
+                        crate::models::EXIT_REASON_TRUNCATED_INCOMPLETE,
+                        crate::models::EXIT_REASON_TRUNCATED_INCOMPLETE,
+                    )
+                } else {
+                    ("acp_error", err.error_code())
+                };
                 let stderr_tail = worker.wait_for_stderr_tail().await;
                 tracing::warn!(
                     session_id = %session_id,
                     turn_id = %turn_id,
                     worker_pid = ?worker.pid(),
-                    exit_reason = "acp_error",
+                    exit_reason,
                     error_code,
                     error = %safe_error,
                     "acp prompt failed"
@@ -2491,7 +2569,7 @@ impl WorkerPool {
                 let summary = self.finish_session(
                     session_id,
                     WorkerStatus::Error,
-                    Some("acp_error".to_string()),
+                    Some(exit_reason.to_string()),
                     None,
                     None,
                     Some(error_code),
@@ -2509,7 +2587,7 @@ impl WorkerPool {
                     combined_text,
                     last_stop_reason,
                     Some(safe_error),
-                    Some("acp_error".to_string()),
+                    Some(exit_reason.to_string()),
                 )
             }
         }
@@ -2883,13 +2961,15 @@ impl WorkerPool {
                 let old_status = self
                     .session_summary(session_id)
                     .map(|summary| summary.status);
-                let status_changed =
-                    matches!(old_status, Some(WorkerStatus::Queued | WorkerStatus::Idle))
-                        || old_status.is_none();
+                let status_changed = matches!(
+                    old_status,
+                    Some(WorkerStatus::Queued | WorkerStatus::Idle | WorkerStatus::ToolRunning)
+                ) || old_status.is_none();
                 let now = now_ms();
                 let _ = self.update_session(session_id, status_changed, false, |summary| {
                     if status_changed {
                         summary.status = WorkerStatus::Thinking;
+                        summary.active_tool = None;
                     }
                     if !delta.is_empty() {
                         summary.thought_chars = summary
@@ -2915,13 +2995,15 @@ impl WorkerPool {
                 let old_status = self
                     .session_summary(session_id)
                     .map(|summary| summary.status);
-                let status_changed =
-                    matches!(old_status, Some(WorkerStatus::Queued | WorkerStatus::Idle))
-                        || old_status.is_none();
+                let status_changed = matches!(
+                    old_status,
+                    Some(WorkerStatus::Queued | WorkerStatus::Idle | WorkerStatus::ToolRunning)
+                ) || old_status.is_none();
                 let now = now_ms();
                 let _ = self.update_session(session_id, status_changed, false, |summary| {
                     if status_changed {
                         summary.status = WorkerStatus::Thinking;
+                        summary.active_tool = None;
                     }
                     if !delta.is_empty() {
                         summary.message_chars = summary
@@ -2945,13 +3027,11 @@ impl WorkerPool {
                 args: _,
             } => {
                 let now = now_ms();
-                let shown_name = truncate_chars(&tool_name, 80);
                 let _ = tool_status;
                 let _ = self.update_session(session_id, true, true, |summary| {
                     summary.status = WorkerStatus::ToolRunning;
                     summary.active_tool = Some(tool_name.clone());
                     summary.tool_call_count = summary.tool_call_count.saturating_add(1);
-                    summary.last_summary = format!("Running tool: {shown_name}");
                     summary.updated_at_ms = now;
                     summary.duration_ms = now.saturating_sub(summary.started_at_ms).max(0);
                 });
@@ -3402,6 +3482,14 @@ impl WorkerPool {
             "cancelling": summary.cancelling,
             "pending_approval_count": summary.pending_approval_count,
             "duration_ms": summary.duration_ms,
+            "started_at_ms": summary.started_at_ms,
+            "ended_at_ms": summary.ended_at_ms,
+            "prompt_preview": summary.prompt_preview.clone(),
+            "last_summary": summary.last_summary.clone(),
+            "tool_call_count": summary.tool_call_count,
+            "context_tokens": summary.context_tokens,
+            "context_limit": summary.context_limit,
+            "output_tokens": summary.output_tokens,
             "pid": summary.pid,
             "last_thought_preview": summary.last_thought_preview.clone(),
             "stop_reason": summary.stop_reason.clone(),
@@ -4311,15 +4399,19 @@ impl WorkerPool {
         };
         let provider = provider.trim();
         let model = model.trim();
+        let resume_acp_id = if resume_existing {
+            self.session_summary(session_id)
+                .and_then(|summary| summary.acp_session_id)
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| Some(session_id.to_string()))
+        } else {
+            None
+        };
         let spawn_config = AcpSpawnConfig {
             dsh_bin: cfg.dsh_bin,
             cwd: target_cwd.to_path_buf(),
             overlay_path,
-            session_id: if resume_existing {
-                Some(session_id.to_string())
-            } else {
-                None
-            },
+            session_id: resume_acp_id,
             provider: if provider.is_empty() {
                 None
             } else {
@@ -4583,6 +4675,25 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+const DEFAULT_CONTINUATION_PROMPT: &str =
+    "Your previous turn was truncated or stopped after reasoning without emitting the final answer. Continue directly from where you left off and provide the complete final result concisely without repeating completed tool calls.";
+const TRUNCATED_TOOL_JSON_CONTINUATION_PROMPT: &str =
+    "Your previous tool call failed because its JSON arguments were truncated mid-output. Do NOT emit a single large tool-call payload; split the action into smaller steps (under 60 lines per edit/command) and continue to finish the task concisely.";
+
+fn is_recoverable_truncated_tool_json_error(err: &AcpError) -> bool {
+    match err {
+        AcpError::Rpc { code: -32603, message } => {
+            let lower = message.to_ascii_lowercase();
+            let truncated_json = lower.contains("unterminated string in json")
+                || lower.contains("unexpected end of json")
+                || lower.contains("eof while parsing")
+                || lower.contains("invalid json");
+            truncated_json && lower.contains("tool call")
+        }
+        _ => false,
+    }
+}
+
 fn classify_cancel_reason(error: &AcpError, recorded: Option<String>) -> String {
     if matches!(error, AcpError::TimedOut) {
         return CANCEL_REASON_TIMEOUT.to_string();
@@ -4732,6 +4843,7 @@ fn build_initial_summary(
 ) -> SessionSummary {
     SessionSummary {
         session_id,
+        acp_session_id: None,
         batch_id,
         label: None,
         status: WorkerStatus::Queued,

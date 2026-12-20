@@ -293,6 +293,10 @@ const STREAM_CSS = `
         }
         .dsn-error-banner-expand:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
         .dsn-error-banner-expand:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: 2px; }
+        .dsn-stream__load-older { display: flex; justify-content: center; padding: 8px var(--space-3, 12px); border-bottom: 1px solid var(--border-subtle, #1F2A37); background: var(--bg-surface-inset, #080C10); }
+        .dsn-stream__load-older-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 0 12px; border: 1px solid var(--border-control, #5A718F); border-radius: var(--radius-sm, 4px); background: transparent; color: var(--text-secondary, #9FB0C4); font: inherit; font-size: var(--text-xs, 0.75rem); cursor: pointer; }
+        .dsn-stream__load-older-btn:hover:not(:disabled) { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
+        .dsn-stream__load-older-btn:disabled { opacity: 0.6; cursor: not-allowed; }
         @media (prefers-reduced-motion: reduce) {
           .dsn-stream__spinner { animation: none !important; }
           .dsn-stream__action, .dsn-stream__tail-pill { transition: none !important; }
@@ -305,6 +309,10 @@ export interface SessionDetailStreamProps {
   pendingApproval?: ApprovalRequest | null;
   density?: Density;
   readOnly?: boolean;
+  hasMoreEvents?: boolean;
+  loadingOlderEvents?: boolean;
+  onLoadOlderEvents?: () => void | Promise<void>;
+  maxContinuationRounds?: number;
   onCancelSession?: (sessionId: string) => void | Promise<void>;
   batchSessions?: readonly WorkerSession[];
   onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
@@ -552,6 +560,10 @@ export function SessionDetailStream({
   pendingApproval,
   density = "comfortable",
   readOnly = false,
+  hasMoreEvents = false,
+  loadingOlderEvents = false,
+  onLoadOlderEvents,
+  maxContinuationRounds,
   onCancelSession,
   batchSessions,
   onCancelBatch,
@@ -965,7 +977,10 @@ export function SessionDetailStream({
   const errorMessageText = errorMessageExpanded
     ? { text: resolvedErrorMessage, truncated: false }
     : truncateErrorMessage(resolvedErrorMessage);
-  const badges = useMemo(() => buildSessionBadges(session), [session]);
+  const badges = useMemo(
+    () => buildSessionBadges(session, maxContinuationRounds),
+    [session, maxContinuationRounds],
+  );
   const previews = useMemo(() => selectSessionPreviews(session), [session]);
   const buildErrorDiagnostic = () =>
     buildErrorDiagnosticText(errorDiagnosis, {
@@ -1316,6 +1331,20 @@ export function SessionDetailStream({
           </div>
         ) : null}
 
+        {hasMoreEvents && onLoadOlderEvents ? (
+          <div className="dsn-stream__load-older">
+            <button
+              type="button"
+              className="dsn-stream__load-older-btn"
+              disabled={loadingOlderEvents}
+              onClick={() => { void onLoadOlderEvents(); }}
+            >
+              {loadingOlderEvents ? <SpinnerIcon size={11} className="dsn-stream__spinner" aria-hidden="true" /> : null}
+              {loadingOlderEvents ? t("stream.loadingOlder") : t("stream.loadOlder")}
+            </button>
+          </div>
+        ) : null}
+
         <div className="dsn-stream__spacer" style={{ height: Math.max(totalHeight, viewportHeight) }}>
           {visibleItems.map((item, itemIndex) => {
             const event = item.event;
@@ -1332,7 +1361,7 @@ export function SessionDetailStream({
               <div
                 key={key}
                 className="dsn-stream__event"
-                style={{ top: item.offset, height: item.measured ? "auto" : item.height }}
+                style={{ top: item.offset }}
                 data-measure-key={item.measureKey}
                 data-event-seq={event.seq_id}
               >

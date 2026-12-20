@@ -174,13 +174,19 @@ export function mergeLifecycleSession(
     provider: payload.provider,
     model: payload.model,
     queue_rank: payload.queue_rank,
-    started_at_ms: existing?.started_at_ms ?? Math.max(0, tsMs - payload.duration_ms),
+    started_at_ms:
+      payload.started_at_ms ??
+      existing?.started_at_ms ??
+      Math.max(0, tsMs - payload.duration_ms),
     updated_at_ms: tsMs,
     ended_at_ms: isTerminalStatus(payload.status)
-      ? existing?.ended_at_ms ?? tsMs
-      : existing?.ended_at_ms ?? null,
+      ? payload.ended_at_ms ?? existing?.ended_at_ms ?? tsMs
+      : null,
     duration_ms: payload.duration_ms,
-    prompt_preview: existing?.prompt_preview ?? '',
+    prompt_preview:
+      payload.prompt_preview !== undefined
+        ? payload.prompt_preview
+        : existing?.prompt_preview ?? '',
     last_summary:
       payload.last_summary !== undefined
         ? payload.last_summary
@@ -203,10 +209,24 @@ export function mergeLifecycleSession(
     message_chars: payload.message_chars ?? existing?.message_chars ?? 0,
     active_tool: payload.active_tool,
     active_turn_id: payload.active_turn_id,
-    tool_call_count: existing?.tool_call_count ?? 0,
-    context_tokens: existing?.context_tokens ?? 0,
-    context_limit: existing?.context_limit ?? 0,
-    output_tokens: existing?.output_tokens ?? 0,
+    tool_call_count: isResetToQueued
+      ? 0
+      : payload.tool_call_count ?? existing?.tool_call_count ?? 0,
+    context_tokens: isResetToQueued
+      ? 0
+      : payload.context_tokens && payload.context_tokens > 0
+        ? payload.context_tokens
+        : existing?.context_tokens ?? 0,
+    context_limit: isResetToQueued
+      ? 0
+      : payload.context_limit && payload.context_limit > 0
+        ? payload.context_limit
+        : existing?.context_limit ?? 0,
+    output_tokens: isResetToQueued
+      ? 0
+      : payload.output_tokens && payload.output_tokens > 0
+        ? payload.output_tokens
+        : existing?.output_tokens ?? 0,
     exit_reason: payload.exit_reason,
     error_code: clearsDiagnostics
       ? null
@@ -246,15 +266,25 @@ export function applyUpdateToSession(
       updated.prompt_preview = (payload.delta || '').slice(0, 240);
       break;
     case 'agent_message_chunk': {
-      updated.last_summary = tailSlice(
-        (updated.last_summary ?? '') + (payload.delta ?? ''),
-      );
+      const delta = payload.delta ?? '';
+      updated.last_summary = tailSlice((updated.last_summary ?? '') + delta);
+      updated.message_chars = (updated.message_chars ?? 0) + delta.length;
+      if (updated.status === 'tool-running' || updated.status === 'queued') {
+        updated.status = 'thinking';
+        updated.active_tool = null;
+      }
       break;
     }
     case 'agent_thought_chunk': {
+      const delta = payload.delta ?? '';
       updated.last_thought_preview = tailSlice(
-        (updated.last_thought_preview ?? '') + (payload.delta ?? ''),
+        (updated.last_thought_preview ?? '') + delta,
       );
+      updated.thought_chars = (updated.thought_chars ?? 0) + delta.length;
+      if (updated.status === 'tool-running' || updated.status === 'queued') {
+        updated.status = 'thinking';
+        updated.active_tool = null;
+      }
       break;
     }
     case 'tool_call':
@@ -262,11 +292,16 @@ export function applyUpdateToSession(
       updated.tool_call_count = updated.tool_call_count + 1;
       break;
     case 'tool_call_update': {
-      const toolStatus = (payload.tool_status ?? '').toLowerCase();
+      const toolStatus = (payload.tool_status ?? '').trim().toLowerCase();
       if (
         toolStatus === 'completed' ||
+        toolStatus === 'complete' ||
+        toolStatus === 'done' ||
         toolStatus === 'failed' ||
-        toolStatus === 'cancelled'
+        toolStatus === 'error' ||
+        toolStatus === 'cancelled' ||
+        toolStatus === 'canceled' ||
+        toolStatus === 'success'
       ) {
         updated.active_tool = null;
       }

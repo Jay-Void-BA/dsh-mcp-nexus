@@ -18,10 +18,6 @@ name: CNB-first Dispatch (Linux)
 # macOS ARM64 Mach-O 二进制与 GitHub Release 仍在 .github/workflows/ci-release.yml
 # 的 macos-15 runner 上完成，本工作流不触碰任何 macOS 构建。
 on:
-  push:
-    branches:
-      - "**"
-  pull_request:
   workflow_dispatch:
 
 permissions:

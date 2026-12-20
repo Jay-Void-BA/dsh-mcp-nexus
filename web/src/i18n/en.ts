@@ -327,6 +327,8 @@ export const en = {
   "stream.contextUnavailable": "Context window unavailable",
   "stream.sessionStatus": "Session {status}",
   "stream.emptySession": "No events captured for this session yet.",
+  "stream.loadOlder": "Load earlier events",
+  "stream.loadingOlder": "Loading earlier events...",
   "stream.selectLane":
     "Select a worker swimlane to inspect its live stream.",
   "stream.batchDialogTitle": "Cancel batch {batch}?",

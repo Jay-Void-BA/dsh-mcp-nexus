@@ -389,6 +389,13 @@ export interface SessionLifecyclePayload {
   cancelling: boolean;
   pending_approval_count: number;
   duration_ms: number;
+  started_at_ms?: number;
+  ended_at_ms?: number | null;
+  prompt_preview?: string;
+  tool_call_count?: number;
+  context_tokens?: number;
+  context_limit?: number;
+  output_tokens?: number;
   pid: number | null;
   last_summary?: string;
   last_thought_preview?: string | null;

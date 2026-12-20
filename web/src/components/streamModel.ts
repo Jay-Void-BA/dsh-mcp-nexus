@@ -524,20 +524,26 @@ export interface SessionBadges {
 }
 
 /** P0-2: independent truncation / auto-continuation badge model. */
-export function buildSessionBadges(session?: WorkerSession | null): SessionBadges {
+export function buildSessionBadges(
+  session?: WorkerSession | null,
+  maxContinuationRounds: number = MAX_AUTO_CONTINUE_ROUNDS,
+): SessionBadges {
+  const effectiveMax = Number.isFinite(maxContinuationRounds) && maxContinuationRounds > 0
+    ? Math.floor(maxContinuationRounds)
+    : MAX_AUTO_CONTINUE_ROUNDS;
   const truncatedIncomplete = Boolean(session?.truncated_incomplete);
   const autoContinueActive = Boolean(session?.auto_continue_active);
   const continuationRounds = session ? sessionContinuationRounds(session) : 0;
   const continuationExhausted =
     !autoContinueActive &&
     truncatedIncomplete &&
-    continuationRounds >= MAX_AUTO_CONTINUE_ROUNDS;
+    continuationRounds >= effectiveMax;
   const stopReason = session?.stop_reason ?? null;
   return {
     truncatedIncomplete,
     autoContinueActive,
     continuationRounds,
-    maxContinuationRounds: MAX_AUTO_CONTINUE_ROUNDS,
+    maxContinuationRounds: effectiveMax,
     continuationExhausted,
     stopReason,
     stopReasonKey: stopReasonKey(stopReason),

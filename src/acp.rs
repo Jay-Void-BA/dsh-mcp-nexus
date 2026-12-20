@@ -362,7 +362,23 @@ pub struct AcpPromptResult {
     pub message_chars: u64,
     #[serde(default)]
     pub tool_call_count: u32,
+    #[serde(default)]
+    pub trailing_thought_chars: u64,
+    #[serde(default)]
+    pub trailing_message_chars: u64,
     pub raw: Value,
+}
+
+/// Snapshot of accumulated progress for the in-flight prompt turn.
+#[derive(Debug, Clone, Default)]
+pub struct AcpTurnSnapshot {
+    pub output_text: String,
+    pub context_tokens: u64,
+    pub context_limit: u64,
+    pub output_tokens: u64,
+    pub thought_chars: u64,
+    pub message_chars: u64,
+    pub tool_call_count: u32,
 }
 
 /// Backward-compatible name used by existing pool call sites.
@@ -378,6 +394,8 @@ struct TurnAccumulator {
     output_tokens: u64,
     thought_chars: u64,
     message_chars: u64,
+    trailing_thought_chars: u64,
+    trailing_message_chars: u64,
     tool_call_count: u32,
 }
 
@@ -573,6 +591,20 @@ impl AcpWorker {
 
     pub fn is_exited(&self) -> bool {
         *self.exit_tx.borrow()
+    }
+
+    /// Reads partial progress captured so far for the current prompt turn.
+    pub fn turn_snapshot(&self) -> AcpTurnSnapshot {
+        let guard = lock_unpoison(&self.turn_accumulator);
+        AcpTurnSnapshot {
+            output_text: guard.output_text.clone(),
+            context_tokens: guard.context_tokens,
+            context_limit: guard.context_limit,
+            output_tokens: guard.output_tokens,
+            thought_chars: guard.thought_chars,
+            message_chars: guard.message_chars,
+            tool_call_count: guard.tool_call_count,
+        }
     }
 
     /// Enables per-turn stdout idle detection. `0` disables it.
@@ -1026,6 +1058,8 @@ impl AcpWorker {
             thought_chars: accumulator.thought_chars,
             message_chars: accumulator.message_chars,
             tool_call_count: accumulator.tool_call_count,
+            trailing_thought_chars: accumulator.trailing_thought_chars,
+            trailing_message_chars: accumulator.trailing_message_chars,
             raw: result,
         })
     }
@@ -1639,14 +1673,22 @@ fn record_event(accumulator: &Mutex<TurnAccumulator>, event: &AcpEvent) {
         AcpEvent::AgentThoughtChunk { delta, .. } => {
             let chars = u64::try_from(delta.chars().count()).unwrap_or(u64::MAX);
             guard.thought_chars = guard.thought_chars.saturating_add(chars);
+            guard.trailing_thought_chars = guard.trailing_thought_chars.saturating_add(chars);
         }
         AcpEvent::AgentMessageChunk { delta, .. } => {
             let chars = u64::try_from(delta.chars().count()).unwrap_or(u64::MAX);
             guard.message_chars = guard.message_chars.saturating_add(chars);
+            guard.trailing_message_chars = guard.trailing_message_chars.saturating_add(chars);
             guard.output_text.push_str(delta);
         }
         AcpEvent::ToolCall { .. } => {
             guard.tool_call_count = guard.tool_call_count.saturating_add(1);
+            guard.trailing_thought_chars = 0;
+            guard.trailing_message_chars = 0;
+        }
+        AcpEvent::ToolCallUpdate { .. } => {
+            guard.trailing_thought_chars = 0;
+            guard.trailing_message_chars = 0;
         }
         AcpEvent::UsageUpdate {
             context_tokens,
