@@ -1,241 +1,83 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ChangeEvent } from "react";
 
 import { ApprovalDrawer } from "./components/ApprovalDrawer";
 import { EmptyReadiness } from "./components/EmptyReadiness";
 import { HealthStrip } from "./components/HealthStrip";
 import { HistoryReplay } from "./components/HistoryReplay";
 import { BatchCancelDialog, SessionDetailStream } from "./components/SessionDetailStream";
+import { TokenAuthModal } from "./components/TokenAuthModal";
 import { TopBar } from "./components/TopBar";
 import { TopologySwimlanes } from "./components/TopologySwimlanes";
-import { useI18n, type TranslationKey, type TranslationParams } from "./i18n";
-import type {
-  ConnectionInfo,
-  HistoryFilters,
-  ReadinessSnapshot,
-  ReadinessStatus,
-  SessionEvent,
-  TopologyMetrics,
-  TopologyNodeHealth,
-} from "./components/types";
+import { useI18n } from "./i18n";
+import type { ConnectionInfo, ReadinessSnapshot, TopologyMetrics } from "./components/types";
 import {
+  collectCancellingSessionIds,
+  createStreamEventCache,
+  deriveBannerState,
+  gatewayHealth,
+  isEditableTarget,
+  isFilterActive,
+  isWorkerStatus,
+  pruneSelection,
+  readinessStatusOf,
+  routeShortcut,
+  selectionBatchId as computeSelectionBatchId,
+  statusKey,
+  statusSelectValue,
+  toStreamEvents,
+  upstreamHealth,
+  type ShortcutIntent,
+} from "./appModel";
+import {
+  selectBatches,
+  selectConfig,
+  selectConflicts,
+  selectConnection,
+  selectFilter,
+  selectGatewayMeta,
+  selectMetrics,
+  selectMetricsRing,
   selectPendingApprovalCount,
   selectSelectedSessionEvents,
+  selectSessions,
   selectVisibleSessions,
+  useAuthState,
   useConsoleActions,
   useConsoleSelector,
-  useConsoleStore,
 } from "./store";
-import type {
-  ConsoleEvent,
-  ConsoleView,
-  ConnectionStatus,
-  PoolMetrics,
-  WorkerStatus,
-} from "./types";
+import type { ConsoleState } from "./store";
+import { WORKER_STATUSES } from "./types";
+import type { ConsoleView, WorkerStatus } from "./types";
 
 /* ----------------------------------------------------------------------------
-   Event adapter: ConsoleEvent (WS envelope) -> SessionEvent (stream view model)
+   Narrow per-field selectors (P0-5): one subscription per field, no whole-tree
+   store subscription. Module-level so selector identity stays stable.
    -------------------------------------------------------------------------- */
 
-/**
- * Bug 4 front-end normalisation: ACP `result` may be `null`, `""`, `[]` or `{}`.
- * All of those mean "no output"; only real content reaches the stream view model.
- */
-function normalizeToolOutput(value: unknown): unknown | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value === "string") return value.trim().length > 0 ? value : undefined;
-  if (Array.isArray(value)) return value.length > 0 ? value : undefined;
-  if (typeof value === "object") {
-    return Object.keys(value as Record<string, unknown>).length > 0 ? value : undefined;
-  }
-  return value;
-}
+const selectResyncing = (state: ConsoleState) => state.resyncing;
+const selectReconnectAttempt = (state: ConsoleState) => state.reconnectAttempt;
+const selectLastSeq = (state: ConsoleState) => state.lastSeq;
+const selectSnapshotLoadedAt = (state: ConsoleState) => state.snapshotLoadedAt;
+const selectAuthRequired = (state: ConsoleState) => state.authRequired;
+const selectPendingApprovals = (state: ConsoleState) => state.pendingApprovals;
+const selectSelectedSessionId = (state: ConsoleState) => state.selectedSessionId;
+const selectEventsLoading = (state: ConsoleState) => state.eventsLoading;
+const selectDensity = (state: ConsoleState) => state.density;
+const selectFocusMode = (state: ConsoleState) => state.focusMode;
+const selectCancelConfirm = (state: ConsoleState) => state.cancelConfirm;
+const selectToasts = (state: ConsoleState) => state.toasts;
+const selectLiveAnnouncement = (state: ConsoleState) => state.liveAnnouncement;
+const selectLiveAnnouncementRef = (state: ConsoleState) => state.liveAnnouncementRef;
+const selectSystemNotices = (state: ConsoleState) => state.systemNotices;
+const selectCancellingSessions = (state: ConsoleState) => state.cancellingSessions;
+const selectCollapsedBatches = (state: ConsoleState) => state.collapsedBatches;
+const selectSnapshotError = (state: ConsoleState) => state.snapshotError;
+const selectSnapshotLoading = (state: ConsoleState) => state.snapshotLoading;
 
-function toStreamEvent(event: ConsoleEvent): SessionEvent | null {
-  const base = {
-    id: `event-${event.type}-${event.seq_id}`,
-    seq_id: event.seq_id,
-    ts_ms: event.ts_ms,
-    raw: event,
-  };
 
-  switch (event.type) {
-    case "session_update": {
-      const payload = event.payload;
-      switch (payload.kind) {
-        case "user_prompt":
-          return {
-            ...base,
-            kind: "user_prompt",
-            block_id: payload.block_id ?? undefined,
-            text: payload.delta ?? "",
-          };
-        case "agent_thought_chunk":
-          return {
-            ...base,
-            kind: "agent_thought_chunk",
-            block_id: payload.block_id ?? undefined,
-            text: payload.delta ?? "",
-            char_count: (payload.delta ?? "").length,
-          };
-        case "agent_message_chunk":
-          return {
-            ...base,
-            kind: "agent_message_chunk",
-            block_id: payload.block_id ?? undefined,
-            text: payload.delta ?? "",
-          };
-        case "tool_call":
-          return {
-            ...base,
-            kind: "tool_call",
-            tool_call_id: payload.tool_call_id,
-            tool_name: payload.tool_name,
-            tool_status: payload.tool_status,
-            args: payload.args,
-            result: normalizeToolOutput(payload.result),
-          };
-        case "tool_call_update":
-          return {
-            ...base,
-            kind: "tool_call_update",
-            tool_call_id: payload.tool_call_id,
-            tool_name: payload.tool_name ?? undefined,
-            tool_status: payload.tool_status ?? undefined,
-            args: payload.args ?? undefined,
-            result: normalizeToolOutput(payload.result),
-          };
-        case "usage_update":
-          return {
-            ...base,
-            kind: "usage_update",
-            usage: {
-              context_tokens: payload.context_tokens,
-              context_limit: payload.context_limit,
-              output_tokens: payload.output_tokens,
-            },
-          };
-        default:
-          if (payload.kind === "system_divider") {
-            const divider = payload as {
-              delta?: unknown;
-              code?: unknown;
-              i18nRef?: SessionEvent["i18nRef"];
-            };
-            const dividerText = typeof divider.delta === "string" ? divider.delta : "";
-            const code = typeof divider.code === "string" ? divider.code : undefined;
-            return {
-              ...base,
-              kind: "system_divider",
-              text: dividerText,
-              code,
-              i18nRef: divider.i18nRef,
-              tone: code === "gap_exceeded" ? "warning" : "neutral",
-            };
-          }
-          return null;
-      }
-    }
-    case "permission_requested":
-      return {
-        ...base,
-        kind: "permission_audit",
-        request_id: event.payload.request_id,
-        tool_name: event.payload.tool_name,
-        text: event.payload.summary,
-      };
-    case "permission_resolved":
-      return {
-        ...base,
-        kind: "permission_resolved",
-        request_id: event.payload.request_id,
-        tool_name: event.payload.tool_name,
-        decision: event.payload.decision,
-        resolved_by: event.payload.resolved_by,
-        text: `${event.payload.tool_name} · ${event.payload.decision}`,
-      };
-    case "session_lifecycle":
-      return {
-        ...base,
-        kind: "session_lifecycle",
-        status: event.payload.status,
-        reason: event.payload.exit_reason ?? undefined,
-        error_code: event.payload.error_code ?? undefined,
-        error_message: event.payload.error_message ?? event.payload.error ?? undefined,
-        stderr_tail: event.payload.stderr_tail ?? undefined,
-      };
-    default:
-      return null;
-  }
-}
 
-function toStreamEvents(events: readonly ConsoleEvent[]): SessionEvent[] {
-  const mapped: SessionEvent[] = [];
-  for (const event of events) {
-    const converted = toStreamEvent(event);
-    if (converted) mapped.push(converted);
-  }
-  return mapped;
-}
 
-/* ----------------------------------------------------------------------------
-   Small pure helpers
-   -------------------------------------------------------------------------- */
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName.toLowerCase();
-  return tag === "input" || tag === "textarea" || tag === "select";
-}
-
-function readinessStatusOf(connection: ConnectionStatus): ReadinessStatus {
-  if (connection === "connected") return "ready";
-  if (connection === "reconnecting") return "degraded";
-  if (connection === "offline_manual") return "offline";
-  return "checking";
-}
-
-type Translate = (key: TranslationKey, params?: TranslationParams) => string;
-
-function gatewayHealth(connection: ConnectionStatus, draining: boolean, t: Translate): TopologyNodeHealth {
-  if (connection === "offline_manual") {
-    return { status: "offline", detail: t("conn.manualOfflineDetail") };
-  }
-  if (connection === "reconnecting") {
-    return { status: "degraded", detail: t("conn.reconnectingSocketDetail") };
-  }
-  if (connection === "hydrating" || connection === "resyncing") {
-    return { status: "degraded", detail: t("conn.catchingUpDetail") };
-  }
-  if (draining) {
-    return { status: "draining", detail: t("conn.drainingDetail") };
-  }
-  return { status: "healthy", detail: t("conn.connectedDetail") };
-}
-
-function upstreamHealth(metrics: PoolMetrics | null, t: Translate): TopologyNodeHealth {
-  if (!metrics) {
-    return { status: "offline", detail: t("conn.noUpstreamSamples") };
-  }
-  if (metrics.upstream_healthy) {
-    return { status: "healthy", latency_ms: metrics.upstream_p95_ms };
-  }
-  if (metrics.upstream_last_status === 429) {
-    return {
-      status: "degraded",
-      latency_ms: metrics.upstream_p95_ms,
-      detail: t("conn.upstreamRateLimited"),
-    };
-  }
-  return {
-    status: "degraded",
-    latency_ms: metrics.upstream_p95_ms,
-    detail: t("conn.lastUpstreamStatus", {
-      status: metrics.upstream_last_status ?? "—",
-    }),
-  };
-}
 
 /* ----------------------------------------------------------------------------
    Application assembly
@@ -243,8 +85,37 @@ function upstreamHealth(metrics: PoolMetrics | null, t: Translate): TopologyNode
 
 export default function App() {
   const { t, resolve } = useI18n();
-  const state = useConsoleStore();
   const actions = useConsoleActions();
+  const authState = useAuthState();
+  const authRequired = useConsoleSelector(selectAuthRequired);
+  const connection = useConsoleSelector(selectConnection);
+  const resyncing = useConsoleSelector(selectResyncing);
+  const reconnectAttempt = useConsoleSelector(selectReconnectAttempt);
+  const lastSeq = useConsoleSelector(selectLastSeq);
+  const snapshotLoadedAt = useConsoleSelector(selectSnapshotLoadedAt);
+  const snapshotError = useConsoleSelector(selectSnapshotError);
+  const snapshotLoading = useConsoleSelector(selectSnapshotLoading);
+  const config = useConsoleSelector(selectConfig);
+  const gatewayMeta = useConsoleSelector(selectGatewayMeta);
+  const metrics = useConsoleSelector(selectMetrics);
+  const metricsRing = useConsoleSelector(selectMetricsRing);
+  const sessions = useConsoleSelector(selectSessions);
+  const batches = useConsoleSelector(selectBatches);
+  const pendingApprovals = useConsoleSelector(selectPendingApprovals);
+  const conflicts = useConsoleSelector(selectConflicts);
+  const selectedSessionId = useConsoleSelector(selectSelectedSessionId);
+  const eventsLoading = useConsoleSelector(selectEventsLoading);
+  const filter = useConsoleSelector(selectFilter);
+  const density = useConsoleSelector(selectDensity);
+  const focusMode = useConsoleSelector(selectFocusMode);
+  const cancelConfirm = useConsoleSelector(selectCancelConfirm);
+  const toasts = useConsoleSelector(selectToasts);
+  const liveAnnouncement = useConsoleSelector(selectLiveAnnouncement);
+  const liveAnnouncementRef = useConsoleSelector(selectLiveAnnouncementRef);
+  const systemNotices = useConsoleSelector(selectSystemNotices);
+  const cancellingSessions = useConsoleSelector(selectCancellingSessions);
+  const collapsedBatches = useConsoleSelector(selectCollapsedBatches);
+
   const visibleSessions = useConsoleSelector(selectVisibleSessions);
   const pendingCount = useConsoleSelector(selectPendingApprovalCount);
   const selectedEvents = useConsoleSelector(selectSelectedSessionEvents);
@@ -252,6 +123,8 @@ export default function App() {
   const [mode, setMode] = useState<ConsoleView>("live");
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authAttempted, setAuthAttempted] = useState(false);
   const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
   const [batchCancelTarget, setBatchCancelTarget] = useState<{
     batchId: string;
@@ -261,74 +134,34 @@ export default function App() {
   const workspaceRef = useRef<HTMLElement | null>(null);
   const liveSearchRef = useRef<HTMLInputElement | null>(null);
   const helpCloseRef = useRef<HTMLButtonElement | null>(null);
+  const [streamCache] = useState(createStreamEventCache);
+  const authRisingEdgeRef = useRef(authRequired);
 
-  const {
-    connection,
-    resyncing: resyncingFlag,
-    reconnectAttempt,
-    lastSeq,
-    snapshotLoadedAt,
-    config,
-    gatewayMeta,
-    metrics,
-    metricsRing,
-    sessions,
-    batches,
-    pendingApprovals,
-    conflicts,
-    selectedSessionId,
-    eventsLoading,
-    filter,
-    density,
-    focusMode,
-    cancelConfirm,
-    toasts,
-    liveAnnouncement,
-    liveAnnouncementRef,
-    systemNotices,
-    cancellingSessions,
-    collapsedBatches,
-  } = state;
+  const cacheSessionRef = useRef<string | null>(selectedSessionId);
 
-  const isResyncing = resyncingFlag || connection === "resyncing";
+  const banner = useMemo(
+    () => deriveBannerState({ connection, resyncing, notices: systemNotices }),
+    [connection, resyncing, systemNotices],
+  );
+  const { gapExceeded, errorNotice, showSync, showError, showOffline, syncKind, syncNotice } = banner;
 
-  const syncNotice = useMemo(() => {
-    for (let index = systemNotices.length - 1; index >= 0; index -= 1) {
-      const notice = systemNotices[index];
-      if (notice.kind === "sync") return notice;
-    }
-    return null;
-  }, [systemNotices]);
-
-  const gapExceeded = syncNotice !== null;
-
-  const errorNotice = useMemo(() => {
-    for (let index = systemNotices.length - 1; index >= 0; index -= 1) {
-      const notice = systemNotices[index];
-      if (notice.kind === "error") return notice;
-    }
-    return null;
-  }, [systemNotices]);
-
-  const cancellingSessionIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const [sessionId, flag] of Object.entries(cancellingSessions)) {
-      if (flag) ids.add(sessionId);
-    }
-    for (const session of sessions) {
-      if (session.cancelling) ids.add(session.session_id);
-    }
-    return Array.from(ids).sort();
-  }, [cancellingSessions, sessions]);
-
-  const connectionDegraded = connection !== "connected" && connection !== "hydrating";
+  const cancellingSessionIds = useMemo(
+    () => collectCancellingSessionIds(cancellingSessions, sessions),
+    [cancellingSessions, sessions],
+  );
 
   const selectedSession = useMemo(
     () => sessions.find((session) => session.session_id === selectedSessionId) ?? null,
     [sessions, selectedSessionId],
   );
 
-  const streamEvents = useMemo(() => toStreamEvents(selectedEvents), [selectedEvents]);
+  const streamEvents = useMemo(() => {
+    if (cacheSessionRef.current !== selectedSessionId) {
+      cacheSessionRef.current = selectedSessionId;
+      streamCache.clear();
+    }
+    return toStreamEvents(selectedEvents, streamCache);
+  }, [selectedEvents, selectedSessionId]);
 
   const pendingApproval = useMemo(
     () => pendingApprovals.find((approval) => approval.session_id === selectedSessionId) ?? null,
@@ -395,14 +228,15 @@ export default function App() {
     return visibleSessions.filter((session) => ids.has(session.session_id));
   }, [selectedSessionIds, visibleSessions]);
 
-  const selectionBatchId = useMemo(() => {
-    if (selectedSessions.length < 2) return null;
-    const first = selectedSessions[0];
-    if (!first || !first.batch_id) return null;
-    return selectedSessions.every((session) => session.batch_id === first.batch_id)
-      ? first.batch_id
-      : null;
-  }, [selectedSessions]);
+  const selectionBatchId = useMemo(
+    () => computeSelectionBatchId(selectedSessions),
+    [selectedSessions],
+  );
+
+  // P2-4: drop selected ids whose sessions disappeared from this snapshot.
+  useEffect(() => {
+    setSelectedSessionIds((previous) => pruneSelection(previous, sessions));
+  }, [sessions]);
 
   const batchCancelSessions = useMemo(() => {
     if (!batchCancelTarget) return [];
@@ -514,28 +348,64 @@ export default function App() {
     [actions],
   );
 
-  const handleToggleConflictFilter = useCallback(() => {
-    actions.setFilter({ conflictOnly: !filter.conflictOnly });
-  }, [actions, filter.conflictOnly]);
+  const handleStatusSelect = useCallback(
+    (event: ChangeEvent<HTMLSelectElement>) => {
+      const value = event.target.value;
+      handleFilterStatus(value === "all" || !isWorkerStatus(value) ? "all" : value);
+    },
+    [handleFilterStatus],
+  );
 
-  const handleHistoryQueryChange = useCallback(
-    (next: HistoryFilters) => {
-      actions.setFilter({
-        search: next.query,
-        statuses: next.status === "all" ? [] : [next.status],
-        mode: next.mode,
-      });
+  const handleSearchChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      actions.setFilter({ search: event.target.value });
     },
     [actions],
   );
 
-  const openSelectionCancel = () => {
+  const handleToggleConflictFilter = useCallback(() => {
+    actions.setFilter({ conflictOnly: !filter.conflictOnly });
+  }, [actions, filter.conflictOnly]);
+
+  const handleResetFilter = useCallback(() => actions.resetFilter(), [actions]);
+
+  const handleSubmitAuthToken = useCallback(
+    async (token: string) => {
+      setAuthAttempted(true);
+      await actions.submitAuthToken(token);
+    },
+    [actions],
+  );
+
+  const handleClearAuthToken = useCallback(async () => {
+    setAuthAttempted(false);
+    actions.clearAuthToken();
+  }, [actions]);
+
+  const handleCloseAuthModal = useCallback(() => setAuthModalOpen(false), []);
+
+  const handleOpenAuthModal = useCallback(() => {
+    setAuthAttempted(false);
+    setAuthModalOpen(true);
+  }, []);
+
+  const handleCloseBatchCancel = useCallback(() => setBatchCancelTarget(null), []);
+
+  const handleReconnect = useCallback(() => actions.reconnect(), [actions]);
+
+  const handleDismissSyncNotices = useCallback(() => {
+    for (const notice of systemNotices) {
+      if (notice.kind === "sync") actions.dismissSystemNotice(notice.id);
+    }
+  }, [actions, systemNotices]);
+
+  const openSelectionCancel = useCallback(() => {
     if (!selectionBatchId || selectedSessions.length < 2) return;
     setBatchCancelTarget({
       batchId: selectionBatchId,
       sessionIds: selectedSessions.map((session) => session.session_id),
     });
-  };
+  }, [selectedSessions, selectionBatchId]);
 
   /* ------------------------------ focus + keyboard ------------------------------ */
 
@@ -551,134 +421,47 @@ export default function App() {
   }, [actions, selectedSessionId, visibleSessions]);
 
   useEffect(() => {
-    if (!helpOpen && batchCancelTarget === null) return;
-    const onEscapeCapture = (event: KeyboardEvent) => {
-      // Chinese IME guard: composing keys and legacy keyCode 229 must never
-      // be treated as Escape.
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (helpOpen) {
-        setHelpOpen(false);
-        return;
-      }
-      setBatchCancelTarget(null);
-    };
-    window.addEventListener("keydown", onEscapeCapture, true);
-    return () => window.removeEventListener("keydown", onEscapeCapture, true);
-  }, [batchCancelTarget, helpOpen]);
+    if (authRequired && !authRisingEdgeRef.current) setAuthModalOpen(true);
+    authRisingEdgeRef.current = authRequired;
+  }, [authRequired]);
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      // Chinese IME guard: composing keys, legacy keyCode 229 and the
-      // Safari/Chrome "Process" sentinel must never trigger a shortcut.
-      if (
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.key === "Process"
-      ) {
-        return;
-      }
+    if (authAttempted && !authRequired && !authState.unauthorized) {
+      setAuthModalOpen(false);
+      setAuthAttempted(false);
+    }
+  }, [authAttempted, authRequired, authState.unauthorized]);
 
-      const editableTarget = isEditableTarget(event.target);
-
-      if (event.key === "Escape") {
-        if (helpOpen || batchCancelTarget !== null || approvalOpen) return;
-        if (document.querySelector(".dsn-stream__action--confirm")) return;
-        if (cancelConfirm !== null) {
-          event.preventDefault();
-          actions.dismissCancel();
+  const runShortcutIntent = useCallback(
+    (intent: ShortcutIntent) => {
+      switch (intent.type) {
+        case "help-open":
+          setHelpOpen(true);
           return;
-        }
-        if (focusMode) {
-          event.preventDefault();
-          actions.setFocusMode(false);
-          return;
-        }
-        const active = document.activeElement;
-        if (active instanceof HTMLElement && isEditableTarget(active)) {
-          event.preventDefault();
-          active.blur();
-        }
-        return;
-      }
-
-      if (editableTarget) return;
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-
-      // Half-width "?" and Chinese full-width "？" both open the shortcut sheet.
-      if (event.key === "?" || event.key === "\uFF1F") {
-        if (helpOpen) {
-          event.preventDefault();
+        case "help-close":
           setHelpOpen(false);
           return;
-        }
-        if (batchCancelTarget !== null || approvalOpen) return;
-        event.preventDefault();
-        setHelpOpen(true);
-        return;
-      }
-
-      if (helpOpen || batchCancelTarget !== null) return;
-      if (event.shiftKey) return;
-
-      const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-      if (approvalOpen && key !== "a") return;
-
-      switch (key) {
-        case "j":
-        case "k": {
-          // Walk only the leaves the tree currently renders: children of a
-          // collapsed batch are hidden and must not steal selection.
-          const navigable = visibleSessions.filter(
-            (session) =>
-              !(session.batch_id && collapsedBatches[session.batch_id] === true),
-          );
-          if (navigable.length === 0) return;
-          const currentIndex = navigable.findIndex(
-            (session) => session.session_id === selectedSessionId,
-          );
-          const step = key === "j" ? 1 : -1;
-          const nextIndex =
-            currentIndex === -1
-              ? step === 1
-                ? 0
-                : navigable.length - 1
-              : (currentIndex + step + navigable.length) % navigable.length;
-          const next = navigable[nextIndex];
-          if (next) actions.selectSession(next.session_id);
-          event.preventDefault();
+        case "select-session":
+          actions.selectSession(intent.sessionId);
           return;
-        }
-        case "ArrowLeft":
-        case "ArrowRight": {
-          // If focus already sits inside the tree, its own handler owns the key.
-          const active = document.activeElement;
-          if (
-            active instanceof HTMLElement &&
-            active.closest('[role="tree"], [role="treeitem"]')
-          ) {
-            return;
-          }
-          if (!selectedSession?.batch_id) return;
-          event.preventDefault();
-          actions.setBatchCollapsed(
-            selectedSession.batch_id,
-            key === "ArrowLeft",
-          );
+        case "batch-collapsed":
+          actions.setBatchCollapsed(intent.batchId, intent.collapsed);
           return;
-        }
-        case "a":
-          event.preventDefault();
+        case "approvals-toggle":
           setApprovalOpen((open) => !open);
           return;
-        case "f":
-          event.preventDefault();
-          actions.setFocusMode(!focusMode);
+        case "focus-mode":
+          actions.setFocusMode(intent.enabled);
           return;
-        case "t": {
-          event.preventDefault();
+        case "cancel-dismiss":
+          actions.dismissCancel();
+          return;
+        case "focus-blur": {
+          const active = document.activeElement;
+          if (active instanceof HTMLElement) active.blur();
+          return;
+        }
+        case "tail": {
           const root = workspaceRef.current;
           if (!root) return;
           const pill = root.querySelector<HTMLButtonElement>(".dsn-stream__tail-pill");
@@ -694,17 +477,14 @@ export default function App() {
           scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
           return;
         }
-        case "/": {
-          event.preventDefault();
-          if (mode === "history") {
-            const historyInput = workspaceRef.current?.querySelector<HTMLInputElement>(
-              ".dsn-history__search input",
-            );
-            if (historyInput) {
-              historyInput.focus();
-              historyInput.select();
-              return;
-            }
+        case "search": {
+          const historyInput = workspaceRef.current?.querySelector<HTMLInputElement>(
+            ".dsn-history__search input",
+          );
+          if (historyInput) {
+            historyInput.focus();
+            historyInput.select();
+            return;
           }
           const liveInput = liveSearchRef.current;
           if (liveInput) {
@@ -716,19 +496,54 @@ export default function App() {
         default:
           return;
       }
+    },
+    [actions],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const active = document.activeElement;
+      const intent = routeShortcut({
+        key: event.key,
+        keyCode: event.keyCode,
+        isComposing: event.isComposing,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        editableTarget: isEditableTarget(event.target),
+        activeInTree:
+          active instanceof HTMLElement &&
+          active.closest('[role="tree"], [role="treeitem"]') !== null,
+        activeElementEditable: isEditableTarget(active),
+        helpOpen,
+        approvalOpen,
+        batchCancelOpen: batchCancelTarget !== null,
+        cancelConfirmOpen: cancelConfirm !== null,
+        dialogOpen: authModalOpen,
+        focusMode,
+        streamConfirmPresent: document.querySelector(".dsn-stream__action--confirm") !== null,
+        selectedSessionId,
+        selectedBatchId: selectedSession?.batch_id ?? null,
+        visibleSessions,
+        collapsedBatches,
+      });
+      if (!intent) return;
+      event.preventDefault();
+      runShortcutIntent(intent);
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    actions,
     approvalOpen,
+    authModalOpen,
     batchCancelTarget,
     cancelConfirm,
+    collapsedBatches,
     focusMode,
     helpOpen,
-    collapsedBatches,
-    mode,
+    runShortcutIntent,
     selectedSession,
     selectedSessionId,
     visibleSessions,
@@ -753,7 +568,7 @@ export default function App() {
         mode={mode}
         onModeChange={setMode}
         pendingApprovalCount={pendingCount}
-        onOpenApprovals={() => handleOpenApprovals()}
+        onOpenApprovals={handleOpenApprovals}
         maxConcurrency={maxConcurrency}
         runningCount={topologyMetrics.running}
         onMaxConcurrencyChange={actions.patchConcurrency}
@@ -763,12 +578,15 @@ export default function App() {
         onFocusModeChange={actions.setFocusMode}
         connection={connection}
         connectionInfo={connectionInfo}
-        onReconnect={() => actions.reconnect()}
-        gatewayLabel={gatewayMeta?.server ?? "DSH MCP Nexus"}
+        onReconnect={handleReconnect}
+        gatewayLabel={gatewayMeta?.server ?? t("app.brand")}
+        auth={authState}
+        onOpenTokenAuth={handleOpenAuthModal}
+        onClearToken={handleClearAuthToken}
       />
 
-      {isResyncing || gapExceeded ? (
-        <div className="dsn-app__banner" data-kind={gapExceeded ? "warning" : "sync"}>
+      {showSync ? (
+        <div className="dsn-app__banner" data-kind={syncKind}>
           <strong>{gapExceeded ? t("banner.gapTitle") : t("banner.resyncTitle")}</strong>
           <span className="dsn-app__banner-text" role="status" aria-live="polite">
             {bannerText}
@@ -780,26 +598,40 @@ export default function App() {
             <button
               type="button"
               className="dsn-app__banner-button"
-              onClick={() => {
-                for (const notice of systemNotices) {
-                  if (notice.kind === "sync") actions.dismissSystemNotice(notice.id);
-                }
-              }}
+              onClick={handleDismissSyncNotices}
             >
               {t("banner.dismiss")}
             </button>
           ) : (
-            <button type="button" className="dsn-app__banner-button" onClick={() => actions.reconnect()}>
+            <button type="button" className="dsn-app__banner-button" onClick={handleReconnect}>
               {t("banner.reconnect")}
             </button>
           )}
         </div>
       ) : null}
 
-      {errorNotice ? (
+      {authRequired || authState.unauthorized ? (
+        <div className="dsn-app__banner" data-kind="auth" role="alert">
+          <strong>{t("auth.requiredBanner")}</strong>
+          <span className="dsn-app__banner-text">{t("auth.requiredDetail")}</span>
+          <button type="button" className="dsn-app__banner-button" onClick={handleOpenAuthModal}>
+            {t("auth.submit")}
+          </button>
+          {authState.tokenPresent ? (
+            <button type="button" className="dsn-app__banner-button" onClick={handleClearAuthToken}>
+              {t("auth.clear")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {showError && errorNotice ? (
         <div className="dsn-app__banner" data-kind="error" role="alert">
           <strong>{t("banner.gatewayError")}</strong>
-          <span className="dsn-app__banner-text" title={resolve(errorNotice.messageRef, errorNotice.message)}>
+          <span
+            className="dsn-app__banner-text"
+            title={resolve(errorNotice.messageRef, errorNotice.message)}
+          >
             {resolve(errorNotice.messageRef, errorNotice.message)}
           </span>
           <button
@@ -812,7 +644,7 @@ export default function App() {
         </div>
       ) : null}
 
-      {connectionDegraded && !isResyncing && !gapExceeded ? (
+      {showOffline ? (
         <div className="dsn-app__banner" data-kind="offline">
           <strong>
             {connection === "offline_manual" ? t("banner.offlineTitle") : t("banner.reconnectingTitle")}
@@ -822,11 +654,7 @@ export default function App() {
               ? t("banner.offlineBody")
               : t("banner.reconnectingBody", { attempt: reconnectAttempt })}
           </span>
-          <button
-            type="button"
-            className="dsn-app__banner-button"
-            onClick={() => actions.reconnect()}
-          >
+          <button type="button" className="dsn-app__banner-button" onClick={handleReconnect}>
             {t("banner.reconnect")}
           </button>
         </div>
@@ -851,7 +679,6 @@ export default function App() {
             loading={connection === "hydrating"}
             eventsLoading={selectedSessionId ? eventsLoading[selectedSessionId] ?? false : false}
             onSelectSession={actions.selectSession}
-            onQueryChange={handleHistoryQueryChange}
             className="dsn-app__history"
           />
         ) : sessions.length === 0 ? (
@@ -866,29 +693,63 @@ export default function App() {
               running={metrics?.running ?? 0}
               queued={metrics?.queued ?? 0}
               checkedAtMs={snapshotLoadedAt ?? undefined}
+              authRequired={authRequired}
+              onOpenTokenAuth={handleOpenAuthModal}
+              snapshotError={snapshotError}
+              snapshotLoading={snapshotLoading}
               onRetry={handleRefreshSnapshot}
-              onReconnect={() => actions.reconnect()}
+              onReconnect={handleReconnect}
             />
           </div>
         ) : (
           <>
             <section className="dsn-app__lane-pane" aria-label={t("app.workspace.liveAria")}>
-              <div className="dsn-app__lane-toolbar">
+              <div
+                className="dsn-app__lane-toolbar"
+                role="group"
+                aria-label={t("lanes.filterLabel")}
+              >
                 <label className="dsn-app__search">
                   <span className="dsn-app__search-label">{t("lanes.filterLabel")}</span>
                   <input
                     ref={liveSearchRef}
                     type="search"
                     value={filter.search}
-                    onChange={(event) => actions.setFilter({ search: event.target.value })}
+                    onChange={handleSearchChange}
                     placeholder={t("lanes.searchPlaceholder")}
                     aria-label={t("lanes.searchAria")}
                   />
                 </label>
+                <label className="dsn-app__select">
+                  <span className="sr-only">{t("lanes.filterLabel")}</span>
+                  <select
+                    value={statusSelectValue(filter)}
+                    onChange={handleStatusSelect}
+                    aria-label={t("lanes.filterLabel")}
+                  >
+                    <option value="all">{t("lanes.allStatuses")}</option>
+                    {WORKER_STATUSES.map((status) => (
+                      <option key={status} value={status}>
+                        {t(statusKey(status))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <button
                   type="button"
                   className="dsn-app__toolbar-button"
-                  onClick={actions.resetFilter}
+                  aria-pressed={filter.conflictOnly}
+                  data-active={filter.conflictOnly ? "true" : "false"}
+                  onClick={handleToggleConflictFilter}
+                  title={t("lanes.conflictFilterTitle")}
+                >
+                  {t("lanes.conflictsOnly")}
+                </button>
+                <button
+                  type="button"
+                  className="dsn-app__toolbar-button"
+                  onClick={handleResetFilter}
+                  disabled={!isFilterActive(filter)}
                 >
                   {t("action.reset")}
                 </button>
@@ -962,8 +823,17 @@ export default function App() {
         open={batchCancelTarget !== null}
         batchId={batchCancelTarget?.batchId ?? ""}
         sessions={batchCancelSessions}
-        onClose={() => setBatchCancelTarget(null)}
+        onClose={handleCloseBatchCancel}
         onConfirm={handleConfirmSelectionCancel}
+      />
+
+      <TokenAuthModal
+        open={authModalOpen}
+        auth={authState}
+        onSubmit={handleSubmitAuthToken}
+        onClear={handleClearAuthToken}
+        onClose={handleCloseAuthModal}
+        errorMessage={authAttempted && authState.unauthorized ? t("auth.invalid") : undefined}
       />
 
       {helpOpen ? (
@@ -1121,6 +991,10 @@ const APP_CSS = `
     border-bottom-color: var(--border-control, #5A718F);
     background: var(--bg-surface-elevated, #17202C);
   }
+  .dsn-app__banner[data-kind="auth"] {
+    border-bottom-color: var(--signal-orange, #FB923C);
+    background: var(--signal-orange-tint, #361E0D);
+  }
   .dsn-app__banner strong {
     flex: 0 0 auto;
     font-weight: 600;
@@ -1187,8 +1061,9 @@ const APP_CSS = `
 
   .dsn-app__lane-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2, 8px);
+    gap: 4px var(--space-2, 8px);
     flex: 0 0 auto;
     min-height: 36px;
     padding: 4px var(--space-3, 12px);
@@ -1199,8 +1074,8 @@ const APP_CSS = `
     display: flex;
     align-items: center;
     gap: 6px;
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 180px;
+    min-width: 140px;
   }
   .dsn-app__search-label {
     color: var(--text-muted, #8A9DB2);
@@ -1220,9 +1095,22 @@ const APP_CSS = `
     font: inherit;
     font-size: var(--text-xs, 0.75rem);
   }
-  .dsn-app__search input:focus-visible {
+  .dsn-app__search input:focus-visible,
+  .dsn-app__select select:focus-visible {
     outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8);
     outline-offset: 1px;
+  }
+  .dsn-app__select { display: flex; flex: 0 0 auto; min-width: 0; }
+  .dsn-app__select select {
+    height: 26px;
+    max-width: 180px;
+    padding: 0 6px;
+    border: 1px solid var(--border-control, #5A718F);
+    border-radius: var(--radius-xs, 2px);
+    background: var(--bg-surface-inset, #080C10);
+    color: var(--text-primary, #E6EDF5);
+    font: inherit;
+    font-size: var(--text-xs, 0.75rem);
   }
   .dsn-app__toolbar-button {
     flex: 0 0 auto;
@@ -1238,6 +1126,11 @@ const APP_CSS = `
   }
   .dsn-app__toolbar-button:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
   .dsn-app__toolbar-button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .dsn-app__toolbar-button[data-active="true"] {
+    border-color: var(--signal-amber, #FBBF24);
+    background: var(--signal-amber-tint, #33240B);
+    color: var(--signal-amber, #FBBF24);
+  }
   .dsn-app__toolbar-button--danger {
     border-color: var(--signal-red, #F87171);
     color: var(--signal-red-text, #FCA5A5);
@@ -1359,7 +1252,6 @@ const APP_CSS = `
       grid-template-columns: minmax(260px, 30%) minmax(0, 70%);
     }
   }
-  .dsn-app[data-focus-mode="true"] .dsn-topology__flow { display: none; }
 
   @media (prefers-reduced-motion: reduce) {
     .dsn-app__banner-button,

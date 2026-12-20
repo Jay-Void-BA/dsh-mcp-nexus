@@ -2,6 +2,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -29,6 +31,10 @@ pub const DEFAULT_SQLITE_MAX_MB: u64 = 256;
 pub const DEFAULT_SQLITE_RETENTION_DAYS: u64 = 14;
 pub const APPROVAL_MODE_ASK: &str = "ask";
 pub const APPROVAL_MODE_REJECT: &str = "reject";
+pub const DEFAULT_MAX_CONTINUATION_ROUNDS: u32 = 2;
+pub const MAX_CONTINUATION_ROUNDS_LIMIT: u32 = 5;
+pub const DEFAULT_RESPONSE_IDLE_TIMEOUT_MS: u64 = 600_000;
+pub const DEFAULT_RECENT_SESSION_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -72,6 +78,20 @@ pub struct CliArgs {
         default_value_t = DEFAULT_MAX_LIVE_WORKERS
     )]
     pub max_live_workers: usize,
+
+    #[arg(
+        long,
+        env = "DSH_NEXUS_MAX_CONTINUATION_ROUNDS",
+        default_value_t = DEFAULT_MAX_CONTINUATION_ROUNDS
+    )]
+    pub max_continuation_rounds: u32,
+
+    #[arg(
+        long,
+        env = "DSH_NEXUS_RESPONSE_IDLE_TIMEOUT_MS",
+        default_value_t = DEFAULT_RESPONSE_IDLE_TIMEOUT_MS
+    )]
+    pub response_idle_timeout_ms: u64,
 
     #[arg(long, env = "DSH_NEXUS_DB")]
     pub db_path: Option<PathBuf>,
@@ -131,6 +151,10 @@ pub struct RuntimeConfig {
     pub spawn_jitter_ms: u64,
     pub idle_ttl_secs: u64,
     pub max_live_workers: usize,
+    #[serde(default = "default_max_continuation_rounds")]
+    pub max_continuation_rounds: u32,
+    #[serde(default = "default_response_idle_timeout_ms")]
+    pub response_idle_timeout_ms: u64,
     pub upstream_url: String,
     pub dsh_bin: String,
     pub sqlite_max_mb: u64,
@@ -154,6 +178,14 @@ pub fn default_exports_path() -> PathBuf {
     home.join(".dsh").join("mcp-expose").join("exports.json")
 }
 
+fn default_max_continuation_rounds() -> u32 {
+    DEFAULT_MAX_CONTINUATION_ROUNDS
+}
+
+fn default_response_idle_timeout_ms() -> u64 {
+    DEFAULT_RESPONSE_IDLE_TIMEOUT_MS
+}
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
@@ -163,6 +195,8 @@ impl Default for RuntimeConfig {
             spawn_jitter_ms: DEFAULT_SPAWN_JITTER_MS,
             idle_ttl_secs: DEFAULT_IDLE_TTL_SECS,
             max_live_workers: DEFAULT_MAX_LIVE_WORKERS,
+            max_continuation_rounds: DEFAULT_MAX_CONTINUATION_ROUNDS,
+            response_idle_timeout_ms: DEFAULT_RESPONSE_IDLE_TIMEOUT_MS,
             upstream_url: DEFAULT_UPSTREAM_URL.to_string(),
             dsh_bin: DEFAULT_DSH_BIN.to_string(),
             sqlite_max_mb: DEFAULT_SQLITE_MAX_MB,
@@ -185,6 +219,8 @@ impl RuntimeConfig {
             spawn_jitter_ms: args.spawn_jitter_ms,
             idle_ttl_secs: args.idle_ttl_secs,
             max_live_workers: args.max_live_workers,
+            max_continuation_rounds: args.max_continuation_rounds,
+            response_idle_timeout_ms: args.response_idle_timeout_ms,
             upstream_url: args.upstream_url.clone(),
             dsh_bin: args.dsh_bin.clone(),
             sqlite_max_mb: args.sqlite_max_mb,
@@ -237,6 +273,9 @@ impl RuntimeConfig {
             self.default_timeout_ms = self.max_timeout_ms;
         }
         self.idle_ttl_secs = self.idle_ttl_secs.max(1);
+        self.max_continuation_rounds = self
+            .max_continuation_rounds
+            .min(MAX_CONTINUATION_ROUNDS_LIMIT);
         self.sqlite_max_mb = self.sqlite_max_mb.max(1);
         self.sqlite_retention_days = self.sqlite_retention_days.max(1);
         self.auth_token = self
@@ -589,10 +628,18 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
 }
 
 fn write_tmp_and_rename(tmp_path: &Path, target: &Path, content: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp_path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp_path)?;
+    #[cfg(unix)]
+    {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(content)?;
     file.sync_all()?;
     drop(file);
@@ -1142,5 +1189,68 @@ mod tests {
         }
         .normalized();
         assert!(normalized.auth_token.is_none());
+    }
+
+    #[test]
+    fn continuation_rounds_clamp_to_supported_range() {
+        let too_high = RuntimeConfig {
+            max_continuation_rounds: 99,
+            ..RuntimeConfig::default()
+        }
+        .normalized();
+        assert_eq!(
+            too_high.max_continuation_rounds,
+            MAX_CONTINUATION_ROUNDS_LIMIT
+        );
+
+        let zero = RuntimeConfig {
+            max_continuation_rounds: 0,
+            ..RuntimeConfig::default()
+        }
+        .normalized();
+        assert_eq!(zero.max_continuation_rounds, 0);
+
+        let defaults = RuntimeConfig::default();
+        assert_eq!(
+            defaults.max_continuation_rounds,
+            DEFAULT_MAX_CONTINUATION_ROUNDS
+        );
+    }
+
+    #[test]
+    fn response_idle_timeout_defaults_and_zero_disables() {
+        let defaults = RuntimeConfig::default();
+        assert_eq!(
+            defaults.response_idle_timeout_ms,
+            DEFAULT_RESPONSE_IDLE_TIMEOUT_MS
+        );
+
+        let disabled = RuntimeConfig {
+            response_idle_timeout_ms: 0,
+            ..RuntimeConfig::default()
+        }
+        .normalized();
+        assert_eq!(disabled.response_idle_timeout_ms, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_file_permissions_are_owner_only() {
+        let dir = temp_patch_dir();
+        let patch_path = write_patch(&dir, CORDIS_SEQUENCE_PATCH);
+        let guard = PatchOverlayGuard::from_path(&patch_path);
+        let overlay_path = guard
+            .overlay_path()
+            .expect("cordis patch must produce an overlay")
+            .to_path_buf();
+        let mode = fs::metadata(&overlay_path)
+            .expect("overlay metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "overlay must be owner-only");
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

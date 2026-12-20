@@ -2,6 +2,7 @@
 name = "dsh-mcp-nexus"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "dsh_mcp_nexus"

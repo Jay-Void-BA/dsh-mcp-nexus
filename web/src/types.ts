@@ -49,6 +49,14 @@ export type SessionMode = 'sync' | 'batch';
 
 export type ConflictSeverity = 'shared' | 'write_risk';
 
+/** ACP stop reason vocabulary frozen for BP0-1 / P0-2. */
+export type StopReason =
+  | 'end_turn'
+  | 'max_tokens'
+  | 'max_turn_requests'
+  | 'refusal'
+  | 'cancelled';
+
 /* ----------------------------------------------------------------------------
    Core entities (src/models.rs)
    -------------------------------------------------------------------------- */
@@ -72,6 +80,18 @@ export interface SessionSummary {
   duration_ms: number;
   prompt_preview: string;
   last_summary: string;
+  /** Latest assistant output text; never mixed with agent_thought_chunk. */
+  last_thought_preview?: string | null;
+  stop_reason?: StopReason | null;
+  truncated_incomplete?: boolean;
+  /** Number of automatic continuation rounds attempted (0..=2). */
+  continuation_rounds?: number;
+  /** Alias aligned with the Rust wire field. */
+  auto_continue_rounds?: number;
+  auto_continue_active?: boolean;
+  thought_chars?: number;
+  message_chars?: number;
+  auth_enabled?: boolean;
   active_tool?: string | null;
   active_turn_id?: string | null;
   tool_call_count: number;
@@ -203,6 +223,9 @@ export interface GatewayConfig {
   approval_policy: ApprovalPolicy;
   default_provider: string;
   default_model: string;
+  max_continuation_rounds?: number;
+  response_idle_timeout_ms?: number;
+  exports_path?: string | null;
 }
 
 export interface RuntimeConfig {
@@ -219,11 +242,16 @@ export interface RuntimeConfig {
   approval_policy: ApprovalPolicy;
   default_provider: string;
   default_model: string;
+  max_continuation_rounds?: number;
+  response_idle_timeout_ms?: number;
+  exports_path?: string | null;
 }
 
 export interface GatewayMeta {
   server: string;
   version: string;
+  /** Unique process boot id; changes on every gateway restart (P0-6). */
+  boot_id?: string;
   bind_addr: string;
   pid: number;
   started_at_ms: number;
@@ -242,6 +270,7 @@ export interface GatewayMeta {
 
 export interface SnapshotResponse {
   snapshot_seq: number;
+  boot_id?: string;
   config: GatewayConfig;
   metrics_history_60s: PoolMetrics[];
   sessions_active: SessionSummary[];
@@ -255,6 +284,7 @@ export interface SnapshotResponse {
 
 export interface SystemSnapshot {
   snapshot_seq: number;
+  boot_id?: string;
   config: RuntimeConfig;
   metrics_history_60s: PoolMetrics[];
   sessions_active: SessionSummary[];
@@ -301,6 +331,7 @@ export interface SessionEventsResponse {
 export interface HealthResponse {
   status: string;
   version: string;
+  boot_id?: string;
   pid: number;
   started_at_ms: number;
   uptime_ms: number;
@@ -359,6 +390,16 @@ export interface SessionLifecyclePayload {
   pending_approval_count: number;
   duration_ms: number;
   pid: number | null;
+  last_summary?: string;
+  last_thought_preview?: string | null;
+  stop_reason?: StopReason | null;
+  truncated_incomplete?: boolean;
+  continuation_rounds?: number;
+  auto_continue_rounds?: number;
+  auto_continue_active?: boolean;
+  thought_chars?: number;
+  message_chars?: number;
+  auth_enabled?: boolean;
 }
 
 export type SessionUpdateKind =
@@ -473,6 +514,8 @@ export type SyncControlPhase = 'replay_start' | 'replay_end' | 'gap_exceeded';
 
 export interface SyncControlPayload {
   phase: SyncControlPhase;
+  /** Unique gateway process boot id (P0-6). */
+  boot_id?: string;
   from_seq?: number;
   to_seq?: number;
   dropped_count?: number;
@@ -679,6 +722,12 @@ export type ConnectionState =
   | 'resyncing'
   | 'offline_manual';
 
+/** Token auth status frozen for TokenAuthModal (P0-7). */
+export interface AuthState {
+  unauthorized: boolean;
+  tokenPresent: boolean;
+}
+
 export type NavView = 'live' | 'history';
 
 /** WebSocket unified envelope (UI_UX_SPEC §5.1). */
@@ -729,4 +778,3 @@ export interface ToastMessage {
   tone: 'neutral' | 'success' | 'warning' | 'danger';
   text: string;
 }
-

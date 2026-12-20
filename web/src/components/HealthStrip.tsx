@@ -1,4 +1,13 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { Icon } from "./Icons";
 import type { PoolMetrics, WorkspaceConflict } from "../types";
 import {
@@ -20,11 +29,14 @@ export interface HealthStripProps {
   /** Fixed-length ring of 1 Hz pool samples (at most 300 values). */
   metricsRing?: readonly PoolMetrics[];
   conflicts?: readonly WorkspaceConflict[];
-  focusMode?: boolean;
   /** Filters the swimlanes down to write-conflict workspaces. */
   onFilterConflicts: () => void;
   className?: string;
 }
+
+/* Stable empty references so `useMemo`/`memo` do not churn on every render. */
+const EMPTY_RING: readonly PoolMetrics[] = [];
+const EMPTY_CONFLICTS: readonly WorkspaceConflict[] = [];
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -36,8 +48,8 @@ function formatErrorRate(rate: number): string {
   return (percent >= 10 ? percent.toFixed(0) : percent.toFixed(1)) + "%";
 }
 
-function tokenColor(canvas: HTMLCanvasElement, variable: string): string {
-  const value = getComputedStyle(canvas).getPropertyValue(variable).trim();
+function tokenColor(style: CSSStyleDeclaration, variable: string): string {
+  const value = style.getPropertyValue(variable).trim();
   return value || "transparent";
 }
 
@@ -51,19 +63,23 @@ function drawTelemetry(
   if (width < 8 || height < 8) return;
 
   const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
-  canvas.width = Math.max(1, Math.round(width * dpr));
-  canvas.height = Math.max(1, Math.round(height * dpr));
+  const pixelWidth = Math.max(1, Math.round(width * dpr));
+  const pixelHeight = Math.max(1, Math.round(height * dpr));
+  // Re-assigning the same bitmap size forces a full canvas reset; only touch
+  // the backing store when the CSS box or the device pixel ratio really moved.
+  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
   const style = getComputedStyle(canvas);
-  const grid = tokenColor(canvas, "--border-subtle");
-  const cyan = tokenColor(canvas, "--signal-cyan");
-  const muted = tokenColor(canvas, "--text-muted");
-  const orange = tokenColor(canvas, "--signal-orange");
-  const inset = tokenColor(canvas, "--bg-surface-inset");
+  const grid = tokenColor(style, "--border-subtle");
+  const cyan = tokenColor(style, "--signal-cyan");
+  const muted = tokenColor(style, "--text-muted");
+  const orange = tokenColor(style, "--signal-orange");
+  const inset = tokenColor(style, "--bg-surface-inset");
 
   ctx.fillStyle = inset;
   ctx.fillRect(0, 0, width, height);
@@ -169,9 +185,33 @@ interface TelemetryCanvasProps {
   emptyText: string;
 }
 
-function TelemetryCanvas({ points, paused, label, emptyText }: TelemetryCanvasProps) {
+const TelemetryCanvas = memo(function TelemetryCanvas({
+  points,
+  paused,
+  label,
+  emptyText,
+}: TelemetryCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [revision, setRevision] = useState(0);
+  const frameRef = useRef<number | null>(null);
+  const drawRef = useRef<() => void>(() => {});
+
+  // Paint through requestAnimationFrame so a burst of ring updates or resize
+  // callbacks collapses into one DPR-correct repaint per frame.
+  const schedule = useCallback(() => {
+    if (frameRef.current !== null) return;
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null;
+      drawRef.current();
+    });
+  }, []);
+
+  useEffect(() => {
+    drawRef.current = () => {
+      const canvas = canvasRef.current;
+      if (canvas) drawTelemetry(canvas, points, emptyText);
+    };
+    schedule();
+  }, [points, emptyText, schedule]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -179,39 +219,36 @@ function TelemetryCanvas({ points, paused, label, emptyText }: TelemetryCanvasPr
     const host = canvas.parentElement;
     if (!host) return;
     const observer = typeof ResizeObserver !== "undefined"
-      ? new ResizeObserver(() => setRevision((value) => value + 1))
+      ? new ResizeObserver(() => schedule())
       : null;
     observer?.observe(host);
-    const onResize = () => setRevision((value) => value + 1);
-    window.addEventListener("resize", onResize);
+    window.addEventListener("resize", schedule);
     return () => {
       observer?.disconnect();
-      window.removeEventListener("resize", onResize);
+      window.removeEventListener("resize", schedule);
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
     };
-  }, []);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    drawTelemetry(canvas, points, emptyText);
-  }, [points, revision, paused, emptyText]);
+  }, [schedule]);
 
   return (
     <canvas
       ref={canvasRef}
       className="dsh-health__canvas"
       data-paused={paused}
+      data-empty={points.length === 0}
       role="img"
       aria-label={label}
     />
   );
-}
+});
 
-export function HealthStrip({
+function HealthStripComponent({
   metrics = null,
-  metricsRing = [],
-  conflicts = [],
-  focusMode = false,
+  metricsRing = EMPTY_RING,
+  conflicts = EMPTY_CONFLICTS,
   onFilterConflicts,
   className,
 }: HealthStripProps) {
@@ -239,8 +276,6 @@ export function HealthStrip({
     () => conflicts.filter((conflict) => conflict.severity === "shared"),
     [conflicts],
   );
-
-  if (focusMode) return null;
 
   const running = latest?.running ?? 0;
   const queued = latest?.queued ?? 0;
@@ -306,14 +341,18 @@ export function HealthStrip({
   const fdRatio = latest && latest.fd_limit > 0 ? latest.open_fds / latest.fd_limit : 0;
   const fdTone = fdRatio >= 0.9 ? "var(--signal-red)" : fdRatio >= 0.8 ? "var(--signal-amber)" : "var(--text-primary)";
 
-  const togglePause = () => {
+  const togglePause = useCallback(() => {
     if (paused) {
       setPaused(false);
       return;
     }
     frozenPoints.current = points;
     setPaused(true);
-  };
+  }, [paused, points]);
+
+  const toggleExpanded = useCallback(() => {
+    setExpanded((value) => !value);
+  }, []);
 
   return (
     <section
@@ -326,9 +365,15 @@ export function HealthStrip({
         .dsh-health {
           display: flex;
           flex-direction: column;
-          flex: 0 0 var(--health-strip-height, 64px);
-          height: var(--health-strip-height, 64px);
-          min-height: var(--health-strip-height, 64px);
+          /* Rigid 64px rail: never derives its height from a shrinkable
+             variable, so Safari cannot compress or collapse the strip. */
+          flex: 0 0 64px;
+          flex-shrink: 0;
+          width: 100%;
+          max-width: 100%;
+          height: 64px;
+          min-height: 64px;
+          max-height: 64px;
           overflow: hidden;
           background: var(--bg-surface);
           border-bottom: 1px solid var(--border-default);
@@ -341,6 +386,7 @@ export function HealthStrip({
           flex: 0 0 180px;
           height: 180px;
           min-height: 180px;
+          max-height: 180px;
         }
         .dsh-health button { font: inherit; }
         .dsh-health button:focus-visible {
@@ -420,9 +466,10 @@ export function HealthStrip({
           align-items: center;
           justify-content: center;
           gap: 3px;
-          min-height: 20px;
+          min-height: 24px;
+          min-width: 24px;
           margin-left: auto;
-          padding: 0 5px;
+          padding: 0 6px;
           border: 1px solid var(--border-subtle);
           border-radius: var(--radius-xs);
           background: transparent;
@@ -434,7 +481,7 @@ export function HealthStrip({
         .dsh-health__chart-button:hover { background: var(--bg-hover); color: var(--text-primary); }
         .dsh-health__chart-host {
           position: relative;
-          height: 20px;
+          height: 24px;
           min-height: 0;
           overflow: hidden;
           border: 1px solid var(--border-subtle);
@@ -443,6 +490,7 @@ export function HealthStrip({
         }
         .dsh-health[data-expanded="true"] .dsh-health__chart-host { height: 54px; }
         .dsh-health__canvas { display: block; width: 100%; height: 100%; }
+        .dsh-health__canvas[data-empty="true"] { opacity: 0.92; }
         .dsh-health__summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); color: var(--text-muted); font-family: var(--font-mono); font-size: 9px; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .dsh-health__summary[data-error="true"] { color: var(--signal-red-text); }
         .dsh-health__side { display: flex; align-items: center; gap: var(--space-2); justify-content: flex-end; min-width: 0; }
@@ -501,17 +549,6 @@ export function HealthStrip({
         .dsh-health__conflict-row[data-severity="write_risk"] { color: var(--signal-orange); }
         .dsh-health__conflict-row span { min-width: 0; white-space: nowrap; }
         .dsh-health__conflict-row span:last-child { overflow: hidden; text-overflow: ellipsis; }
-        .dsh-health__sr {
-          position: absolute;
-          width: 1px;
-          height: 1px;
-          padding: 0;
-          margin: -1px;
-          overflow: hidden;
-          clip: rect(0, 0, 0, 0);
-          white-space: nowrap;
-          border: 0;
-        }
         @media (max-width: 1279px) {
           .dsh-health__process { display: none; }
           .dsh-health[data-expanded="true"] .dsh-health__process { display: inline-flex; }
@@ -626,7 +663,7 @@ export function HealthStrip({
             className="dsh-health__expand"
             aria-expanded={expanded}
             aria-controls={detailsId}
-            onClick={() => setExpanded((value) => !value)}
+            onClick={toggleExpanded}
             aria-label={expanded ? t("action.collapseDetails") : t("action.expandDetails")}
             title={expanded ? t("action.collapseDetails") : t("action.expandDetails")}
           >
@@ -704,7 +741,9 @@ export function HealthStrip({
           </div>
         </div>
       ) : null}
-      <span className="dsh-health__sr">{chartLabel}</span>
     </section>
   );
 }
+
+/** Memoised leaf: 1 Hz metrics ticks no longer reconcile unrelated parents. */
+export const HealthStrip = memo(HealthStripComponent);

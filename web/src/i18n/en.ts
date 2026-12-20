@@ -628,6 +628,66 @@ export const en = {
     "Could not resolve this approval. The queue was not changed; retry once.",
   "errors.rejectAll":
     "Could not reject all pending approvals. Retry after checking the gateway connection.",
+
+  /* ------------------------------------------------------------------------
+     Truncation, continuation, thought/output separation (P0-2)
+     ---------------------------------------------------------------------- */
+  "session.truncated_incomplete": "Truncated incomplete",
+  "session.truncated_incompleteHint":
+    "The worker stopped before producing a complete response (stop reason: {reason}).",
+  "session.autoContinuing": "Auto-continuing ({round}/{max})",
+  "session.autoContinuingAria":
+    "Automatic continuation round {round} of {max} in progress",
+  "session.autoContinueExhausted":
+    "Auto-continuation limit ({max}) reached; " +
+    "output may be incomplete.",
+  "session.thoughtPreview": "Thought preview",
+  "session.lastOutput": "Last output",
+  "session.stopReason": "Stop reason",
+  "session.stopReason.end_turn": "End turn",
+  "session.stopReason.max_tokens": "Max tokens",
+  "session.stopReason.max_turn_requests": "Max turn requests",
+  "session.stopReason.refusal": "Refusal",
+  "session.stopReason.cancelled": "Cancelled",
+  "session.thoughtChars": "{count} thought chars",
+  "session.messageChars": "{count} output chars",
+
+  /* ------------------------------------------------------------------------
+     Token authentication modal and 401 handling (P0-7)
+     ---------------------------------------------------------------------- */
+  "auth.title": "Gateway authentication",
+  "auth.unauthorizedTitle": "Authentication required",
+  "auth.unauthorizedBody":
+    "The gateway rejected this session's credentials (HTTP 401). " +
+    "Enter the access token configured for --token to reconnect.",
+  "auth.tokenLabel": "Access token",
+  "auth.tokenPlaceholder": "Paste gateway token",
+  "auth.tokenInputAria": "Gateway access token (masked input)",
+  "auth.submit": "Authenticate",
+  "auth.submitting": "Authenticating...",
+  "auth.clear": "Clear token",
+  "auth.closeAria": "Close authentication dialog",
+  "auth.invalid": "Invalid token. Check the token and try again.",
+  "auth.requiredBanner": "Authentication required",
+  "auth.requiredDetail":
+    "Live reconnection is paused until a valid access token is provided.",
+  "auth.tokenStored": "Token saved for this browser session only.",
+  "auth.tokenCleared": "Stored token cleared.",
+  "auth.sessionOnlyNote":
+    "The token is kept in sessionStorage only and is never written to localStorage or logs.",
+
+  /* ------------------------------------------------------------------------
+     Snapshot timeout and retry (P0-3)
+     ---------------------------------------------------------------------- */
+  "toast.snapshotTimeout.title": "Snapshot request timed out",
+  "notice.snapshotTimeout":
+    "Snapshot request timed out after {timeoutMs} ms. Retry or resync the snapshot.",
+  "notice.resyncTimeout":
+    "Snapshot resync timed out after {timeoutMs} ms. Check gateway health and retry.",
+  "action.retry": "Retry",
+  "banner.authRequiredTitle": "Authentication required",
+  "banner.authRequiredBody":
+    "The gateway returned HTTP 401. Reconnection is paused until a valid access token is provided.",
 } as const;
 
 /**

@@ -1,6 +1,11 @@
 # CNB pipeline for dsh-mcp-nexus.
 # This file intentionally declares only manual/API events (api_trigger_* and
 # web_trigger_*). No automatic Git event is configured here.
+#
+# Every trigger keeps a single stage-build-and-test stage (CNB_EXPECTED_STAGES=1
+# in .github/workflows/cnb-first-dispatch.yml). The red/blue production gates
+# G1-G7 run inside that single stage, and all build artifacts stay under
+# /tmp/build so /workspace stays pristine for CNB git-backup.
 "**":
   api_trigger_build_devpool:
     - name: build-devpool
@@ -35,7 +40,7 @@
               /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
               /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
 
-            # Node 22 is only needed for the optional web console build.
+            # Node 22 is only needed for the web console test/typecheck/build gates.
             if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
@@ -56,55 +61,115 @@
             cp -a /workspace /tmp/build/src
             cd /tmp/build/src
 
-            if [ -f web/package.json ]; then
-              rm -rf /tmp/build/web
-              cp -a web /tmp/build/web
-              cd /tmp/build/web
-              if [ -f pnpm-lock.yaml ]; then
-                pnpm install --frozen-lockfile
-              else
-                pnpm install
-              fi
-              pnpm run > /tmp/build/pnpm-scripts.txt
-              if grep -q 'typecheck' /tmp/build/pnpm-scripts.txt; then
-                pnpm run typecheck
-              else
-                echo "No typecheck script declared in web/package.json; skipping."
-              fi
-              pnpm run build
-              rm -rf /tmp/build/src/web/dist
-              mkdir -p /tmp/build/src/web
-              cp -a /tmp/build/web/dist /tmp/build/src/web/dist
-              cd /tmp/build/src
-            else
-              echo "web/package.json is absent; using the checked-in web/dist placeholder."
+            # ===== G1: license & security static gate =====
+            echo "==> G1: license & security static gate"
+            if [ ! -f LICENSE ] || ! grep -q "MIT License" LICENSE; then
+              echo "ERROR: G1 failed: LICENSE missing or does not contain 'MIT License'." >&2
+              exit 1
             fi
+            if [ ! -f web/index.html ] || [ ! -d web/src ]; then
+              echo "ERROR: G1 failed: web/index.html or web/src is missing." >&2
+              exit 1
+            fi
+            cdn_hits="$(grep -rnE 'https://cdn|fonts\.googleapis\.com|unpkg\.com|jsdelivr' web/index.html web/src --exclude-dir=__tests__ --exclude='redblue_*' 2>/dev/null || true)"
+            if [ -n "$cdn_hits" ]; then
+              echo "ERROR: G1 failed: external CDN reference found in web frontend." >&2
+              printf '%s\n' "$cdn_hits" >&2
+              exit 1
+            fi
+            key_hits="$(grep -rnE 'BEGIN PRIVATE KEY|BEGIN RSA PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$key_hits" ]; then
+              echo "ERROR: G1 failed: private key marker found in repository." >&2
+              printf '%s\n' "$key_hits" >&2
+              exit 1
+            fi
+            vendor_hits="$(grep -rniE 'huawei|huaweicloud|harmonyos|hisilicon' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$vendor_hits" ]; then
+              echo "ERROR: G1 failed: forbidden vendor/SDK reference found in repository." >&2
+              printf '%s\n' "$vendor_hits" >&2
+              exit 1
+            fi
+            echo "G1: license, CDN, private-key and vendor checks passed."
 
+            # ===== G2: frontend red-team tests, typecheck and build =====
+            echo "==> G2: frontend tests, typecheck and build"
+            if [ ! -f web/package.json ]; then
+              echo "ERROR: G2 failed: web/package.json is missing." >&2
+              exit 1
+            fi
+            rm -rf /tmp/build/web
+            cp -a web /tmp/build/web
+            cd /tmp/build/web
+            rm -rf node_modules dist
+            pnpm install --no-frozen-lockfile
+            pnpm test
+            pnpm run typecheck
+            pnpm run build
+            rm -rf /tmp/build/src/web/dist
+            mkdir -p /tmp/build/src/web
+            cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+            cd /tmp/build/src
+            echo "G2: frontend tests, typecheck and build passed."
+
+            # ===== G3: Rust format & clippy zero-warning gate =====
+            echo "==> G3: cargo fmt & clippy"
             rustup component add rustfmt clippy
             cargo fmt --check
             cargo clippy --all-targets -- -D warnings
-            cargo test --all-targets
-            cargo build --release
+            echo "G3: rustfmt and clippy passed."
 
-            cp "$CARGO_TARGET_DIR/release/dsh-mcp-nexus" /tmp/build/dsh-mcp-nexus-linux-arm64
+            # ===== G4: Rust full test suite (incl. redblue_* suites) =====
+            echo "==> G4: cargo test --all-targets"
+            cargo test --all-targets
+            echo "G4: cargo test passed."
+
+            # ===== G5: Release build & binary verification =====
+            echo "==> G5: cargo build --release & binary verification"
+            cargo build --release
+            bin_path="$CARGO_TARGET_DIR/release/dsh-mcp-nexus"
+            if [ ! -x "$bin_path" ]; then
+              echo "ERROR: G5 failed: $bin_path was not produced or is not executable." >&2
+              exit 1
+            fi
+            cp "$bin_path" /tmp/build/dsh-mcp-nexus-linux-arm64
             chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            bin_size="$(wc -c < /tmp/build/dsh-mcp-nexus-linux-arm64 | tr -d ' ')"
+            echo "Release binary size: ${bin_size} bytes"
             sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
             cat /tmp/build/SHA256SUMS
+            echo "G5: release binary verified."
 
-            # Keep the checkout pristine for CNB git-backup.
-            git -C /workspace checkout -- . >/dev/null 2>&1 || true
-            git -C /workspace clean -fd >/dev/null 2>&1 || true
-            # 失败即关闭：git status 本身失败（例如 dubious ownership）不能被当成
-            # “工作区为空”而静默放行。
+            # ===== G6: orphan process check =====
+            echo "==> G6: orphan process check"
+            if command -v ps >/dev/null 2>&1; then
+              orphan_hits="$(ps -eo pid=,ppid=,args= 2>/dev/null | grep -E 'dsh-mcp-nexus|dsh_mock|mock_server|mock-server' | grep -v -E 'grep|/bin/sh|cnb\.yml' || true)"
+              if [ -n "$orphan_hits" ]; then
+                echo "WARNING: G6 found residual dsh/mock processes (non-blocking):" >&2
+                printf '%s\n' "$orphan_hits" >&2
+              else
+                echo "G6: no residual dsh/mock processes."
+              fi
+            else
+              echo "G6: ps not available; skipping orphan process scan."
+            fi
+
+            # ===== G7: /workspace zero-dirty-files gate =====
+            echo "==> G7: /workspace hygiene gate"
+            rm -rf /workspace/web/node_modules /workspace/web/dist
             if ! workspace_status="$(git -C /workspace status --porcelain)"; then
-              echo "ERROR: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              echo "ERROR: G7 failed: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
               exit 1
             fi
             if [ -n "$workspace_status" ]; then
-              echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
+              echo "ERROR: G7 failed: /workspace is dirty; CNB git-backup would be polluted." >&2
               printf '%s\n' "$workspace_status" >&2
               exit 1
             fi
+            echo "G7: /workspace is clean."
 
   api_trigger_build_cipool:
     - name: build-cipool
@@ -138,7 +203,7 @@
               /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
               /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
 
-            # Node 22 is only needed for the optional web console build.
+            # Node 22 is only needed for the web console test/typecheck/build gates.
             if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
@@ -159,55 +224,115 @@
             cp -a /workspace /tmp/build/src
             cd /tmp/build/src
 
-            if [ -f web/package.json ]; then
-              rm -rf /tmp/build/web
-              cp -a web /tmp/build/web
-              cd /tmp/build/web
-              if [ -f pnpm-lock.yaml ]; then
-                pnpm install --frozen-lockfile
-              else
-                pnpm install
-              fi
-              pnpm run > /tmp/build/pnpm-scripts.txt
-              if grep -q 'typecheck' /tmp/build/pnpm-scripts.txt; then
-                pnpm run typecheck
-              else
-                echo "No typecheck script declared in web/package.json; skipping."
-              fi
-              pnpm run build
-              rm -rf /tmp/build/src/web/dist
-              mkdir -p /tmp/build/src/web
-              cp -a /tmp/build/web/dist /tmp/build/src/web/dist
-              cd /tmp/build/src
-            else
-              echo "web/package.json is absent; using the checked-in web/dist placeholder."
+            # ===== G1: license & security static gate =====
+            echo "==> G1: license & security static gate"
+            if [ ! -f LICENSE ] || ! grep -q "MIT License" LICENSE; then
+              echo "ERROR: G1 failed: LICENSE missing or does not contain 'MIT License'." >&2
+              exit 1
             fi
+            if [ ! -f web/index.html ] || [ ! -d web/src ]; then
+              echo "ERROR: G1 failed: web/index.html or web/src is missing." >&2
+              exit 1
+            fi
+            cdn_hits="$(grep -rnE 'https://cdn|fonts\.googleapis\.com|unpkg\.com|jsdelivr' web/index.html web/src --exclude-dir=__tests__ --exclude='redblue_*' 2>/dev/null || true)"
+            if [ -n "$cdn_hits" ]; then
+              echo "ERROR: G1 failed: external CDN reference found in web frontend." >&2
+              printf '%s\n' "$cdn_hits" >&2
+              exit 1
+            fi
+            key_hits="$(grep -rnE 'BEGIN PRIVATE KEY|BEGIN RSA PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$key_hits" ]; then
+              echo "ERROR: G1 failed: private key marker found in repository." >&2
+              printf '%s\n' "$key_hits" >&2
+              exit 1
+            fi
+            vendor_hits="$(grep -rniE 'huawei|huaweicloud|harmonyos|hisilicon' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$vendor_hits" ]; then
+              echo "ERROR: G1 failed: forbidden vendor/SDK reference found in repository." >&2
+              printf '%s\n' "$vendor_hits" >&2
+              exit 1
+            fi
+            echo "G1: license, CDN, private-key and vendor checks passed."
 
+            # ===== G2: frontend red-team tests, typecheck and build =====
+            echo "==> G2: frontend tests, typecheck and build"
+            if [ ! -f web/package.json ]; then
+              echo "ERROR: G2 failed: web/package.json is missing." >&2
+              exit 1
+            fi
+            rm -rf /tmp/build/web
+            cp -a web /tmp/build/web
+            cd /tmp/build/web
+            rm -rf node_modules dist
+            pnpm install --no-frozen-lockfile
+            pnpm test
+            pnpm run typecheck
+            pnpm run build
+            rm -rf /tmp/build/src/web/dist
+            mkdir -p /tmp/build/src/web
+            cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+            cd /tmp/build/src
+            echo "G2: frontend tests, typecheck and build passed."
+
+            # ===== G3: Rust format & clippy zero-warning gate =====
+            echo "==> G3: cargo fmt & clippy"
             rustup component add rustfmt clippy
             cargo fmt --check
             cargo clippy --all-targets -- -D warnings
-            cargo test --all-targets
-            cargo build --release
+            echo "G3: rustfmt and clippy passed."
 
-            cp "$CARGO_TARGET_DIR/release/dsh-mcp-nexus" /tmp/build/dsh-mcp-nexus-linux-arm64
+            # ===== G4: Rust full test suite (incl. redblue_* suites) =====
+            echo "==> G4: cargo test --all-targets"
+            cargo test --all-targets
+            echo "G4: cargo test passed."
+
+            # ===== G5: Release build & binary verification =====
+            echo "==> G5: cargo build --release & binary verification"
+            cargo build --release
+            bin_path="$CARGO_TARGET_DIR/release/dsh-mcp-nexus"
+            if [ ! -x "$bin_path" ]; then
+              echo "ERROR: G5 failed: $bin_path was not produced or is not executable." >&2
+              exit 1
+            fi
+            cp "$bin_path" /tmp/build/dsh-mcp-nexus-linux-arm64
             chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            bin_size="$(wc -c < /tmp/build/dsh-mcp-nexus-linux-arm64 | tr -d ' ')"
+            echo "Release binary size: ${bin_size} bytes"
             sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
             cat /tmp/build/SHA256SUMS
+            echo "G5: release binary verified."
 
-            # Keep the checkout pristine for CNB git-backup.
-            git -C /workspace checkout -- . >/dev/null 2>&1 || true
-            git -C /workspace clean -fd >/dev/null 2>&1 || true
-            # 失败即关闭：git status 本身失败（例如 dubious ownership）不能被当成
-            # “工作区为空”而静默放行。
+            # ===== G6: orphan process check =====
+            echo "==> G6: orphan process check"
+            if command -v ps >/dev/null 2>&1; then
+              orphan_hits="$(ps -eo pid=,ppid=,args= 2>/dev/null | grep -E 'dsh-mcp-nexus|dsh_mock|mock_server|mock-server' | grep -v -E 'grep|/bin/sh|cnb\.yml' || true)"
+              if [ -n "$orphan_hits" ]; then
+                echo "WARNING: G6 found residual dsh/mock processes (non-blocking):" >&2
+                printf '%s\n' "$orphan_hits" >&2
+              else
+                echo "G6: no residual dsh/mock processes."
+              fi
+            else
+              echo "G6: ps not available; skipping orphan process scan."
+            fi
+
+            # ===== G7: /workspace zero-dirty-files gate =====
+            echo "==> G7: /workspace hygiene gate"
+            rm -rf /workspace/web/node_modules /workspace/web/dist
             if ! workspace_status="$(git -C /workspace status --porcelain)"; then
-              echo "ERROR: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              echo "ERROR: G7 failed: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
               exit 1
             fi
             if [ -n "$workspace_status" ]; then
-              echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
+              echo "ERROR: G7 failed: /workspace is dirty; CNB git-backup would be polluted." >&2
               printf '%s\n' "$workspace_status" >&2
               exit 1
             fi
+            echo "G7: /workspace is clean."
 
   web_trigger_build:
     - name: build-web
@@ -241,7 +366,7 @@
               /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
               /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
 
-            # Node 22 is only needed for the optional web console build.
+            # Node 22 is only needed for the web console test/typecheck/build gates.
             if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
@@ -262,53 +387,278 @@
             cp -a /workspace /tmp/build/src
             cd /tmp/build/src
 
-            if [ -f web/package.json ]; then
-              rm -rf /tmp/build/web
-              cp -a web /tmp/build/web
-              cd /tmp/build/web
-              if [ -f pnpm-lock.yaml ]; then
-                pnpm install --frozen-lockfile
-              else
-                pnpm install
-              fi
-              pnpm run > /tmp/build/pnpm-scripts.txt
-              if grep -q 'typecheck' /tmp/build/pnpm-scripts.txt; then
-                pnpm run typecheck
-              else
-                echo "No typecheck script declared in web/package.json; skipping."
-              fi
-              pnpm run build
-              rm -rf /tmp/build/src/web/dist
-              mkdir -p /tmp/build/src/web
-              cp -a /tmp/build/web/dist /tmp/build/src/web/dist
-              cd /tmp/build/src
-            else
-              echo "web/package.json is absent; using the checked-in web/dist placeholder."
+            # ===== G1: license & security static gate =====
+            echo "==> G1: license & security static gate"
+            if [ ! -f LICENSE ] || ! grep -q "MIT License" LICENSE; then
+              echo "ERROR: G1 failed: LICENSE missing or does not contain 'MIT License'." >&2
+              exit 1
             fi
+            if [ ! -f web/index.html ] || [ ! -d web/src ]; then
+              echo "ERROR: G1 failed: web/index.html or web/src is missing." >&2
+              exit 1
+            fi
+            cdn_hits="$(grep -rnE 'https://cdn|fonts\.googleapis\.com|unpkg\.com|jsdelivr' web/index.html web/src --exclude-dir=__tests__ --exclude='redblue_*' 2>/dev/null || true)"
+            if [ -n "$cdn_hits" ]; then
+              echo "ERROR: G1 failed: external CDN reference found in web frontend." >&2
+              printf '%s\n' "$cdn_hits" >&2
+              exit 1
+            fi
+            key_hits="$(grep -rnE 'BEGIN PRIVATE KEY|BEGIN RSA PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$key_hits" ]; then
+              echo "ERROR: G1 failed: private key marker found in repository." >&2
+              printf '%s\n' "$key_hits" >&2
+              exit 1
+            fi
+            vendor_hits="$(grep -rniE 'huawei|huaweicloud|harmonyos|hisilicon' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$vendor_hits" ]; then
+              echo "ERROR: G1 failed: forbidden vendor/SDK reference found in repository." >&2
+              printf '%s\n' "$vendor_hits" >&2
+              exit 1
+            fi
+            echo "G1: license, CDN, private-key and vendor checks passed."
 
+            # ===== G2: frontend red-team tests, typecheck and build =====
+            echo "==> G2: frontend tests, typecheck and build"
+            if [ ! -f web/package.json ]; then
+              echo "ERROR: G2 failed: web/package.json is missing." >&2
+              exit 1
+            fi
+            rm -rf /tmp/build/web
+            cp -a web /tmp/build/web
+            cd /tmp/build/web
+            rm -rf node_modules dist
+            pnpm install --no-frozen-lockfile
+            pnpm test
+            pnpm run typecheck
+            pnpm run build
+            rm -rf /tmp/build/src/web/dist
+            mkdir -p /tmp/build/src/web
+            cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+            cd /tmp/build/src
+            echo "G2: frontend tests, typecheck and build passed."
+
+            # ===== G3: Rust format & clippy zero-warning gate =====
+            echo "==> G3: cargo fmt & clippy"
             rustup component add rustfmt clippy
             cargo fmt --check
             cargo clippy --all-targets -- -D warnings
-            cargo test --all-targets
-            cargo build --release
+            echo "G3: rustfmt and clippy passed."
 
-            cp "$CARGO_TARGET_DIR/release/dsh-mcp-nexus" /tmp/build/dsh-mcp-nexus-linux-arm64
+            # ===== G4: Rust full test suite (incl. redblue_* suites) =====
+            echo "==> G4: cargo test --all-targets"
+            cargo test --all-targets
+            echo "G4: cargo test passed."
+
+            # ===== G5: Release build & binary verification =====
+            echo "==> G5: cargo build --release & binary verification"
+            cargo build --release
+            bin_path="$CARGO_TARGET_DIR/release/dsh-mcp-nexus"
+            if [ ! -x "$bin_path" ]; then
+              echo "ERROR: G5 failed: $bin_path was not produced or is not executable." >&2
+              exit 1
+            fi
+            cp "$bin_path" /tmp/build/dsh-mcp-nexus-linux-arm64
             chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            bin_size="$(wc -c < /tmp/build/dsh-mcp-nexus-linux-arm64 | tr -d ' ')"
+            echo "Release binary size: ${bin_size} bytes"
             sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
             cat /tmp/build/SHA256SUMS
+            echo "G5: release binary verified."
 
-            # Keep the checkout pristine for CNB git-backup.
-            git -C /workspace checkout -- . >/dev/null 2>&1 || true
-            git -C /workspace clean -fd >/dev/null 2>&1 || true
-            # 失败即关闭：git status 本身失败（例如 dubious ownership）不能被当成
-            # “工作区为空”而静默放行。
+            # ===== G6: orphan process check =====
+            echo "==> G6: orphan process check"
+            if command -v ps >/dev/null 2>&1; then
+              orphan_hits="$(ps -eo pid=,ppid=,args= 2>/dev/null | grep -E 'dsh-mcp-nexus|dsh_mock|mock_server|mock-server' | grep -v -E 'grep|/bin/sh|cnb\.yml' || true)"
+              if [ -n "$orphan_hits" ]; then
+                echo "WARNING: G6 found residual dsh/mock processes (non-blocking):" >&2
+                printf '%s\n' "$orphan_hits" >&2
+              else
+                echo "G6: no residual dsh/mock processes."
+              fi
+            else
+              echo "G6: ps not available; skipping orphan process scan."
+            fi
+
+            # ===== G7: /workspace zero-dirty-files gate =====
+            echo "==> G7: /workspace hygiene gate"
+            rm -rf /workspace/web/node_modules /workspace/web/dist
             if ! workspace_status="$(git -C /workspace status --porcelain)"; then
-              echo "ERROR: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              echo "ERROR: G7 failed: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
               exit 1
             fi
             if [ -n "$workspace_status" ]; then
-              echo "ERROR: /workspace is dirty; CNB git-backup would be polluted." >&2
+              echo "ERROR: G7 failed: /workspace is dirty; CNB git-backup would be polluted." >&2
               printf '%s\n' "$workspace_status" >&2
               exit 1
             fi
+            echo "G7: /workspace is clean."
+  # Optional manual-only red/blue full gate entry. It is intentionally NOT used
+  # by devpool/cipool and uses its own single stage name, so CNB_EXPECTED_STAGES=1
+  # remains accurate for the dispatched triggers above.
+  web_trigger_redblue:
+    - name: build-redblue
+      runner:
+        tags: "cnb:arch:arm64:v8"
+        cpus: 16
+      docker:
+        image: docker.io/library/rust:1-bookworm
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        CARGO_TARGET_DIR: /tmp/build/target
+        COREPACK_HOME: /tmp/build/corepack
+        PNPM_HOME: /tmp/build/pnpm
+        npm_config_cache: /tmp/build/npm-cache
+        npm_config_store_dir: /tmp/build/pnpm-store
+        XDG_CACHE_HOME: /tmp/build/cache
+        TMPDIR: /tmp/build/tmp
+      stages:
+        - name: stage-redblue
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+
+            # /workspace 由 CNB 以其他 UID 挂载；避免 git -C /workspace
+            # 报 "detected dubious ownership" 而无法校验工作区是否干净。
+            git config --global --add safe.directory /workspace || true
+
+            # All caches and artifacts stay under /tmp/build, outside /workspace,
+            # so the CNB git-backup feature never sees generated files.
+            mkdir -p /tmp/build/cargo /tmp/build/target /tmp/build/corepack \
+              /tmp/build/pnpm /tmp/build/npm-cache /tmp/build/pnpm-store \
+              /tmp/build/cache /tmp/build/tmp /tmp/build/src /tmp/build/web
+
+            # Node 22 is only needed for the web console test/typecheck/build gates.
+            if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
+              curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/build/nodesource_setup.sh
+              bash /tmp/build/nodesource_setup.sh
+              apt-get install -y --no-install-recommends nodejs
+            fi
+
+            if command -v corepack >/dev/null 2>&1; then
+              corepack enable
+              corepack prepare pnpm@10 --activate
+            else
+              npm install --global pnpm@10
+            fi
+
+            # Work on a private copy; never write build output into /workspace.
+            rm -rf /tmp/build/src
+            cp -a /workspace /tmp/build/src
+            cd /tmp/build/src
+
+            # ===== G1: license & security static gate =====
+            echo "==> G1: license & security static gate"
+            if [ ! -f LICENSE ] || ! grep -q "MIT License" LICENSE; then
+              echo "ERROR: G1 failed: LICENSE missing or does not contain 'MIT License'." >&2
+              exit 1
+            fi
+            if [ ! -f web/index.html ] || [ ! -d web/src ]; then
+              echo "ERROR: G1 failed: web/index.html or web/src is missing." >&2
+              exit 1
+            fi
+            cdn_hits="$(grep -rnE 'https://cdn|fonts\.googleapis\.com|unpkg\.com|jsdelivr' web/index.html web/src --exclude-dir=__tests__ --exclude='redblue_*' 2>/dev/null || true)"
+            if [ -n "$cdn_hits" ]; then
+              echo "ERROR: G1 failed: external CDN reference found in web frontend." >&2
+              printf '%s\n' "$cdn_hits" >&2
+              exit 1
+            fi
+            key_hits="$(grep -rnE 'BEGIN PRIVATE KEY|BEGIN RSA PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$key_hits" ]; then
+              echo "ERROR: G1 failed: private key marker found in repository." >&2
+              printf '%s\n' "$key_hits" >&2
+              exit 1
+            fi
+            vendor_hits="$(grep -rniE 'huawei|huaweicloud|harmonyos|hisilicon' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+              --exclude=.cnb.yml --exclude='redblue_*' 2>/dev/null | grep -v 'redblue_' || true)"
+            if [ -n "$vendor_hits" ]; then
+              echo "ERROR: G1 failed: forbidden vendor/SDK reference found in repository." >&2
+              printf '%s\n' "$vendor_hits" >&2
+              exit 1
+            fi
+            echo "G1: license, CDN, private-key and vendor checks passed."
+
+            # ===== G2: frontend red-team tests, typecheck and build =====
+            echo "==> G2: frontend tests, typecheck and build"
+            if [ ! -f web/package.json ]; then
+              echo "ERROR: G2 failed: web/package.json is missing." >&2
+              exit 1
+            fi
+            rm -rf /tmp/build/web
+            cp -a web /tmp/build/web
+            cd /tmp/build/web
+            rm -rf node_modules dist
+            pnpm install --no-frozen-lockfile
+            pnpm test
+            pnpm run typecheck
+            pnpm run build
+            rm -rf /tmp/build/src/web/dist
+            mkdir -p /tmp/build/src/web
+            cp -a /tmp/build/web/dist /tmp/build/src/web/dist
+            cd /tmp/build/src
+            echo "G2: frontend tests, typecheck and build passed."
+
+            # ===== G3: Rust format & clippy zero-warning gate =====
+            echo "==> G3: cargo fmt & clippy"
+            rustup component add rustfmt clippy
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            echo "G3: rustfmt and clippy passed."
+
+            # ===== G4: Rust full test suite (incl. redblue_* suites) =====
+            echo "==> G4: cargo test --all-targets"
+            cargo test --all-targets
+            echo "G4: cargo test passed."
+
+            # ===== G5: Release build & binary verification =====
+            echo "==> G5: cargo build --release & binary verification"
+            cargo build --release
+            bin_path="$CARGO_TARGET_DIR/release/dsh-mcp-nexus"
+            if [ ! -x "$bin_path" ]; then
+              echo "ERROR: G5 failed: $bin_path was not produced or is not executable." >&2
+              exit 1
+            fi
+            cp "$bin_path" /tmp/build/dsh-mcp-nexus-linux-arm64
+            chmod +x /tmp/build/dsh-mcp-nexus-linux-arm64
+            bin_size="$(wc -c < /tmp/build/dsh-mcp-nexus-linux-arm64 | tr -d ' ')"
+            echo "Release binary size: ${bin_size} bytes"
+            sha256sum /tmp/build/dsh-mcp-nexus-linux-arm64 > /tmp/build/SHA256SUMS
+            cat /tmp/build/SHA256SUMS
+            echo "G5: release binary verified."
+
+            # ===== G6: orphan process check =====
+            echo "==> G6: orphan process check"
+            if command -v ps >/dev/null 2>&1; then
+              orphan_hits="$(ps -eo pid=,ppid=,args= 2>/dev/null | grep -E 'dsh-mcp-nexus|dsh_mock|mock_server|mock-server' | grep -v -E 'grep|/bin/sh|cnb\.yml' || true)"
+              if [ -n "$orphan_hits" ]; then
+                echo "WARNING: G6 found residual dsh/mock processes (non-blocking):" >&2
+                printf '%s\n' "$orphan_hits" >&2
+              else
+                echo "G6: no residual dsh/mock processes."
+              fi
+            else
+              echo "G6: ps not available; skipping orphan process scan."
+            fi
+
+            # ===== G7: /workspace zero-dirty-files gate =====
+            echo "==> G7: /workspace hygiene gate"
+            rm -rf /workspace/web/node_modules /workspace/web/dist
+            if ! workspace_status="$(git -C /workspace status --porcelain)"; then
+              echo "ERROR: G7 failed: git -C /workspace status failed; refusing to trust workspace hygiene." >&2
+              exit 1
+            fi
+            if [ -n "$workspace_status" ]; then
+              echo "ERROR: G7 failed: /workspace is dirty; CNB git-backup would be polluted." >&2
+              printf '%s\n' "$workspace_status" >&2
+              exit 1
+            fi
+            echo "G7: /workspace is clean."
 

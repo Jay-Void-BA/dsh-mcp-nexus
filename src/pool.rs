@@ -40,7 +40,7 @@ const UPSTREAM_PROBE_INTERVAL_SECS: u64 = 5;
 const WORKER_REAPER_INTERVAL_SECS: u64 = 5;
 const SQLITE_ROTATE_INTERVAL_SECS: u64 = 300;
 const SHUTDOWN_CANCEL_GRACE_MS: u64 = 6_000;
-const RECENT_SESSION_LIMIT: usize = 50;
+const RECENT_SESSION_LIMIT: usize = crate::config::DEFAULT_RECENT_SESSION_LIMIT;
 const CANCEL_REASON_USER_CANCELLED: &str = "user_cancelled";
 const CANCEL_REASON_CLIENT_DISCONNECTED: &str = "client_disconnected";
 const CANCEL_REASON_TIMEOUT: &str = "timeout";
@@ -52,6 +52,14 @@ const ERROR_SUMMARY_REDACTED: &str = "[redacted]";
 const SECRET_TOKEN_PREFIXES: &[&str] = &["sk-", "ghp_", "github_pat_", "xoxb-", "akia"];
 const EXPORTS_FILE_VERSION: u32 = 1;
 const MAX_EXPORT_SESSION_ID_CHARS: usize = 128;
+
+fn validate_safe_session_id(id: &str) -> Result<&str, String> {
+    crate::security::validate_session_id(id)
+}
+
+fn validate_safe_batch_id(id: &str) -> Result<&str, String> {
+    crate::security::validate_batch_id(id)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunTaskRequest {
@@ -466,6 +474,7 @@ pub struct WorkerPool {
 }
 
 struct PoolInner {
+    boot_id: String,
     config: RwLock<RuntimeConfig>,
     storage: Storage,
     events: EventBus,
@@ -776,6 +785,7 @@ impl WorkerPool {
         let (worker_change_tx, _worker_change_rx) = watch::channel(0u64);
         Self {
             inner: Arc::new(PoolInner {
+                boot_id: Uuid::new_v4().to_string(),
                 config: RwLock::new(config),
                 storage,
                 events,
@@ -804,6 +814,10 @@ impl WorkerPool {
                 background_started: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.inner.boot_id
     }
 
     pub fn storage(&self) -> Storage {
@@ -1067,6 +1081,7 @@ impl WorkerPool {
 
         let conflicts = read_unpoison(&self.inner.conflicts).clone();
         let gateway_meta = GatewayMeta {
+            boot_id: self.inner.boot_id.clone(),
             server: env!("CARGO_PKG_NAME").to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             bind_addr: read_unpoison(&self.inner.bind_addr).clone(),
@@ -1081,6 +1096,7 @@ impl WorkerPool {
             dsh_bin: config.dsh_bin.clone(),
         };
         SystemSnapshot {
+            boot_id: self.inner.boot_id.clone(),
             snapshot_seq: self.inner.events.latest_seq(),
             metrics_history_60s: self.inner.metrics.history_60s(),
             config,
@@ -1112,6 +1128,7 @@ impl WorkerPool {
         let started_at_ms = self.inner.started_at_ms.load(Ordering::SeqCst);
         let now = now_ms();
         HealthResponse {
+            boot_id: self.inner.boot_id.clone(),
             status: HEALTH_STATUS_OK.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
@@ -1140,6 +1157,13 @@ impl WorkerPool {
         }
         let cwd = resolve_cwd(req.cwd.as_deref())?;
         let cfg = self.config();
+        if let Some(raw_session_id) = req.session_id.as_deref().map(str::trim) {
+            if !raw_session_id.is_empty() && validate_safe_session_id(raw_session_id).is_err() {
+                return Err(PoolError::InvalidRequest(
+                    "session_id must be a safe identifier".to_string(),
+                ));
+            }
+        }
         let provider = effective_value(req.provider.as_deref(), &cfg.default_provider);
         let model = effective_value(req.model.as_deref(), &cfg.default_model);
         let session_id = match req
@@ -1187,6 +1211,11 @@ impl WorkerPool {
                 bridge_handle = Some(self.spawn_cancel_bridge(&session_id, cancel_rx, target_tx));
             }
         }
+        let mut bridge_guard = RunSyncBridgeGuard {
+            handle: bridge_handle.take(),
+            runtime,
+            armed: true,
+        };
         let result = self
             .execute_session_turn(
                 &session_id,
@@ -1198,7 +1227,8 @@ impl WorkerPool {
                 resuming,
             )
             .await;
-        if let Some(handle) = bridge_handle {
+        bridge_guard.armed = false;
+        if let Some(handle) = bridge_guard.handle.take() {
             handle.abort();
         }
         self.store_session_result(&session_id, &result);
@@ -1212,6 +1242,12 @@ impl WorkerPool {
                 "batch must contain at least one task".to_string(),
             ));
         }
+        if req.tasks.len() > crate::models::MAX_BATCH_TASKS {
+            return Err(PoolError::InvalidRequest(format!(
+                "batch must contain at most {} tasks",
+                crate::models::MAX_BATCH_TASKS
+            )));
+        }
         let cfg = self.config();
         let batch_id = match req
             .batch_id
@@ -1219,7 +1255,14 @@ impl WorkerPool {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(value) => value.to_string(),
+            Some(value) => {
+                if validate_safe_batch_id(value).is_err() {
+                    return Err(PoolError::InvalidRequest(
+                        "batch_id must be a safe identifier".to_string(),
+                    ));
+                }
+                value.to_string()
+            }
             None => allocate_batch_id(),
         };
         if self.batch_runtime(&batch_id).is_some() {
@@ -1245,6 +1288,13 @@ impl WorkerPool {
                 return Err(PoolError::InvalidRequest(
                     "batch task prompt must not be empty".to_string(),
                 ));
+            }
+            if let Some(raw_session_id) = task.session_id.as_deref().map(str::trim) {
+                if !raw_session_id.is_empty() && validate_safe_session_id(raw_session_id).is_err() {
+                    return Err(PoolError::InvalidRequest(
+                        "batch task session_id must be a safe identifier".to_string(),
+                    ));
+                }
             }
             let cwd = resolve_cwd(task.cwd.as_deref())?;
             validated.push((task, cwd));
@@ -1278,6 +1328,7 @@ impl WorkerPool {
                 &task.prompt,
                 created_at_ms,
             );
+            summary.auth_enabled = cfg.auth_token.is_some();
             summary.queue_rank = Some(rank);
             let runtime = Arc::new(SessionRuntime {
                 summary: Mutex::new(summary),
@@ -1805,6 +1856,7 @@ impl WorkerPool {
                         None,
                         now,
                     );
+                    summary.auth_enabled = self.config().auth_token.is_some();
                     summary.queue_rank = Some(rank);
                 }
                 *lock_unpoison(&runtime.cancel_tx) = Some(cancel_tx);
@@ -1828,6 +1880,7 @@ impl WorkerPool {
                     &req.prompt,
                     now,
                 );
+                summary.auth_enabled = self.config().auth_token.is_some();
                 summary.queue_rank = Some(rank);
                 let runtime = Arc::new(SessionRuntime {
                     summary: Mutex::new(summary.clone()),
@@ -2063,6 +2116,12 @@ impl WorkerPool {
         };
         let worker = acquired.worker;
         let acp_session_id = acquired.acp_session_id;
+        let mut worker_guard = LiveWorkerUseGuard {
+            pool: self,
+            session_id,
+            worker: worker.clone(),
+            armed: true,
+        };
 
         let _ = self.update_session(session_id, true, true, |summary| {
             summary.pid = worker.pid();
@@ -2076,97 +2135,217 @@ impl WorkerPool {
             .unwrap_or(cfg.default_timeout_ms)
             .clamp(1, cfg.max_timeout_ms.max(1));
         let timeout = Duration::from_millis(timeout_ms);
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AcpIncoming>();
-        let prompt_future = worker.run_prompt(
-            &acp_session_id,
-            &req.prompt,
-            turn_id,
-            cancel_rx.clone(),
-            timeout,
-            event_tx,
-        );
-        tokio::pin!(prompt_future);
-        let mut event_rx_open = true;
-        let prompt_result = loop {
-            tokio::select! {
-                result = &mut prompt_future => break result,
-                incoming = event_rx.recv(), if event_rx_open => {
-                    match incoming {
-                        Some(item) => self.handle_incoming(session_id, turn_id, &worker, item),
-                        None => event_rx_open = false,
-                    }
-                }
-            }
-        };
-        while let Ok(item) = event_rx.try_recv() {
-            self.handle_incoming(session_id, turn_id, &worker, item);
+        let max_continuation_rounds = cfg.max_continuation_rounds;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut combined_text = String::new();
+        let mut total_thought_chars: u64 = 0;
+        let mut total_message_chars: u64 = 0;
+        let mut total_tool_calls: u32 = 0;
+        let mut context_tokens: u64 = 0;
+        let mut context_limit: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut last_stop_reason: Option<String> = None;
+        let mut last_error: Option<AcpError> = None;
+        let current = self.session_summary(session_id);
+        if let Some(summary) = current.as_ref() {
+            context_tokens = summary.context_tokens;
+            context_limit = summary.context_limit;
+            output_tokens = summary.output_tokens;
         }
 
-        match prompt_result {
-            Ok(turn_result) => {
-                let _ = self.expire_session_approvals(session_id, "turn_completed");
-                let current = self.session_summary(session_id);
-                let (current_context, current_limit, current_output) = current
-                    .as_ref()
-                    .map(|summary| {
-                        (
-                            summary.context_tokens,
-                            summary.context_limit,
-                            summary.output_tokens,
-                        )
-                    })
-                    .unwrap_or((0, 0, 0));
-                let context_tokens = if turn_result.context_tokens > 0 {
-                    turn_result.context_tokens
+        for round in 0..=max_continuation_rounds {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                last_error = Some(AcpError::TimedOut);
+                break;
+            }
+            let prompt_text = if round == 0 {
+                req.prompt.clone()
+            } else {
+                "Your previous turn was truncated or stopped after reasoning without emitting the final answer or tool calls. Continue directly from where you left off and provide the complete final result concisely.".to_string()
+            };
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AcpIncoming>();
+            let prompt_future = worker.run_prompt(
+                &acp_session_id,
+                &prompt_text,
+                turn_id,
+                cancel_rx.clone(),
+                remaining,
+                event_tx,
+            );
+            tokio::pin!(prompt_future);
+            let mut event_rx_open = true;
+            let prompt_result = loop {
+                tokio::select! {
+                    result = &mut prompt_future => break result,
+                    incoming = event_rx.recv(), if event_rx_open => {
+                        match incoming {
+                            Some(item) => self.handle_incoming(session_id, turn_id, &worker, item),
+                            None => event_rx_open = false,
+                        }
+                    }
+                }
+            };
+            while let Ok(item) = event_rx.try_recv() {
+                self.handle_incoming(session_id, turn_id, &worker, item);
+            }
+            let turn_result = match prompt_result {
+                Ok(turn_result) => turn_result,
+                Err(err) => {
+                    last_error = Some(err);
+                    break;
+                }
+            };
+            if !turn_result.final_text.is_empty() {
+                combined_text.push_str(&turn_result.final_text);
+            }
+            total_thought_chars = total_thought_chars.saturating_add(turn_result.thought_chars);
+            total_message_chars = total_message_chars.saturating_add(turn_result.message_chars);
+            total_tool_calls = total_tool_calls.saturating_add(turn_result.tool_call_count);
+            if turn_result.context_tokens > 0 {
+                context_tokens = turn_result.context_tokens;
+            }
+            if turn_result.context_limit > 0 {
+                context_limit = turn_result.context_limit;
+            }
+            if turn_result.output_tokens > 0 {
+                output_tokens = turn_result.output_tokens;
+            }
+            last_stop_reason = turn_result.stop_reason.clone();
+            let stop_reason = turn_result.stop_reason.as_deref();
+            let is_max_tokens = matches!(
+                stop_reason,
+                Some(crate::models::STOP_REASON_MAX_TOKENS)
+                    | Some(crate::models::STOP_REASON_MAX_TURN_REQUESTS)
+            );
+            let is_thought_only_empty = total_message_chars == 0
+                && total_tool_calls == 0
+                && total_thought_chars > 0
+                && combined_text.trim().is_empty();
+            let is_pure_empty = total_message_chars == 0
+                && total_tool_calls == 0
+                && total_thought_chars == 0
+                && combined_text.trim().is_empty()
+                && stop_reason != Some(crate::models::STOP_REASON_REFUSAL);
+
+            if is_max_tokens || is_thought_only_empty || is_pure_empty {
+                if round < max_continuation_rounds {
+                    let next_round = round + 1;
+                    let _ = self.update_session(session_id, true, false, |summary| {
+                        summary.auto_continue_active = true;
+                        summary.continuation_rounds = next_round;
+                        summary.auto_continue_rounds = next_round;
+                        summary.stop_reason = last_stop_reason.clone();
+                        summary.updated_at_ms = now_ms();
+                    });
+                    if let Some(updated) = self.session_summary(session_id) {
+                        self.publish_session_lifecycle(&updated);
+                    }
+                    continue;
+                }
+                let _ = self.expire_session_approvals(session_id, "turn_incomplete");
+                let stop_str = last_stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "none".to_string());
+                let is_truncated = !is_pure_empty;
+                let _ = self.update_session(session_id, false, false, |summary| {
+                    summary.auto_continue_active = false;
+                    summary.truncated_incomplete = is_truncated;
+                    summary.stop_reason = last_stop_reason.clone();
+                    summary.continuation_rounds = round;
+                    summary.auto_continue_rounds = round;
+                    summary.thought_chars = total_thought_chars;
+                    summary.message_chars = total_message_chars;
+                });
+                let (error_code, error_message) = if is_pure_empty {
+                    (
+                        crate::models::EXIT_REASON_EMPTY_OUTPUT,
+                        format!(
+                            "Response produced no output after {round} auto-continuation round(s): stop_reason={stop_str}, thought_chars={total_thought_chars}, message_chars={total_message_chars}"
+                        ),
+                    )
                 } else {
-                    current_context
+                    (
+                        crate::models::EXIT_REASON_TRUNCATED_INCOMPLETE,
+                        format!(
+                            "Response incomplete after {round} auto-continuation round(s): stop_reason={stop_str}, thought_chars={total_thought_chars}, message_chars={total_message_chars}"
+                        ),
+                    )
                 };
-                let context_limit = if turn_result.context_limit > 0 {
-                    turn_result.context_limit
-                } else {
-                    current_limit
-                };
-                let output_tokens = if turn_result.output_tokens > 0 {
-                    turn_result.output_tokens
-                } else {
-                    current_output
-                };
-                let output = turn_result.final_text.clone();
-                let last_summary = if output.trim().is_empty() {
-                    None
-                } else {
-                    Some(output.as_str())
-                };
-                let stop_reason = turn_result.stop_reason.clone();
-                let exit_reason = Some(
-                    stop_reason
-                        .clone()
-                        .unwrap_or_else(|| "completed".to_string()),
-                );
                 let summary = self.finish_session(
                     session_id,
-                    WorkerStatus::Completed,
-                    exit_reason,
-                    last_summary,
+                    WorkerStatus::Error,
+                    Some(error_code.to_string()),
+                    None,
                     Some((context_tokens, context_limit, output_tokens)),
-                    None,
-                    None,
+                    Some(error_code),
+                    Some(error_message.as_str()),
                     None,
                 );
+                worker_guard.armed = false;
                 self.release_live_worker(session_id, &worker);
                 self.maybe_auto_cleanup_worktree(session_id).await;
-                self.build_run_result(
+                return self.build_run_result(
                     session_id,
                     turn_id,
                     summary,
-                    WorkerStatus::Completed,
-                    output,
-                    stop_reason,
-                    None,
-                    Some("completed".to_string()),
-                )
+                    WorkerStatus::Error,
+                    combined_text,
+                    last_stop_reason,
+                    Some(error_message),
+                    Some(error_code.to_string()),
+                );
             }
-            Err(AcpError::Cancelled) => {
+
+            let _ = self.expire_session_approvals(session_id, "turn_completed");
+            let _ = self.update_session(session_id, false, false, |summary| {
+                summary.auto_continue_active = false;
+                summary.truncated_incomplete = false;
+                summary.stop_reason = last_stop_reason.clone();
+                summary.continuation_rounds = round;
+                summary.auto_continue_rounds = round;
+                summary.thought_chars = total_thought_chars;
+                summary.message_chars = total_message_chars;
+            });
+            let output = combined_text;
+            let last_summary = if output.trim().is_empty() {
+                None
+            } else {
+                Some(output.as_str())
+            };
+            let stop_reason = last_stop_reason.clone();
+            let exit_reason = Some(
+                stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "completed".to_string()),
+            );
+            let summary = self.finish_session(
+                session_id,
+                WorkerStatus::Completed,
+                exit_reason,
+                last_summary,
+                Some((context_tokens, context_limit, output_tokens)),
+                None,
+                None,
+                None,
+            );
+            worker_guard.armed = false;
+            self.release_live_worker(session_id, &worker);
+            self.maybe_auto_cleanup_worktree(session_id).await;
+            return self.build_run_result(
+                session_id,
+                turn_id,
+                summary,
+                WorkerStatus::Completed,
+                output,
+                stop_reason,
+                None,
+                Some("completed".to_string()),
+            );
+        }
+
+        match last_error.unwrap_or(AcpError::TimedOut) {
+            AcpError::Cancelled => {
                 let _ = self.expire_session_approvals(session_id, "session_cancel");
                 let reason = classify_cancel_reason(
                     &AcpError::Cancelled,
@@ -2190,6 +2369,7 @@ impl WorkerPool {
                     None,
                     None,
                 );
+                worker_guard.armed = false;
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
                 self.build_run_result(
@@ -2197,13 +2377,59 @@ impl WorkerPool {
                     turn_id,
                     summary,
                     WorkerStatus::Cancelled,
-                    String::new(),
-                    None,
+                    combined_text,
+                    last_stop_reason,
                     None,
                     Some(reason),
                 )
             }
-            Err(AcpError::TimedOut) => {
+            AcpError::IdleTimedOut => {
+                let _ = self.expire_session_approvals(session_id, "idle_timeout");
+                let reason = classify_cancel_reason(
+                    &AcpError::IdleTimedOut,
+                    self.take_cancel_reason(session_id),
+                );
+                let message = format!(
+                    "acp worker produced no response for {} ms (idle_timeout)",
+                    cfg.response_idle_timeout_ms
+                );
+                let safe_error = sanitize_error_message(&message);
+                let stderr_tail = worker.wait_for_stderr_tail().await;
+                tracing::warn!(
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    worker_pid = ?worker.pid(),
+                    cancel_reason = %reason,
+                    exit_reason = "idle_timeout",
+                    error_code = "idle_timeout",
+                    error = %safe_error,
+                    "acp worker response idle timeout"
+                );
+                let summary = self.finish_session(
+                    session_id,
+                    WorkerStatus::Error,
+                    Some("idle_timeout".to_string()),
+                    None,
+                    None,
+                    Some("idle_timeout"),
+                    Some(safe_error.as_str()),
+                    stderr_tail.as_deref(),
+                );
+                worker_guard.armed = false;
+                self.discard_live_worker(session_id, &worker).await;
+                self.maybe_auto_cleanup_worktree(session_id).await;
+                self.build_run_result(
+                    session_id,
+                    turn_id,
+                    summary,
+                    WorkerStatus::Error,
+                    combined_text,
+                    last_stop_reason,
+                    Some(safe_error),
+                    Some("idle_timeout".to_string()),
+                )
+            }
+            AcpError::TimedOut => {
                 let _ = self.expire_session_approvals(session_id, "timeout");
                 let reason = classify_cancel_reason(
                     &AcpError::TimedOut,
@@ -2232,6 +2458,7 @@ impl WorkerPool {
                     Some(safe_error.as_str()),
                     stderr_tail.as_deref(),
                 );
+                worker_guard.armed = false;
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
                 self.build_run_result(
@@ -2239,13 +2466,13 @@ impl WorkerPool {
                     turn_id,
                     summary,
                     WorkerStatus::Error,
-                    String::new(),
-                    None,
+                    combined_text,
+                    last_stop_reason,
                     Some(safe_error),
                     Some(reason),
                 )
             }
-            Err(err) => {
+            err => {
                 let _ = self.expire_session_approvals(session_id, "worker_error");
                 let safe_error = sanitize_error_message(&err.to_string());
                 let error_code = err.error_code();
@@ -2269,6 +2496,7 @@ impl WorkerPool {
                     Some(safe_error.as_str()),
                     stderr_tail.as_deref(),
                 );
+                worker_guard.armed = false;
                 self.discard_live_worker(session_id, &worker).await;
                 self.maybe_auto_cleanup_worktree(session_id).await;
                 self.build_run_result(
@@ -2276,8 +2504,8 @@ impl WorkerPool {
                     turn_id,
                     summary,
                     WorkerStatus::Error,
-                    String::new(),
-                    None,
+                    combined_text,
+                    last_stop_reason,
                     Some(safe_error),
                     Some("acp_error".to_string()),
                 )
@@ -2377,7 +2605,7 @@ impl WorkerPool {
             }
         };
 
-        let (entry, remaining_count) = {
+        let (entry, remaining_count, record) = {
             let mut pending = lock_unpoison(&self.inner.pending_approvals);
             if pending.contains_key(request_id) {
                 let metadata = pending
@@ -2386,6 +2614,13 @@ impl WorkerPool {
                     .ok_or_else(|| {
                         PoolError::NotFound(format!("approval request not found: {request_id}"))
                     })?;
+                let entry = pending.remove(request_id).ok_or_else(|| {
+                    PoolError::NotFound(format!("approval request not found: {request_id}"))
+                })?;
+                let remaining = pending
+                    .values()
+                    .filter(|candidate| candidate.metadata.session_id == metadata.session_id)
+                    .count();
                 let record = PermissionRecord {
                     request_id: request_id.to_string(),
                     session_id: metadata.session_id.clone(),
@@ -2394,15 +2629,7 @@ impl WorkerPool {
                     client_action_id: trimmed_action.map(str::to_string),
                     resolved_at_ms: now_ms(),
                 };
-                self.inner.storage.record_permission_resolution(&record)?;
-                let entry = pending.remove(request_id).ok_or_else(|| {
-                    PoolError::NotFound(format!("approval request not found: {request_id}"))
-                })?;
-                let remaining = pending
-                    .values()
-                    .filter(|candidate| candidate.metadata.session_id == metadata.session_id)
-                    .count();
-                (entry, remaining)
+                (entry, remaining, record)
             } else {
                 let expired = lock_unpoison(&self.inner.expired_approvals);
                 if expired.contains_key(request_id) {
@@ -2413,6 +2640,11 @@ impl WorkerPool {
                 )));
             }
         };
+        if let Err(err) = self.inner.storage.record_permission_resolution(&record) {
+            let mut pending = lock_unpoison(&self.inner.pending_approvals);
+            pending.entry(request_id.to_string()).or_insert(entry);
+            return Err(err.into());
+        }
 
         let metadata = entry.metadata.clone();
         tracing::debug!(
@@ -2657,16 +2889,24 @@ impl WorkerPool {
                     if status_changed {
                         summary.status = WorkerStatus::Thinking;
                     }
+                    if !delta.is_empty() {
+                        summary.thought_chars = summary
+                            .thought_chars
+                            .saturating_add(delta.chars().count() as u64);
+                        let combined = format!(
+                            "{}{}",
+                            summary.last_thought_preview.as_deref().unwrap_or(""),
+                            delta
+                        );
+                        let preview = tail_preview(&combined, PREVIEW_CHARS);
+                        summary.last_thought_preview = Some(preview);
+                    }
                     summary.updated_at_ms = now;
                 });
                 if status_changed {
                     if let Some(updated) = self.session_summary(session_id) {
                         self.publish_session_lifecycle(&updated);
                     }
-                } else if !delta.is_empty() {
-                    let _ = self.update_session(session_id, false, false, |summary| {
-                        summary.updated_at_ms = now;
-                    });
                 }
             }
             AcpEvent::AgentMessageChunk { delta, .. } => {
@@ -2682,6 +2922,9 @@ impl WorkerPool {
                         summary.status = WorkerStatus::Thinking;
                     }
                     if !delta.is_empty() {
+                        summary.message_chars = summary
+                            .message_chars
+                            .saturating_add(delta.chars().count() as u64);
                         let combined = format!("{}{}", summary.last_summary, delta);
                         summary.last_summary = tail_preview(&combined, SUMMARY_TAIL_CHARS);
                     }
@@ -3158,6 +3401,15 @@ impl WorkerPool {
             "pending_approval_count": summary.pending_approval_count,
             "duration_ms": summary.duration_ms,
             "pid": summary.pid,
+            "last_thought_preview": summary.last_thought_preview.clone(),
+            "stop_reason": summary.stop_reason.clone(),
+            "truncated_incomplete": summary.truncated_incomplete,
+            "continuation_rounds": summary.continuation_rounds,
+            "auto_continue_rounds": summary.auto_continue_rounds,
+            "auto_continue_active": summary.auto_continue_active,
+            "thought_chars": summary.thought_chars,
+            "message_chars": summary.message_chars,
+            "auth_enabled": summary.auth_enabled,
         });
         self.inner.events.publish(
             EVENT_SESSION_LIFECYCLE,
@@ -3490,6 +3742,92 @@ impl WorkerPool {
                 break;
             }
             self.reap_live_workers().await;
+            self.reap_stale_sessions();
+        }
+    }
+
+    fn reap_stale_sessions(&self) {
+        let mut terminal: Vec<(String, i64)> = Vec::new();
+        let session_runtimes: Vec<(String, Arc<SessionRuntime>)> =
+            read_unpoison(&self.inner.sessions)
+                .iter()
+                .map(|(session_id, runtime)| (session_id.clone(), runtime.clone()))
+                .collect();
+        for (session_id, runtime) in session_runtimes {
+            let summary = lock_unpoison(&runtime.summary);
+            if summary.status.is_terminal() {
+                terminal.push((session_id, summary.updated_at_ms));
+            }
+        }
+        if terminal.len() <= RECENT_SESSION_LIMIT {
+            return;
+        }
+        terminal.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let stale_ids: Vec<String> = terminal
+            .into_iter()
+            .skip(RECENT_SESSION_LIMIT)
+            .map(|(session_id, _)| session_id)
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        let in_use_ids: HashSet<String> = {
+            let live = read_unpoison(&self.inner.live_workers);
+            live.iter()
+                .filter(|(_, entry)| entry.in_use.load(Ordering::SeqCst))
+                .map(|(session_id, _)| session_id.clone())
+                .collect()
+        };
+        let active_lock_ids: HashSet<String> = {
+            let locks = lock_unpoison(&self.inner.session_locks);
+            locks
+                .iter()
+                .filter(|(_, lock)| lock.try_lock().is_err())
+                .map(|(session_id, _)| session_id.clone())
+                .collect()
+        };
+        let removed: Vec<String> = {
+            let mut sessions = write_unpoison(&self.inner.sessions);
+            let mut removed = Vec::new();
+            for session_id in stale_ids {
+                if in_use_ids.contains(&session_id) || active_lock_ids.contains(&session_id) {
+                    continue;
+                }
+                let is_terminal = sessions
+                    .get(&session_id)
+                    .map(|runtime| lock_unpoison(&runtime.summary).status.is_terminal())
+                    .unwrap_or(false);
+                if is_terminal && sessions.remove(&session_id).is_some() {
+                    removed.push(session_id);
+                }
+            }
+            removed
+        };
+        if removed.is_empty() {
+            return;
+        }
+        {
+            let mut locks = lock_unpoison(&self.inner.session_locks);
+            for session_id in &removed {
+                let removable = locks.get(session_id).is_some_and(|lock| {
+                    Arc::strong_count(lock) == 1 && lock.try_lock().is_ok()
+                });
+                if removable {
+                    locks.remove(session_id);
+                }
+            }
+        }
+        {
+            let mut results = lock_unpoison(&self.inner.session_results);
+            for session_id in &removed {
+                results.remove(session_id);
+            }
+        }
+        {
+            let mut turns = lock_unpoison(&self.inner.session_turns);
+            for session_id in &removed {
+                turns.remove(session_id);
+            }
         }
     }
 
@@ -3621,6 +3959,7 @@ impl WorkerPool {
             let shutdowns = workers.iter().map(|worker| worker.shutdown());
             let _ = join_all(shutdowns).await;
         }
+        let _ = self.inner.events.flush();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3643,6 +3982,7 @@ impl WorkerPool {
         let summary = self.update_session(session_id, true, false, |summary| {
             summary.status = status;
             summary.cancelling = false;
+            summary.auto_continue_active = false;
             summary.queue_rank = None;
             summary.active_tool = None;
             summary.active_turn_id = None;
@@ -3708,9 +4048,50 @@ impl WorkerPool {
     }
 }
 
+/// Aborts the cancel bridge and propagates cancellation to the underlying ACP
+/// turn if `run_sync` is dropped before the turn completes normally.
+struct RunSyncBridgeGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    runtime: Arc<SessionRuntime>,
+    armed: bool,
+}
+
+impl Drop for RunSyncBridgeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        let cancel_tx = lock_unpoison(&self.runtime.cancel_tx).clone();
+        if let Some(sender) = cancel_tx {
+            let _ = sender.send_replace(true);
+        }
+    }
+}
+
 struct AcquiredWorker {
     worker: Arc<AcpWorker>,
     acp_session_id: String,
+}
+
+/// Ensures a live worker marked `in_use` is always released if the turn future
+/// is dropped or cancelled before an explicit release/discard path runs.
+struct LiveWorkerUseGuard<'a> {
+    pool: &'a WorkerPool,
+    session_id: &'a str,
+    worker: Arc<AcpWorker>,
+    armed: bool,
+}
+
+impl Drop for LiveWorkerUseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool
+                .abandon_live_worker_on_drop(self.session_id, &self.worker);
+        }
+    }
 }
 
 /// Finishes the spawn-flight registration on drop, so waiters can never block
@@ -3914,7 +4295,9 @@ impl WorkerPool {
                 Some(model.to_string())
             },
         };
-        AcpWorker::spawn(spawn_config).await
+        let worker = AcpWorker::spawn(spawn_config).await?;
+        worker.set_response_idle_timeout_ms(cfg.response_idle_timeout_ms);
+        Ok(worker)
     }
 
     fn finish_spawn_flight(&self, session_id: &str) {
@@ -3970,6 +4353,30 @@ impl WorkerPool {
             self.notify_worker_change();
         }
         let _ = worker.shutdown().await;
+    }
+
+    fn abandon_live_worker_on_drop(&self, session_id: &str, worker: &Arc<AcpWorker>) {
+        let removed = {
+            let mut live = write_unpoison(&self.inner.live_workers);
+            let matches = live
+                .get(session_id)
+                .map(|entry| Arc::ptr_eq(&entry.worker, worker))
+                .unwrap_or(false);
+            if matches {
+                live.remove(session_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.notify_worker_change();
+        }
+        let worker = worker.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = worker.shutdown().await;
+            });
+        }
     }
 
     async fn create_worktree(
@@ -4144,6 +4551,9 @@ fn classify_cancel_reason(error: &AcpError, recorded: Option<String>) -> String 
     if matches!(error, AcpError::TimedOut) {
         return CANCEL_REASON_TIMEOUT.to_string();
     }
+    if matches!(error, AcpError::IdleTimedOut) {
+        return "idle_timeout".to_string();
+    }
     recorded
         .map(|reason| reason.trim().to_string())
         .filter(|reason| !reason.is_empty())
@@ -4303,6 +4713,15 @@ fn build_initial_summary(
         duration_ms: 0,
         prompt_preview: prompt_preview(prompt),
         last_summary: String::new(),
+        last_thought_preview: None,
+        stop_reason: None,
+        truncated_incomplete: false,
+        continuation_rounds: 0,
+        auto_continue_rounds: 0,
+        auto_continue_active: false,
+        thought_chars: 0,
+        message_chars: 0,
+        auth_enabled: false,
         active_tool: None,
         active_turn_id: None,
         tool_call_count: 0,
@@ -4347,6 +4766,14 @@ fn reset_summary_for_turn(
     summary.duration_ms = 0;
     summary.prompt_preview = prompt_preview(&req.prompt);
     summary.last_summary = String::new();
+    summary.last_thought_preview = None;
+    summary.stop_reason = None;
+    summary.truncated_incomplete = false;
+    summary.continuation_rounds = 0;
+    summary.auto_continue_rounds = 0;
+    summary.auto_continue_active = false;
+    summary.thought_chars = 0;
+    summary.message_chars = 0;
     summary.active_tool = None;
     summary.active_turn_id = None;
     summary.tool_call_count = 0;
@@ -5112,5 +5539,142 @@ mod tests {
             persisted.stderr_tail.as_deref(),
             Some("persisted stderr tail")
         );
+    }
+
+    #[test]
+    fn boot_id_is_non_empty_and_unique_per_pool() {
+        let (pool_a, _dir_a) = test_pool();
+        let (pool_b, _dir_b) = test_pool();
+        assert!(!pool_a.boot_id().trim().is_empty());
+        assert!(!pool_b.boot_id().trim().is_empty());
+        assert_ne!(pool_a.boot_id(), pool_b.boot_id());
+    }
+
+    #[test]
+    fn spawn_batch_rejects_more_than_max_batch_tasks() {
+        let (pool, _dir) = test_pool();
+        let tasks: Vec<RunTaskRequest> = (0..=crate::models::MAX_BATCH_TASKS)
+            .map(|index| RunTaskRequest {
+                prompt: format!("task {index}"),
+                ..RunTaskRequest::default()
+            })
+            .collect();
+        let result = pool.spawn_batch(SpawnBatchRequest {
+            tasks,
+            batch_id: None,
+        });
+        assert!(matches!(result, Err(PoolError::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn unsafe_identifiers_are_rejected_for_session_and_batch() {
+        for invalid in ["../x", ".hidden", "a..b", ".", "-bad", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                validate_safe_session_id(invalid).is_err(),
+                "session_id should reject {invalid:?}"
+            );
+            assert!(
+                validate_safe_batch_id(invalid).is_err(),
+                "batch_id should reject {invalid:?}"
+            );
+        }
+        let too_long = "a".repeat(129);
+        assert!(validate_safe_session_id(&too_long).is_err());
+        assert!(validate_safe_batch_id(&too_long).is_err());
+        assert_eq!(validate_safe_session_id("sess_01.a-b"), Ok("sess_01.a-b"));
+        assert_eq!(validate_safe_batch_id("batch-1"), Ok("batch-1"));
+    }
+
+    #[test]
+    fn thought_chunks_only_update_preview_and_chars() {
+        let (pool, _dir) = test_pool();
+        seed_runtime(&pool, "sess-thought", 0, 0, 0);
+        let _ = pool.update_session("sess-thought", false, false, |summary| {
+            summary.last_summary = "existing summary".to_string();
+        });
+        pool.handle_acp_event(
+            "sess-thought",
+            "turn-thought",
+            AcpEvent::AgentThoughtChunk {
+                block_id: None,
+                delta: "thinking...".to_string(),
+                content: json!({"type": "thought", "text": "thinking..."}),
+            },
+        );
+        let summary = pool.session_summary("sess-thought").expect("summary");
+        assert_eq!(summary.last_thought_preview.as_deref(), Some("thinking..."));
+        assert_eq!(summary.thought_chars, "thinking...".chars().count() as u64);
+        assert_eq!(summary.last_summary, "existing summary");
+    }
+
+    #[test]
+    fn message_chunks_update_summary_and_message_chars() {
+        let (pool, _dir) = test_pool();
+        seed_runtime(&pool, "sess-message", 0, 0, 0);
+        pool.handle_acp_event(
+            "sess-message",
+            "turn-message",
+            AcpEvent::AgentMessageChunk {
+                block_id: None,
+                delta: "hello world".to_string(),
+                content: json!({"type": "text", "text": "hello world"}),
+            },
+        );
+        let summary = pool.session_summary("sess-message").expect("summary");
+        assert_eq!(summary.last_summary, "hello world");
+        assert_eq!(summary.message_chars, "hello world".chars().count() as u64);
+    }
+
+    #[test]
+    fn reap_stale_sessions_only_reclaims_terminal_sessions_beyond_limit() {
+        let (pool, _dir) = test_pool();
+        let total = RECENT_SESSION_LIMIT + 5;
+        for index in 0..total {
+            let session_id = format!("sess-reap-{index:04}");
+            seed_runtime(&pool, &session_id, 0, 0, 0);
+            let status = if index == total - 1 {
+                WorkerStatus::Thinking
+            } else {
+                WorkerStatus::Completed
+            };
+            let _ = pool.update_session(&session_id, false, false, |summary| {
+                summary.status = status;
+                summary.updated_at_ms = index as i64;
+            });
+        }
+        pool.reap_stale_sessions();
+        let remaining = pool.session_summary("sess-reap-0000");
+        assert!(remaining.is_none());
+        let newest_id = format!("sess-reap-{:04}", total - 1);
+        let kept = pool.session_summary(&newest_id);
+        assert!(kept.is_some());
+        let sessions = read_unpoison(&pool.inner.sessions);
+        assert_eq!(sessions.len(), RECENT_SESSION_LIMIT + 1);
+    }
+
+    #[test]
+    fn build_initial_summary_initializes_new_fields() {
+        let cwd = std::env::temp_dir();
+        let workspace_key = workspace_key_for(&cwd);
+        let summary = build_initial_summary(
+            "sess-init".to_string(),
+            Some("batch-init".to_string()),
+            SessionMode::Batch,
+            &cwd,
+            &workspace_key,
+            "provider",
+            "model",
+            "prompt",
+            1_000,
+        );
+        assert_eq!(summary.last_thought_preview, None);
+        assert_eq!(summary.stop_reason, None);
+        assert!(!summary.truncated_incomplete);
+        assert_eq!(summary.continuation_rounds, 0);
+        assert_eq!(summary.auto_continue_rounds, 0);
+        assert!(!summary.auto_continue_active);
+        assert_eq!(summary.thought_chars, 0);
+        assert_eq!(summary.message_chars, 0);
+        assert!(!summary.auth_enabled);
     }
 }

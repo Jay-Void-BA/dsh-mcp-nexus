@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -36,12 +38,11 @@ import {
   formatClock,
   formatCompactTokens,
   formatDuration,
+  formatNumber as formatIntNumber,
   formatShortSessionId,
   normalizeToolStatus,
   useI18n,
-  type Locale,
   type TranslationKey,
-  type TranslationParams,
 } from "../i18n";
 import {
   SESSION_EVENT_KIND_KEYS,
@@ -57,962 +58,26 @@ import {
   type TokenUsage,
   type WorkerSession,
 } from "./types";
-
-export interface SessionDetailStreamProps {
-  session?: WorkerSession | null;
-  events: readonly SessionEvent[];
-  pendingApproval?: ApprovalRequest | null;
-  density?: Density;
-  readOnly?: boolean;
-  onCancelSession?: (sessionId: string) => void | Promise<void>;
-  batchSessions?: readonly WorkerSession[];
-  onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
-  onOpenApprovals?: (requestId?: string) => void;
-  onResolveApproval?: (requestId: string, decision: "allow_once" | "reject_once") => void | Promise<void>;
-  /** Session ids whose cancel request is in flight; their approvals stay locked. */
-  cancellingSessionIds?: readonly string[];
-  jumpToSeq?: number | null;
-  onJumpComplete?: () => void;
-  className?: string;
-  emptyMessage?: string;
-}
-
-export interface BatchCancelDialogProps {
-  open: boolean;
-  batchId: string;
-  sessions: readonly WorkerSession[];
-  onClose: () => void;
-  onConfirm: (batchId: string, sessionIds: string[]) => void | Promise<void>;
-}
-
-interface DisplayItem {
-  key: string;
-  event: SessionEvent;
-  measureKey: string;
-}
-
-interface LayoutItem extends DisplayItem {
-  offset: number;
-  height: number;
-  measured: boolean;
-}
-
-interface ToolPreview {
-  truncated: boolean;
-  head: string;
-  tail: string;
-  omission: string;
-  totalLines: number;
-  totalBytes: number;
-  omittedLines: number;
-  omittedBytes: number;
-}
-
-const STREAM_OVERSCAN = 8;
-/** Two-step cancel confirmation window; the label ticks down every second. */
-const CANCEL_CONFIRM_SECONDS = 3;
-const SESSION_COPY_KEY = "__dsn_session_id__";
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-/** Esc must yield to text entry; IME confirmation also arrives as Escape. */
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName.toLowerCase();
-  return tag === "input" || tag === "textarea" || tag === "select";
-}
-
-function formatNumber(value: number | undefined, locale: Locale): string {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return new Intl.NumberFormat(locale).format(Math.round(value));
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1_024) return `${Math.round(bytes)} B`;
-  if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(1)} KB`;
-  return `${(bytes / 1_048_576).toFixed(1)} MB`;
-}
-
-function byteLength(text: string): number {
-  if (typeof TextEncoder === "undefined") return text.length;
-  return new TextEncoder().encode(text).length;
-}
-
-function takeChars(text: string, limit: number): string {
-  return Array.from(text).slice(0, Math.max(0, limit)).join("");
-}
-
-function takeTailChars(text: string, limit: number): string {
-  const characters = Array.from(text);
-  return characters
-    .slice(Math.max(0, characters.length - Math.max(0, limit)))
-    .join("");
-}
-
-function stringifyValue(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
-function formatJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2) ?? "null";
-  } catch {
-    return String(value);
-  }
-}
-
-function eventText(event: SessionEvent): string {
-  return event.text ?? event.content ?? "";
-}
-
-type Translate = (key: TranslationKey, params?: TranslationParams) => string;
-
-/** ACP payloads may carry `null`, `""`, `[]` or `{}` — none of them is output. */
-function hasMeaningfulValue(value: unknown): boolean {
-  if (value === undefined || value === null) return false;
-  if (typeof value === "string") return value.trim().length > 0;
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
-  return true;
-}
-
-function buildToolPreview(text: string, locale: Locale, t: Translate): ToolPreview {
-  const totalBytes = byteLength(text);
-  const totalChars = Array.from(text).length;
-  const totalLines = text.length === 0 ? 0 : text.split("\n").length;
-  const headLines = 12;
-  const tailLines = 6;
-  const charPreviewLimit = 3_600;
-  // Fewer lines than head+tail would make the two windows overlap. For a short
-  // line count but a very large body, use a character-bounded head/tail window
-  // instead of duplicating the middle or rendering an unbounded payload.
-  if (totalLines <= headLines + tailLines) {
-    if (totalChars <= charPreviewLimit) {
-      return {
-        truncated: false,
-        head: text,
-        tail: "",
-        omission: "",
-        totalLines,
-        totalBytes,
-        omittedLines: 0,
-        omittedBytes: 0,
-      };
-    }
-    const head = takeChars(text, 2_600);
-    const tail = takeTailChars(text, 1_000);
-    const omittedBytes = Math.max(0, totalBytes - byteLength(head) - byteLength(tail));
-    return {
-      truncated: true,
-      head,
-      tail,
-      omission: t("stream.omissionBytes", { bytes: formatBytes(omittedBytes) }),
-      totalLines,
-      totalBytes,
-      omittedLines: 0,
-      omittedBytes,
-    };
-  }
-  if (totalLines <= 20 && totalBytes <= 4_096) {
-    return {
-      truncated: false,
-      head: text,
-      tail: "",
-      omission: "",
-      totalLines,
-      totalBytes,
-      omittedLines: 0,
-      omittedBytes: 0,
-    };
-  }
-
-  const lines = text.split("\n");
-  let head = lines.slice(0, headLines).join("\n");
-  let tail = lines.slice(-tailLines).join("\n");
-  if (byteLength(head) > 2_600) head = takeChars(head, 2_600);
-  if (byteLength(tail) > 1_000) tail = takeTailChars(tail, 1_000);
-  const omittedLines = Math.max(0, totalLines - headLines - tailLines);
-  const omittedBytes = Math.max(0, totalBytes - byteLength(head) - byteLength(tail));
-  const omission =
-    omittedLines > 0
-      ? t("stream.omissionLines", {
-          lines: formatNumber(omittedLines, locale),
-          bytes: formatBytes(omittedBytes),
-        })
-      : t("stream.omissionBytes", { bytes: formatBytes(omittedBytes) });
-  return {
-    truncated: true,
-    head,
-    tail,
-    omission,
-    totalLines,
-    totalBytes,
-    omittedLines,
-    omittedBytes,
-  };
-}
-
-/**
- * Bug 4 root fix: only emit `args:` / `result:` when there is real content.
- * `null`, `""`, `[]` and `{}` must never print an empty shell like `result:`.
- */
-function toolText(event: SessionEvent): string {
-  const parts: string[] = [];
-  if (hasMeaningfulValue(event.args)) parts.push(`args:\n${stringifyValue(event.args)}`);
-  if (hasMeaningfulValue(event.result)) parts.push(`result:\n${stringifyValue(event.result)}`);
-  return parts.join("\n\n");
-}
-
-type NormalizedToolStatus = ReturnType<typeof normalizeToolStatus>;
-
-const TOOL_STATUS_KEYS: Record<NormalizedToolStatus, TranslationKey> = {
-  completed: "tool.status.completed",
-  failed: "tool.status.failed",
-  running: "tool.status.running",
-  pending: "tool.status.pending",
-};
-
-const DECISION_KEYS: Record<ApprovalDecision, TranslationKey> = {
-  allow_once: "stream.approvalAllowedOnce",
-  reject_once: "stream.approvalRejectedOnce",
-  policy_allow: "stream.approvalAllowedByPolicy",
-  expired_cancelled: "stream.approvalExpiredCancelled",
-};
-
-/** Bug 4 / line-232 landmine: tone comes from the normalized enum, never a label. */
-function toolStatusTone(status: string | null | undefined): string {
-  switch (normalizeToolStatus(status)) {
-    case "completed":
-      return TOKENS.signalJade;
-    case "failed":
-      return TOKENS.signalRed;
-    case "running":
-      return TOKENS.signalTeal;
-    default:
-      return TOKENS.textMuted;
-  }
-}
-
-interface ToolEventBodyProps {
-  event: SessionEvent;
-  expanded: boolean;
-  onToggle: () => void;
-}
-
-function ToolEventBody({ event, expanded, onToggle }: ToolEventBodyProps) {
-  const { t, locale } = useI18n();
-  const [copiedFailed, setCopiedFailed] = useState(false);
-  const [copyFailed, setCopyFailed] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-  const text = toolText(event);
-  const normalized = normalizeToolStatus(event.tool_status);
-  const terminal = normalized === "completed" || normalized === "failed";
-  const failed = normalized === "failed";
-  // Failed tool calls render the full raw output; skip the truncated preview.
-  const preview = failed ? null : buildToolPreview(text, locale, t);
-  const display = preview && preview.truncated && !expanded
-    ? `${preview.head}\n\n${preview.omission}\n\n${preview.tail}`
-    : text;
-  const emptyCopy = terminal ? t("tool.noOutput") : t("stream.noArgs");
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    };
-  }, []);
-
-  const copyFailedOutput = async () => {
-    if (!text) return;
-    const ok = await copyText(text);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    if (!ok) {
-      setCopiedFailed(false);
-      setCopyFailed(true);
-      copyTimerRef.current = window.setTimeout(() => setCopyFailed(false), 1_800);
-      return;
-    }
-    setCopyFailed(false);
-    setCopiedFailed(true);
-    copyTimerRef.current = window.setTimeout(() => setCopiedFailed(false), 1_800);
-  };
-
-  return (
-    <div>
-      <div className="dsn-stream__tool-head">
-        <span className="dsn-stream__tool-name">{event.tool_name ?? t("stream.toolUpdate")}</span>
-        <span className="dsn-stream__tool-status" style={{ "--dsn-tool-tone": toolStatusTone(event.tool_status) } as CSSProperties}>
-          <ToolRunningIcon size={10} aria-hidden="true" />
-          {t(TOOL_STATUS_KEYS[normalized])}
-        </span>
-        {typeof event.duration_ms === "number" ? <span className="dsn-stream__tool-duration">{formatDuration(event.duration_ms, locale)}</span> : null}
-      </div>
-      {failed ? (
-        text.length > 0 ? (
-          <div className="dsn-tool-error">
-            <div className="dsn-stream__tool-error-head">
-              <span className="dsn-stream__tool-error-label">{t("stream.toolFailedError")}</span>
-              <button
-                type="button"
-                className="dsn-stream__tool-error-copy"
-                onClick={() => { void copyFailedOutput(); }}
-                title={copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
-                aria-label={copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
-              >
-                {copiedFailed ? <CopiedIcon size={10} aria-hidden="true" /> : <CopyIcon size={10} aria-hidden="true" />}
-                {copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
-              </button>
-            </div>
-            <pre className="dsn-tool-error-raw" aria-label={t("stream.toolFailedError")}>
-              {text}
-            </pre>
-            <span className="dsn-stream__sr-only" role="status" aria-live="polite">
-              {copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : ""}
-            </span>
-          </div>
-        ) : (
-          <div className="dsn-stream__tool-stats">{emptyCopy}</div>
-        )
-      ) : text.length > 0 ? (
-        <pre className="dsn-stream__code" aria-label={t("stream.argumentsAndResultAria", { tool: event.tool_name ?? t("stream.toolUpdate") })}>
-          {display}
-        </pre>
-      ) : (
-        <div className="dsn-stream__tool-stats">{emptyCopy}</div>
-      )}
-      {!failed && preview && preview.truncated ? (
-        <div className="dsn-stream__tool-toolbar">
-          <span className="dsn-stream__tool-stats">
-            {t("stream.previewSummary", {
-              lines: formatNumber(preview.totalLines, locale),
-              bytes: formatBytes(preview.totalBytes),
-            })}
-          </span>
-          <button type="button" className="dsn-stream__expand" aria-expanded={expanded} onClick={onToggle}>
-            {expanded ? <ChevronUpIcon size={10} aria-hidden="true" /> : <ChevronDownIcon size={10} aria-hidden="true" />}
-            {expanded ? t("action.collapseOutput") : t("action.showFullOutput", { bytes: formatBytes(preview.totalBytes) })}
-          </button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function eventBaseKey(event: SessionEvent): string {
-  if (event.id) return event.id;
-  switch (event.kind) {
-    case "agent_thought_chunk":
-    case "agent_message_chunk":
-      return `${event.kind}:${event.block_id ?? `seq:${event.seq_id}`}`;
-    case "tool_call":
-    case "tool_call_update":
-      return `tool:${event.tool_call_id ?? `seq:${event.seq_id}`}`;
-    default:
-      return `${event.kind}:${event.seq_id}`;
-  }
-}
-
-function mergeStreamEvents(events: readonly SessionEvent[]): SessionEvent[] {
-  const merged: SessionEvent[] = [];
-  const chunkIndex = new Map<string, number>();
-  const toolIndex = new Map<string, number>();
-
-  for (const event of events) {
-    if (event.kind === "agent_thought_chunk" || event.kind === "agent_message_chunk") {
-      const blockKey = `${event.kind}:${event.block_id ?? `seq:${event.seq_id}`}`;
-      const index = chunkIndex.get(blockKey);
-      const previous = index !== undefined ? merged[index] : undefined;
-      if (previous && index !== undefined && previous.kind === event.kind) {
-        if (event.kind === "agent_thought_chunk" && previous.kind === "agent_thought_chunk") {
-          const content = eventText(previous) + eventText(event);
-          merged[index] = {
-            ...previous,
-            text: content,
-            content,
-            seq_id: event.seq_id,
-            ts_ms: event.ts_ms,
-            char_count: content.length,
-            duration_ms: event.duration_ms ?? previous.duration_ms,
-          } as SessionEvent;
-        } else if (event.kind === "agent_message_chunk" && previous.kind === "agent_message_chunk") {
-          const content = eventText(previous) + eventText(event);
-          merged[index] = {
-            ...previous,
-            text: content,
-            content,
-            seq_id: event.seq_id,
-            ts_ms: event.ts_ms,
-          } as SessionEvent;
-        }
-        continue;
-      }
-      chunkIndex.set(blockKey, merged.length);
-      merged.push(event);
-      continue;
-    }
-
-    if (event.kind === "tool_call" || event.kind === "tool_call_update") {
-      if (!event.tool_call_id) {
-        merged.push(event);
-        continue;
-      }
-      const index = toolIndex.get(event.tool_call_id);
-      const previous = index !== undefined ? merged[index] : undefined;
-      if (previous && index !== undefined && (previous.kind === "tool_call" || previous.kind === "tool_call_update")) {
-        merged[index] = {
-          ...previous,
-          seq_id: event.seq_id,
-          ts_ms: event.ts_ms,
-          tool_name: event.tool_name ?? previous.tool_name,
-          tool_status: event.tool_status ?? previous.tool_status,
-          args: event.args ?? previous.args,
-          result: event.result ?? previous.result,
-          duration_ms: event.duration_ms ?? previous.duration_ms,
-        } as SessionEvent;
-        continue;
-      }
-      toolIndex.set(event.tool_call_id, merged.length);
-      merged.push(event);
-      continue;
-    }
-
-    merged.push(event);
-  }
-
-  return merged;
-}
-
-function estimateHeight(event: SessionEvent, thoughtOpen: boolean, toolOpen: boolean, rawOpen: boolean): number {
-  if (rawOpen) return 236;
-  switch (event.kind) {
-    case "user_prompt": {
-      const lines = eventText(event).split("\n").length;
-      return clamp(54 + lines * 18, 62, 280);
-    }
-    case "agent_thought_chunk":
-      return thoughtOpen ? clamp(72 + eventText(event).length / 82 * 18, 140, 420) : 56;
-    case "agent_message_chunk": {
-      const lines = eventText(event).split("\n").length;
-      return clamp(56 + lines * 20, 68, 460);
-    }
-    case "tool_call":
-    case "tool_call_update": {
-      const text = toolText(event);
-      if (normalizeToolStatus(event.tool_status) === "failed") {
-        // Failed tool calls render their full untruncated output by default.
-        return clamp(118 + text.split("\n").length * 17, 168, 560);
-      }
-      if (toolOpen || text.length < 1_200) return clamp(92 + text.split("\n").length * 17, 118, 420);
-      return 166;
-    }
-    case "usage_update":
-      return 58;
-    case "permission_resolved":
-      return 42;
-    case "session_lifecycle":
-      return 44;
-    case "system_divider":
-      return 34;
-    default:
-      return 64;
-  }
-}
-
-function findFirstLayoutItem(items: readonly LayoutItem[], y: number): number {
-  let low = 0;
-  let high = items.length - 1;
-  let result = items.length;
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    const item = items[mid];
-    if (!item) break;
-    if (item.offset + item.height >= y) {
-      result = mid;
-      high = mid - 1;
-    } else {
-      low = mid + 1;
-    }
-  }
-  return result;
-}
-
-function findLastLayoutItem(items: readonly LayoutItem[], y: number): number {
-  let low = 0;
-  let high = items.length - 1;
-  let result = -1;
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    const item = items[mid];
-    if (!item) break;
-    if (item.offset <= y) {
-      result = mid;
-      low = mid + 1;
-    } else {
-      high = mid - 1;
-    }
-  }
-  return result;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to the legacy copy path.
-  }
-  const activeElement =
-    document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-  let textarea: HTMLTextAreaElement | null = null;
-  try {
-    textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.readOnly = true;
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    textarea.setSelectionRange(0, textarea.value.length);
-    return document.execCommand("copy");
-  } catch {
-    return false;
-  } finally {
-    textarea?.remove();
-    activeElement?.focus();
-  }
-}
-
-function contextTone(percentUsed: number): string {
-  if (percentUsed >= 95) return TOKENS.signalRed;
-  if (percentUsed >= 85) return TOKENS.signalAmber;
-  return TOKENS.signalCyan;
-}
-
-function usageTone(usage: TokenUsage, session: WorkerSession | null | undefined): string {
-  const used = usage.context_tokens ?? (session ? sessionContextUsed(session) : 0);
-  const limit = usage.context_limit ?? session?.context_limit ?? 0;
-  return contextTone(limit > 0 ? (used / limit) * 100 : 0);
-}
-
-export function SessionDetailStream({
-  session,
-  events,
-  pendingApproval,
-  density = "comfortable",
-  readOnly = false,
-  onCancelSession,
-  batchSessions,
-  onCancelBatch,
-  onOpenApprovals,
-  onResolveApproval,
-  cancellingSessionIds = [],
-  jumpToSeq = null,
-  onJumpComplete,
-  className,
-  emptyMessage,
-}: SessionDetailStreamProps) {
-  const { t, locale, resolve } = useI18n();
-  const stderrPanelId = useId();
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const scrollRaf = useRef<number | null>(null);
-  const heightsRef = useRef<Map<string, number>>(new Map());
-  const previousCountRef = useRef(0);
-  const copyTimerRef = useRef<number | null>(null);
-  const errorCopyTimerRef = useRef<number | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(480);
-  const [measureVersion, setMeasureVersion] = useState(0);
-  const [tailLocked, setTailLocked] = useState(true);
-  const [unreadCount, setUnreadCount] = useState(0);
-  const [expandedThoughts, setExpandedThoughts] = useState<ReadonlySet<string>>(() => new Set());
-  const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
-  const [rawOpen, setRawOpen] = useState<ReadonlySet<string>>(() => new Set());
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [errorCopied, setErrorCopied] = useState(false);
-  const [errorCopyFailed, setErrorCopyFailed] = useState(false);
-  const [stderrExpanded, setStderrExpanded] = useState(false);
-  const [confirmingCancel, setConfirmingCancel] = useState(false);
-  const [cancelSeconds, setCancelSeconds] = useState(CANCEL_CONFIRM_SECONDS);
-  const [cancelBusy, setCancelBusy] = useState(false);
-  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
-  const [approvalBusy, setApprovalBusy] = useState<"allow_once" | "reject_once" | null>(null);
-
-  const cancellingIds = useMemo(() => new Set(cancellingSessionIds), [cancellingSessionIds]);
-  const approvalLocked = pendingApproval ? cancellingIds.has(pendingApproval.session_id) : false;
-
-  // Bug 5: all-zero usage frames are pure noise and never become timeline rows.
-  const mergedEvents = useMemo(
-    () =>
-      mergeStreamEvents(events).filter(
-        (event) =>
-          !(
-            event.kind === "usage_update" &&
-            (event.usage?.context_tokens ?? 0) === 0 &&
-            (event.usage?.context_limit ?? 0) === 0 &&
-            (event.usage?.output_tokens ?? 0) === 0
-          ),
-      ),
-    [events],
-  );
-  const latestLifecycleEvent = useMemo<SessionEvent | null>(() => {
-    for (let index = mergedEvents.length - 1; index >= 0; index -= 1) {
-      const candidate = mergedEvents[index];
-      if (candidate && candidate.kind === "session_lifecycle") return candidate;
-    }
-    return null;
-  }, [mergedEvents]);
-  const latestErrorLifecycleEvent =
-    latestLifecycleEvent?.status === "error" ? latestLifecycleEvent : null;
-  const items = useMemo<DisplayItem[]>(
-    () =>
-      mergedEvents.map((event) => {
-        const key = eventBaseKey(event);
-        const thoughtOpen = expandedThoughts.has(key);
-        const toolOpen = expandedTools.has(key);
-        const isRawOpen = rawOpen.has(key);
-        return {
-          key,
-          event,
-          measureKey: `${key}|thought:${thoughtOpen ? 1 : 0}|tool:${toolOpen ? 1 : 0}|raw:${isRawOpen ? 1 : 0}`,
-        };
-      }),
-    [mergedEvents, expandedThoughts, expandedTools, rawOpen],
-  );
-
-  const layout = useMemo<LayoutItem[]>(() => {
-    let offset = 0;
-    return items.map((item) => {
-      const key = eventBaseKey(item.event);
-      const estimated = estimateHeight(
-        item.event,
-        expandedThoughts.has(key),
-        expandedTools.has(key),
-        rawOpen.has(key),
-      );
-      const measuredHeight = heightsRef.current.get(item.measureKey);
-      const height = measuredHeight ?? estimated;
-      const entry: LayoutItem = { ...item, offset, height, measured: measuredHeight !== undefined };
-      offset += height;
-      return entry;
-    });
-  }, [items, expandedThoughts, expandedTools, rawOpen, measureVersion]);
-
-  const totalHeight = layout.length > 0 ? layout[layout.length - 1]!.offset + layout[layout.length - 1]!.height : 0;
-  const overscanPx = 520;
-  const firstVisible = useMemo(
-    () => findFirstLayoutItem(layout, Math.max(0, scrollTop - overscanPx)),
-    [layout, scrollTop],
-  );
-  const lastVisible = useMemo(
-    () => findLastLayoutItem(layout, scrollTop + viewportHeight + overscanPx),
-    [layout, scrollTop, viewportHeight],
-  );
-  const visibleItems = layout.slice(
-    Math.max(0, firstVisible - STREAM_OVERSCAN),
-    Math.min(layout.length, lastVisible + STREAM_OVERSCAN + 1),
-  );
-
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    const update = () => setViewportHeight(Math.max(160, element.clientHeight));
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current);
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      if (errorCopyTimerRef.current !== null) window.clearTimeout(errorCopyTimerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    setErrorCopied(false);
-    setErrorCopyFailed(false);
-    setStderrExpanded(false);
-  }, [session?.session_id]);
-
-  useLayoutEffect(() => {
-    if (!tailLocked) return;
-    const element = scrollRef.current;
-    if (!element) return;
-    element.scrollTop = element.scrollHeight;
-    setScrollTop(element.scrollTop);
-  }, [tailLocked, totalHeight, items.length]);
-
-  useEffect(() => {
-    const previous = previousCountRef.current;
-    const next = items.length;
-    if (next > previous && !tailLocked) {
-      setUnreadCount((count) => count + (next - previous));
-    }
-    previousCountRef.current = next;
-  }, [items.length, tailLocked]);
-
-  useEffect(() => {
-    if (jumpToSeq === null || jumpToSeq === undefined) return;
-    const index = items.findIndex((item) => item.event.seq_id >= jumpToSeq);
-    const element = scrollRef.current;
-    if (element && index >= 0) {
-      const target = layout[index];
-      if (target) {
-        setTailLocked(false);
-        element.scrollTop = Math.max(0, target.offset - 8);
-        setScrollTop(element.scrollTop);
-      }
-    }
-    onJumpComplete?.();
-  }, [jumpToSeq, items, layout, onJumpComplete]);
-
-  useEffect(() => {
-    if (!confirmingCancel) return;
-    setCancelSeconds(CANCEL_CONFIRM_SECONDS);
-    const interval = window.setInterval(() => {
-      setCancelSeconds((seconds) => Math.max(0, seconds - 1));
-    }, 1_000);
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
-      if (isEditableTarget(document.activeElement)) return;
-      if (event.key === "Escape") setConfirmingCancel(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [confirmingCancel]);
-
-  useEffect(() => {
-    if (confirmingCancel && cancelSeconds === 0) setConfirmingCancel(false);
-  }, [cancelSeconds, confirmingCancel]);
-
-  const visibleKeySignature = visibleItems.map((item) => item.measureKey).join("|");
-  useEffect(() => {
-    const root = scrollRef.current;
-    if (!root || typeof ResizeObserver === "undefined") return;
-    const nodes = root.querySelectorAll<HTMLElement>("[data-measure-key]");
-    if (nodes.length === 0) return;
-    const observer = new ResizeObserver((entries) => {
-      let changed = false;
-      for (const entry of entries) {
-        const node = entry.target as HTMLElement;
-        const key = node.dataset.measureKey;
-        if (!key) continue;
-        const height = node.offsetHeight;
-        const previous = heightsRef.current.get(key);
-        if (previous === undefined || Math.abs(previous - height) > 1) {
-          heightsRef.current.set(key, height);
-          changed = true;
-        }
-      }
-      if (changed) setMeasureVersion((version) => version + 1);
-    });
-    nodes.forEach((node) => observer.observe(node));
-    return () => observer.disconnect();
-  }, [visibleKeySignature]);
-
-  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
-    const element = event.currentTarget;
-    if (scrollRaf.current !== null) return;
-    scrollRaf.current = requestAnimationFrame(() => {
-      scrollRaf.current = null;
-      setScrollTop(element.scrollTop);
-      const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-      if (distance <= 24) {
-        setTailLocked(true);
-        setUnreadCount(0);
-      } else {
-        setTailLocked(false);
-      }
-    });
-  };
-
-  const resumeTail = () => {
-    setTailLocked(true);
-    setUnreadCount(0);
-    const element = scrollRef.current;
-    if (element) {
-      element.scrollTop = element.scrollHeight;
-      setScrollTop(element.scrollTop);
-    }
-  };
-
-  const toggleSetValue = (
-    setter: (updater: (current: ReadonlySet<string>) => ReadonlySet<string>) => void,
-    key: string,
-  ) => {
-    setter((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const copyEventRaw = async (key: string, event: SessionEvent) => {
-    const ok = await copyText(formatJson(event.raw ?? event));
-    if (!ok) return;
-    setCopiedKey(key);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1_800);
-  };
-
-  const copySessionId = async () => {
-    if (!session) return;
-    const ok = await copyText(session.session_id);
-    if (!ok) return;
-    setCopiedKey(SESSION_COPY_KEY);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1_800);
-  };
-
-  const handleCancelSession = async () => {
-    if (!session || !onCancelSession) return;
-    if (!confirmingCancel) {
-      setConfirmingCancel(true);
-      return;
-    }
-    setCancelBusy(true);
-    try {
-      await onCancelSession(session.session_id);
-      setConfirmingCancel(false);
-    } finally {
-      setCancelBusy(false);
-    }
-  };
-
-  const handleBannerApproval = async (decision: "allow_once" | "reject_once") => {
-    if (!pendingApproval || !onResolveApproval || approvalBusy || approvalLocked) return;
-    setApprovalBusy(decision);
-    try {
-      await onResolveApproval(pendingApproval.request_id, decision);
-    } finally {
-      setApprovalBusy(null);
-    }
-  };
-
-  const contextUsed = session ? sessionContextUsed(session) : 0;
-  const contextLimit = session?.context_limit ?? 0;
-  const contextPercent = contextLimit > 0 ? clamp((contextUsed / contextLimit) * 100, 0, 100) : 0;
-  const showContextTrack = contextLimit > 0 || contextUsed > 0;
-  const sessionStatus = session?.status;
-  const sessionStatusMeta = sessionStatus ? WORKER_STATUS_META[sessionStatus] : undefined;
-  const batchSessionsForDialog = batchSessions ?? (session ? [session] : []);
-  // Bug 7: short id as title, full id only in the copy button / title attribute.
-  const sessionTitle = session
-    ? session.label ?? formatShortSessionId(session.session_id)
-    : "";
-  const hasCustomLabel = Boolean(session?.label && session.label !== session.session_id);
-  const providerModel = session
-    ? session.provider && session.model
-      ? session.provider === session.model
-        ? session.model
-        : `${session.provider}/${session.model}`
-      : session.provider || session.model
-    : "";
-  const metaItems: Array<{ key: string; value: string; title?: string }> = [];
-  if (session) {
-    metaItems.push({ key: "cwd", value: session.cwd, title: session.cwd });
-    if (providerModel) metaItems.push({ key: "provider", value: providerModel, title: providerModel });
-    if (hasCustomLabel) {
-      metaItems.push({
-        key: "shortId",
-        value: formatShortSessionId(session.session_id),
-        title: session.session_id,
-      });
-    }
-  }
-  const sessionCopyLabel = copiedKey === SESSION_COPY_KEY ? t("action.copiedId") : t("action.copyId");
-  const showErrorBanner =
-    Boolean(session) &&
-    (session?.status === "error" ||
-      (latestErrorLifecycleEvent !== null &&
-        session?.status !== "completed" &&
-        session?.status !== "cancelled"));
-  const resolvedErrorCode =
-    session?.error_code?.trim() ||
-    latestErrorLifecycleEvent?.error_code?.trim() ||
-    session?.exit_reason?.trim() ||
-    null;
-  const rawSessionError = session?.error_message ?? null;
-  const rawLifecycleError = latestErrorLifecycleEvent?.error_message ?? null;
-  const rawLastSummary = session?.last_summary ?? "";
-  const sessionErrorMessage =
-    rawSessionError && rawSessionError.trim().length > 0 ? rawSessionError : null;
-  const lifecycleErrorMessage =
-    rawLifecycleError && rawLifecycleError.trim().length > 0 ? rawLifecycleError : null;
-  const lastSummary = rawLastSummary.trim().length > 0 ? rawLastSummary : null;
-  const resolvedErrorMessage =
-    sessionErrorMessage ||
-    lifecycleErrorMessage ||
-    lastSummary ||
-    session?.exit_reason?.trim() ||
-    t("errorBanner.unknown");
-  const rawSessionStderr = session?.stderr_tail ?? null;
-  const rawLifecycleStderr = latestErrorLifecycleEvent?.stderr_tail ?? null;
-  const resolvedStderrTail =
-    rawSessionStderr && rawSessionStderr.trim().length > 0
-      ? rawSessionStderr
-      : rawLifecycleStderr && rawLifecycleStderr.trim().length > 0
-        ? rawLifecycleStderr
-        : null;
-  const stderrLineCount = resolvedStderrTail
-    ? resolvedStderrTail.split("\n").length
-    : 0;
-  const buildErrorDiagnostic = () => {
-    const lines = [
-      `[${resolvedErrorCode ?? t("errorBanner.codeUnknown")}]`,
-      resolvedErrorMessage,
-    ];
-    if (resolvedStderrTail) {
-      lines.push(
-        "",
-        `--- ${t("errorBanner.stderrHeader")} ---`,
-        resolvedStderrTail,
-      );
-    }
-    return lines.join("\n");
-  };
-  const copyErrorDiagnostic = async () => {
-    const ok = await copyText(buildErrorDiagnostic());
-    if (errorCopyTimerRef.current !== null) window.clearTimeout(errorCopyTimerRef.current);
-    if (!ok) {
-      setErrorCopied(false);
-      setErrorCopyFailed(true);
-      errorCopyTimerRef.current = window.setTimeout(() => setErrorCopyFailed(false), 1_800);
-      return;
-    }
-    setErrorCopyFailed(false);
-    setErrorCopied(true);
-    errorCopyTimerRef.current = window.setTimeout(() => setErrorCopied(false), 1_800);
-  };
-
-  return (
-    <section
-      className={`dsn-stream${className ? ` ${className}` : ""}`}
-      aria-label={session ? t("stream.aria", { id: sessionWorkerId(session) }) : t("stream.ariaGeneric")}
-      data-density={density}
-    >
-      <style>{`
+import {
+  buildErrorDiagnosis,
+  buildErrorDiagnosticText,
+  buildSessionBadges,
+  buildStreamEvents,
+  buildToolPreview,
+  clamp,
+  estimateHeight,
+  eventBaseKey,
+  eventText,
+  findFirstLayoutItem,
+  findLastLayoutItem,
+  formatBytes,
+  formatJson,
+  selectSessionPreviews,
+  toolText,
+  truncateErrorMessage,
+} from "./streamModel";
+
+const STREAM_CSS = `
         .dsn-stream { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-surface, #111720); color: var(--text-primary, #E6EDF5); font-family: var(--font-sans); position: relative; }
         .dsn-stream * { box-sizing: border-box; }
         .dsn-stream__header { flex: 0 0 auto; display: flex; align-items: flex-start; gap: var(--space-3, 12px); padding: var(--space-2, 8px) var(--space-3, 12px); border-bottom: 1px solid var(--border-default, #2D3B4E); background: var(--bg-surface, #111720); }
@@ -1165,11 +230,769 @@ export function SessionDetailStream({
           .dsn-stream__context { display: none; }
           .dsn-stream__head-meta { max-width: 360px; }
         }
+        .dsn-stream__status-strip {
+          flex: 0 0 auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+          padding: 5px var(--space-3, 12px);
+          border-bottom: 1px solid var(--border-subtle, #1F2A37);
+          background: var(--signal-amber-tint, #33240B);
+          color: var(--text-primary, #E6EDF5);
+          font-size: var(--text-xs, 0.75rem);
+        }
+        .dsn-stream__badge {
+          display: inline-flex; align-items: center; gap: 3px;
+          padding: 1px 6px; border-radius: var(--radius-xs, 2px);
+          border: 1px solid var(--border-control, #5A718F);
+          font-weight: 600; white-space: nowrap;
+        }
+        .dsn-stream__badge--continue {
+          color: var(--signal-cyan-text, #7DD3FC);
+          border-color: var(--signal-cyan, #38BDF8);
+        }
+        .dsn-stream__badge--truncated {
+          color: var(--signal-amber, #FBBF24);
+          border-color: var(--signal-amber, #FBBF24);
+        }
+        .dsn-stream__badge--stop {
+          color: var(--text-secondary, #9FB0C4);
+        }
+        .dsn-stream__badge-hint {
+          color: var(--text-secondary, #9FB0C4);
+          min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .dsn-stream__previews {
+          flex: 0 0 auto; display: flex; flex-direction: column; gap: 3px;
+          padding: 5px var(--space-3, 12px);
+          border-bottom: 1px solid var(--border-subtle, #1F2A37);
+          background: var(--bg-surface-inset, #080C10);
+          font-family: var(--font-mono); font-size: 11px;
+        }
+        .dsn-stream__preview {
+          display: flex; align-items: baseline; gap: 6px; min-width: 0;
+        }
+        .dsn-stream__preview-label {
+          flex: 0 0 auto; font-weight: 600;
+          color: var(--text-muted, #8A9DB2);
+        }
+        .dsn-stream__preview-text {
+          min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+          color: var(--text-secondary, #9FB0C4);
+        }
+        .dsn-stream__preview--thought .dsn-stream__preview-text {
+          font-style: italic;
+        }
+        .dsn-stream__preview--output .dsn-stream__preview-text {
+          color: var(--text-primary, #E6EDF5);
+        }
+        .dsn-error-banner-expand {
+          display: inline-flex; align-items: center; gap: 3px;
+          align-self: flex-start; margin-top: 4px; padding: 0 5px; min-height: 20px;
+          border: 1px solid var(--border-subtle, #1F2A37);
+          border-radius: var(--radius-xs, 2px);
+          background: transparent; color: var(--text-muted, #8A9DB2);
+          font: inherit; font-size: 11px; cursor: pointer;
+        }
+        .dsn-error-banner-expand:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
+        .dsn-error-banner-expand:focus-visible { outline: var(--focus-ring-width, 2px) solid var(--focus-ring, #38BDF8); outline-offset: 2px; }
         @media (prefers-reduced-motion: reduce) {
           .dsn-stream__spinner { animation: none !important; }
           .dsn-stream__action, .dsn-stream__tail-pill { transition: none !important; }
         }
-      `}</style>
+`;
+
+export interface SessionDetailStreamProps {
+  session?: WorkerSession | null;
+  events: readonly SessionEvent[];
+  pendingApproval?: ApprovalRequest | null;
+  density?: Density;
+  readOnly?: boolean;
+  onCancelSession?: (sessionId: string) => void | Promise<void>;
+  batchSessions?: readonly WorkerSession[];
+  onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
+  onOpenApprovals?: (requestId?: string) => void;
+  onResolveApproval?: (requestId: string, decision: "allow_once" | "reject_once") => void | Promise<void>;
+  /** Session ids whose cancel request is in flight; their approvals stay locked. */
+  cancellingSessionIds?: readonly string[];
+  jumpToSeq?: number | null;
+  onJumpComplete?: () => void;
+  className?: string;
+  emptyMessage?: string;
+}
+
+export interface BatchCancelDialogProps {
+  open: boolean;
+  batchId: string;
+  sessions: readonly WorkerSession[];
+  onClose: () => void;
+  onConfirm: (batchId: string, sessionIds: string[]) => void | Promise<void>;
+}
+
+interface DisplayItem {
+  key: string;
+  event: SessionEvent;
+  measureKey: string;
+}
+
+interface LayoutItem extends DisplayItem {
+  offset: number;
+  height: number;
+  measured: boolean;
+}
+
+const STREAM_OVERSCAN = 8;
+/** Distance from the bottom within which the tail lock keeps following. */
+const TAIL_LOCK_THRESHOLD_PX = 24;
+/** Two-step cancel confirmation window; the label ticks down every second. */
+const CANCEL_CONFIRM_SECONDS = 3;
+const SESSION_COPY_KEY = "__dsn_session_id__";
+
+/** Esc must yield to text entry; IME confirmation also arrives as Escape. */
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
+
+type NormalizedToolStatus = ReturnType<typeof normalizeToolStatus>;
+
+const TOOL_STATUS_KEYS: Record<NormalizedToolStatus, TranslationKey> = {
+  completed: "tool.status.completed",
+  failed: "tool.status.failed",
+  running: "tool.status.running",
+  pending: "tool.status.pending",
+};
+
+const DECISION_KEYS: Record<ApprovalDecision, TranslationKey> = {
+  allow_once: "stream.approvalAllowedOnce",
+  reject_once: "stream.approvalRejectedOnce",
+  policy_allow: "stream.approvalAllowedByPolicy",
+  expired_cancelled: "stream.approvalExpiredCancelled",
+};
+
+/** Bug 4 / line-232 landmine: tone comes from the normalized enum, never a label. */
+function toolStatusTone(status: string | null | undefined): string {
+  switch (normalizeToolStatus(status)) {
+    case "completed":
+      return TOKENS.signalJade;
+    case "failed":
+      return TOKENS.signalRed;
+    case "running":
+      return TOKENS.signalTeal;
+    default:
+      return TOKENS.textMuted;
+  }
+}
+
+interface ToolEventBodyProps {
+  itemKey: string;
+  event: SessionEvent;
+  expanded: boolean;
+  onToggle: (key: string) => void;
+}
+
+const ToolEventBody = memo(function ToolEventBody({
+  itemKey,
+  event,
+  expanded,
+  onToggle,
+}: ToolEventBodyProps) {
+  const { t, locale } = useI18n();
+  const [copiedFailed, setCopiedFailed] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const text = useMemo(() => toolText(event), [event]);
+  const normalized = normalizeToolStatus(event.tool_status);
+  const terminal = normalized === "completed" || normalized === "failed";
+  const failed = normalized === "failed";
+  // Failed tool calls render the full raw output; skip the truncated preview.
+  const preview = useMemo(
+    () => (failed ? null : buildToolPreview(text, locale, t)),
+    [failed, text, locale, t],
+  );
+  const display = preview && preview.truncated && !expanded
+    ? `${preview.head}\n\n${preview.omission}\n\n${preview.tail}`
+    : text;
+  const emptyCopy = terminal ? t("tool.noOutput") : t("stream.noArgs");
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const copyFailedOutput = async () => {
+    if (!text) return;
+    const ok = await copyText(text);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    if (!ok) {
+      setCopiedFailed(false);
+      setCopyFailed(true);
+      copyTimerRef.current = window.setTimeout(() => setCopyFailed(false), 1_800);
+      return;
+    }
+    setCopyFailed(false);
+    setCopiedFailed(true);
+    copyTimerRef.current = window.setTimeout(() => setCopiedFailed(false), 1_800);
+  };
+
+  return (
+    <div>
+      <div className="dsn-stream__tool-head">
+        <span className="dsn-stream__tool-name">{event.tool_name ?? t("stream.toolUpdate")}</span>
+        <span className="dsn-stream__tool-status" style={{ "--dsn-tool-tone": toolStatusTone(event.tool_status) } as CSSProperties}>
+          <ToolRunningIcon size={10} aria-hidden="true" />
+          {t(TOOL_STATUS_KEYS[normalized])}
+        </span>
+        {typeof event.duration_ms === "number" ? <span className="dsn-stream__tool-duration">{formatDuration(event.duration_ms, locale)}</span> : null}
+      </div>
+      {failed ? (
+        text.length > 0 ? (
+          <div className="dsn-tool-error">
+            <div className="dsn-stream__tool-error-head">
+              <span className="dsn-stream__tool-error-label">{t("stream.toolFailedError")}</span>
+              <button
+                type="button"
+                className="dsn-stream__tool-error-copy"
+                onClick={() => { void copyFailedOutput(); }}
+                title={copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
+                aria-label={copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
+              >
+                {copiedFailed ? <CopiedIcon size={10} aria-hidden="true" /> : <CopyIcon size={10} aria-hidden="true" />}
+                {copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : t("action.copy")}
+              </button>
+            </div>
+            <pre className="dsn-tool-error-raw" aria-label={t("stream.toolFailedError")}>
+              {text}
+            </pre>
+            <span className="dsn-stream__sr-only" role="status" aria-live="polite">
+              {copyFailed ? t("action.copyFailed") : copiedFailed ? t("action.copied") : ""}
+            </span>
+          </div>
+        ) : (
+          <div className="dsn-stream__tool-stats">{emptyCopy}</div>
+        )
+      ) : text.length > 0 ? (
+        <pre className="dsn-stream__code" aria-label={t("stream.argumentsAndResultAria", { tool: event.tool_name ?? t("stream.toolUpdate") })}>
+          {display}
+        </pre>
+      ) : (
+        <div className="dsn-stream__tool-stats">{emptyCopy}</div>
+      )}
+      {!failed && preview && preview.truncated ? (
+        <div className="dsn-stream__tool-toolbar">
+          <span className="dsn-stream__tool-stats">
+            {t("stream.previewSummary", {
+              lines: formatIntNumber(preview.totalLines, locale),
+              bytes: formatBytes(preview.totalBytes),
+            })}
+          </span>
+          <button
+            type="button"
+            className="dsn-stream__expand"
+            aria-expanded={expanded}
+            onClick={() => onToggle(itemKey)}
+          >
+            {expanded ? <ChevronUpIcon size={10} aria-hidden="true" /> : <ChevronDownIcon size={10} aria-hidden="true" />}
+            {expanded ? t("action.collapseOutput") : t("action.showFullOutput", { bytes: formatBytes(preview.totalBytes) })}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the legacy copy path.
+  }
+  const activeElement =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  let textarea: HTMLTextAreaElement | null = null;
+  try {
+    textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.readOnly = true;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea?.remove();
+    activeElement?.focus();
+  }
+}
+
+function contextTone(percentUsed: number): string {
+  if (percentUsed >= 95) return TOKENS.signalRed;
+  if (percentUsed >= 85) return TOKENS.signalAmber;
+  return TOKENS.signalCyan;
+}
+
+function usageTone(usage: TokenUsage, session: WorkerSession | null | undefined): string {
+  const used = usage.context_tokens ?? (session ? sessionContextUsed(session) : 0);
+  const limit = usage.context_limit ?? session?.context_limit ?? 0;
+  return contextTone(limit > 0 ? (used / limit) * 100 : 0);
+}
+
+export function SessionDetailStream({
+  session,
+  events,
+  pendingApproval,
+  density = "comfortable",
+  readOnly = false,
+  onCancelSession,
+  batchSessions,
+  onCancelBatch,
+  onOpenApprovals,
+  onResolveApproval,
+  cancellingSessionIds = [],
+  jumpToSeq = null,
+  onJumpComplete,
+  className,
+  emptyMessage,
+}: SessionDetailStreamProps) {
+  const { t, locale, resolve } = useI18n();
+  const stderrPanelId = useId();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRaf = useRef<number | null>(null);
+  const heightsRef = useRef<Map<string, number>>(new Map());
+  const previousCountRef = useRef(0);
+  const tailLockedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
+  const errorCopyTimerRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(480);
+  const [measureVersion, setMeasureVersion] = useState(0);
+  const [tailLocked, setTailLocked] = useState(true);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [expandedThoughts, setExpandedThoughts] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
+  const [rawOpen, setRawOpen] = useState<ReadonlySet<string>>(() => new Set());
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [errorCopied, setErrorCopied] = useState(false);
+  const [errorCopyFailed, setErrorCopyFailed] = useState(false);
+  const [stderrExpanded, setStderrExpanded] = useState(false);
+  const [errorMessageExpanded, setErrorMessageExpanded] = useState(false);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [cancelSeconds, setCancelSeconds] = useState(CANCEL_CONFIRM_SECONDS);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState<"allow_once" | "reject_once" | null>(null);
+
+  const cancellingIds = useMemo(() => new Set(cancellingSessionIds), [cancellingSessionIds]);
+  const approvalLocked = pendingApproval ? cancellingIds.has(pendingApproval.session_id) : false;
+
+  // Bug 5: all-zero usage frames are pure noise and never become timeline rows.
+  const mergedEvents = useMemo(() => buildStreamEvents(events), [events]);
+  const latestLifecycleEvent = useMemo<SessionEvent | null>(() => {
+    for (let index = mergedEvents.length - 1; index >= 0; index -= 1) {
+      const candidate = mergedEvents[index];
+      if (candidate && candidate.kind === "session_lifecycle") return candidate;
+    }
+    return null;
+  }, [mergedEvents]);
+  const latestErrorLifecycleEvent =
+    latestLifecycleEvent?.status === "error" ? latestLifecycleEvent : null;
+  const items = useMemo<DisplayItem[]>(
+    () =>
+      mergedEvents.map((event) => {
+        const key = eventBaseKey(event);
+        const thoughtOpen = expandedThoughts.has(key);
+        const toolOpen = expandedTools.has(key);
+        const isRawOpen = rawOpen.has(key);
+        return {
+          key,
+          event,
+          measureKey: `${key}|thought:${thoughtOpen ? 1 : 0}|tool:${toolOpen ? 1 : 0}|raw:${isRawOpen ? 1 : 0}`,
+        };
+      }),
+    [mergedEvents, expandedThoughts, expandedTools, rawOpen],
+  );
+
+  const layout = useMemo<LayoutItem[]>(() => {
+    let offset = 0;
+    return items.map((item) => {
+      const key = eventBaseKey(item.event);
+      const estimated = estimateHeight(
+        item.event,
+        expandedThoughts.has(key),
+        expandedTools.has(key),
+        rawOpen.has(key),
+      );
+      const measuredHeight = heightsRef.current.get(item.measureKey);
+      const height = measuredHeight ?? estimated;
+      const entry: LayoutItem = { ...item, offset, height, measured: measuredHeight !== undefined };
+      offset += height;
+      return entry;
+    });
+  }, [items, expandedThoughts, expandedTools, rawOpen, measureVersion]);
+
+  const totalHeight = layout.length > 0 ? layout[layout.length - 1]!.offset + layout[layout.length - 1]!.height : 0;
+  const overscanPx = 520;
+  const firstVisible = useMemo(
+    () => findFirstLayoutItem(layout, Math.max(0, scrollTop - overscanPx)),
+    [layout, scrollTop],
+  );
+  const lastVisible = useMemo(
+    () => findLastLayoutItem(layout, scrollTop + viewportHeight + overscanPx),
+    [layout, scrollTop, viewportHeight],
+  );
+  const visibleItems = layout.slice(
+    Math.max(0, firstVisible - STREAM_OVERSCAN),
+    Math.min(layout.length, lastVisible + STREAM_OVERSCAN + 1),
+  );
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const update = () => setViewportHeight(Math.max(160, element.clientHeight));
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (errorCopyTimerRef.current !== null) window.clearTimeout(errorCopyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setErrorCopied(false);
+    setErrorCopyFailed(false);
+    setStderrExpanded(false);
+    setErrorMessageExpanded(false);
+    // P2-6: never carry expansion keys from the previous session.
+    setExpandedThoughts(new Set());
+    setExpandedTools(new Set());
+    setRawOpen(new Set());
+    setCopiedKey(null);
+    heightsRef.current.clear();
+    setConfirmingCancel(false);
+    setCancelSeconds(CANCEL_CONFIRM_SECONDS);
+    setCancelBusy(false);
+    setTailLocked(true);
+    setUnreadCount(0);
+    previousCountRef.current = 0;
+    tailLockedRef.current = true;
+  }, [session?.session_id]);
+
+  useLayoutEffect(() => {
+    if (!tailLocked) return;
+    const element = scrollRef.current;
+    if (!element) return;
+    // P1-5: follow only while the tail lock is genuinely engaged. The ref is
+    // updated synchronously by handleScroll so a user scroll-up wins over a
+    // same-frame layout effect.
+    if (!tailLockedRef.current) return;
+    element.scrollTop = element.scrollHeight;
+    setScrollTop(element.scrollTop);
+  }, [tailLocked, totalHeight, items.length]);
+
+  useEffect(() => {
+    const previous = previousCountRef.current;
+    const next = items.length;
+    if (next > previous && !tailLocked) {
+      setUnreadCount((count) => count + (next - previous));
+    }
+    previousCountRef.current = next;
+  }, [items.length, tailLocked]);
+
+  const lastHandledJumpRef = useRef<number | null>(null);
+  const pendingJumpRef = useRef(false);
+  useEffect(() => {
+    if (jumpToSeq === null || jumpToSeq === undefined) {
+      pendingJumpRef.current = false;
+      lastHandledJumpRef.current = null;
+      return;
+    }
+    // P1-5: respond once per nonce, but retry while the target has not loaded.
+    if (
+      lastHandledJumpRef.current === jumpToSeq &&
+      !pendingJumpRef.current
+    ) {
+      return;
+    }
+    const index = items.findIndex((item) => item.event.seq_id >= jumpToSeq);
+    const element = scrollRef.current;
+    const target = index >= 0 ? layout[index] : undefined;
+    if (element && target) {
+      tailLockedRef.current = false;
+      setTailLocked(false);
+      element.scrollTop = Math.max(0, target.offset - 8);
+      setScrollTop(element.scrollTop);
+      lastHandledJumpRef.current = jumpToSeq;
+      pendingJumpRef.current = false;
+      onJumpComplete?.();
+    } else {
+      pendingJumpRef.current = true;
+    }
+  }, [jumpToSeq, items, layout, onJumpComplete]);
+
+  useEffect(() => {
+    if (!confirmingCancel) return;
+    setCancelSeconds(CANCEL_CONFIRM_SECONDS);
+    const interval = window.setInterval(() => {
+      setCancelSeconds((seconds) => Math.max(0, seconds - 1));
+    }, 1_000);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
+      if (isEditableTarget(document.activeElement)) return;
+      if (event.key === "Escape") setConfirmingCancel(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [confirmingCancel]);
+
+  useEffect(() => {
+    if (confirmingCancel && cancelSeconds === 0) setConfirmingCancel(false);
+  }, [cancelSeconds, confirmingCancel]);
+
+  const visibleKeySignature = visibleItems.map((item) => item.measureKey).join("|");
+  const measureObserverRef = useRef<ResizeObserver | null>(null);
+  const observedMeasureNodesRef = useRef<Set<HTMLElement>>(new Set());
+  useEffect(() => {
+    return () => {
+      measureObserverRef.current?.disconnect();
+      measureObserverRef.current = null;
+      observedMeasureNodesRef.current.clear();
+    };
+  }, []);
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    const nodes = Array.from(
+      root.querySelectorAll<HTMLElement>("[data-measure-key]"),
+    );
+    if (nodes.length === 0) return;
+    let observer = measureObserverRef.current;
+    if (!observer) {
+      observer = new ResizeObserver((entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const node = entry.target as HTMLElement;
+          const key = node.dataset.measureKey;
+          if (!key) continue;
+          const height = node.offsetHeight;
+          const previous = heightsRef.current.get(key);
+          if (previous === undefined || Math.abs(previous - height) > 1) {
+            heightsRef.current.set(key, height);
+            changed = true;
+          }
+        }
+        if (changed) setMeasureVersion((version) => version + 1);
+      });
+      measureObserverRef.current = observer;
+    }
+    const observed = observedMeasureNodesRef.current;
+    const nextNodes = new Set(nodes);
+    for (const node of observed) {
+      if (!nextNodes.has(node)) {
+        observer.unobserve(node);
+        observed.delete(node);
+      }
+    }
+    for (const node of nextNodes) {
+      if (!observed.has(node)) {
+        observer.observe(node);
+        observed.add(node);
+      }
+    }
+  }, [visibleKeySignature]);
+
+  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const distance =
+      element.scrollHeight - element.scrollTop - element.clientHeight;
+    // Update the ref synchronously so a same-frame layout effect cannot
+    // override a user scroll-up before the rAF state flush.
+    tailLockedRef.current = distance <= TAIL_LOCK_THRESHOLD_PX;
+    if (scrollRaf.current !== null) return;
+    scrollRaf.current = requestAnimationFrame(() => {
+      scrollRaf.current = null;
+      setScrollTop(element.scrollTop);
+      if (tailLockedRef.current) {
+        setTailLocked(true);
+        setUnreadCount(0);
+      } else {
+        setTailLocked(false);
+      }
+    });
+  };
+
+  const resumeTail = () => {
+    tailLockedRef.current = true;
+    setTailLocked(true);
+    setUnreadCount(0);
+    const element = scrollRef.current;
+    if (element) {
+      element.scrollTop = element.scrollHeight;
+      setScrollTop(element.scrollTop);
+    }
+  };
+
+  const toggleSetValue = useCallback(
+    (
+      setter: (
+        updater: (current: ReadonlySet<string>) => ReadonlySet<string>,
+      ) => void,
+      key: string,
+    ) => {
+      setter((current) => {
+        const next = new Set(current);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const toggleTool = useCallback(
+    (key: string) => toggleSetValue(setExpandedTools, key),
+    [toggleSetValue],
+  );
+
+  const copyEventRaw = async (key: string, event: SessionEvent) => {
+    const ok = await copyText(formatJson(event.raw ?? event));
+    if (!ok) return;
+    setCopiedKey(key);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1_800);
+  };
+
+  const copySessionId = async () => {
+    if (!session) return;
+    const ok = await copyText(session.session_id);
+    if (!ok) return;
+    setCopiedKey(SESSION_COPY_KEY);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1_800);
+  };
+
+  const handleCancelSession = async () => {
+    if (!session || !onCancelSession) return;
+    if (!confirmingCancel) {
+      setConfirmingCancel(true);
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      await onCancelSession(session.session_id);
+      setConfirmingCancel(false);
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  const handleBannerApproval = async (decision: "allow_once" | "reject_once") => {
+    if (!pendingApproval || !onResolveApproval || approvalBusy || approvalLocked) return;
+    setApprovalBusy(decision);
+    try {
+      await onResolveApproval(pendingApproval.request_id, decision);
+    } finally {
+      setApprovalBusy(null);
+    }
+  };
+
+  const contextUsed = session ? sessionContextUsed(session) : 0;
+  const contextLimit = session?.context_limit ?? 0;
+  const contextPercent = contextLimit > 0 ? clamp((contextUsed / contextLimit) * 100, 0, 100) : 0;
+  const showContextTrack = contextLimit > 0 || contextUsed > 0;
+  const sessionStatus = session?.status;
+  const sessionStatusMeta = sessionStatus ? WORKER_STATUS_META[sessionStatus] : undefined;
+  const batchSessionsForDialog = batchSessions ?? (session ? [session] : []);
+  // Bug 7: short id as title, full id only in the copy button / title attribute.
+  const sessionTitle = session
+    ? session.label ?? formatShortSessionId(session.session_id)
+    : "";
+  const hasCustomLabel = Boolean(session?.label && session.label !== session.session_id);
+  const providerModel = session
+    ? session.provider && session.model
+      ? session.provider === session.model
+        ? session.model
+        : `${session.provider}/${session.model}`
+      : session.provider || session.model
+    : "";
+  const metaItems: Array<{ key: string; value: string; title?: string }> = [];
+  if (session) {
+    metaItems.push({ key: "cwd", value: session.cwd, title: session.cwd });
+    if (providerModel) metaItems.push({ key: "provider", value: providerModel, title: providerModel });
+    if (hasCustomLabel) {
+      metaItems.push({
+        key: "shortId",
+        value: formatShortSessionId(session.session_id),
+        title: session.session_id,
+      });
+    }
+  }
+  const sessionCopyLabel = copiedKey === SESSION_COPY_KEY ? t("action.copiedId") : t("action.copyId");
+  // P0-2: error banner only reads error_message / error_code / stderr_tail;
+  // last_summary is assistant output and never an error fallback.
+  const errorDiagnosis = useMemo(
+    () =>
+      buildErrorDiagnosis({
+        session,
+        latestErrorLifecycleEvent,
+        unknownMessage: t("errorBanner.unknown"),
+      }),
+    [session, latestErrorLifecycleEvent, t],
+  );
+  const showErrorBanner = errorDiagnosis.showBanner;
+  const resolvedErrorCode = errorDiagnosis.code;
+  const resolvedErrorMessage = errorDiagnosis.message ?? t("errorBanner.unknown");
+  const resolvedStderrTail = errorDiagnosis.stderrTail;
+  const stderrLineCount = errorDiagnosis.stderrLineCount;
+  const errorMessageText = errorMessageExpanded
+    ? { text: resolvedErrorMessage, truncated: false }
+    : truncateErrorMessage(resolvedErrorMessage);
+  const badges = useMemo(() => buildSessionBadges(session), [session]);
+  const previews = useMemo(() => selectSessionPreviews(session), [session]);
+  const buildErrorDiagnostic = () =>
+    buildErrorDiagnosticText(errorDiagnosis, {
+      codeUnknown: t("errorBanner.codeUnknown"),
+      stderrHeader: t("errorBanner.stderrHeader"),
+    });
+  const copyErrorDiagnostic = async () => {
+    const ok = await copyText(buildErrorDiagnostic());
+    if (errorCopyTimerRef.current !== null) window.clearTimeout(errorCopyTimerRef.current);
+    if (!ok) {
+      setErrorCopied(false);
+      setErrorCopyFailed(true);
+      errorCopyTimerRef.current = window.setTimeout(() => setErrorCopyFailed(false), 1_800);
+      return;
+    }
+    setErrorCopyFailed(false);
+    setErrorCopied(true);
+    errorCopyTimerRef.current = window.setTimeout(() => setErrorCopied(false), 1_800);
+  };
+
+  return (
+    <section
+      className={`dsn-stream${className ? ` ${className}` : ""}`}
+      aria-label={session ? t("stream.aria", { id: sessionWorkerId(session) }) : t("stream.ariaGeneric")}
+      data-density={density}
+    >
+      <style>{STREAM_CSS}</style>
 
       {session ? (
         <header className="dsn-stream__header">
@@ -1221,8 +1044,8 @@ export function SessionDetailStream({
                 aria-label={
                   contextLimit > 0
                     ? t("stream.contextWindowAria", {
-                        used: formatNumber(contextUsed, locale),
-                        limit: formatNumber(contextLimit, locale),
+                        used: formatIntNumber(contextUsed, locale),
+                        limit: formatIntNumber(contextLimit, locale),
                         percent: contextPercent.toFixed(1),
                       })
                     : t("stream.contextUnavailable")
@@ -1271,6 +1094,84 @@ export function SessionDetailStream({
         </header>
       ) : null}
 
+      {session &&
+      (badges.truncatedIncomplete ||
+        badges.autoContinueActive ||
+        badges.continuationRounds > 0) ? (
+        <div
+          className="dsn-stream__status-strip"
+          role="status"
+          aria-live="polite"
+        >
+          {badges.autoContinueActive ? (
+            <span
+              className="dsn-stream__badge dsn-stream__badge--continue"
+              role="note"
+              aria-label={t("session.autoContinuingAria", {
+                round: badges.continuationRounds,
+                max: badges.maxContinuationRounds,
+              })}
+            >
+              <SpinnerIcon size={11} className="dsn-stream__spinner" aria-hidden="true" />
+              {t("session.autoContinuing", {
+                round: badges.continuationRounds,
+                max: badges.maxContinuationRounds,
+              })}
+            </span>
+          ) : null}
+          {badges.truncatedIncomplete ? (
+            <span className="dsn-stream__badge dsn-stream__badge--truncated" role="note">
+              <InfoIcon size={11} aria-hidden="true" />
+              {t("session.truncated_incomplete")}
+            </span>
+          ) : null}
+          {badges.stopReasonKey ? (
+            <span className="dsn-stream__badge dsn-stream__badge--stop">
+              {t("session.stopReason")} · {t(badges.stopReasonKey)}
+            </span>
+          ) : null}
+          {badges.continuationExhausted ? (
+            <span className="dsn-stream__badge dsn-stream__badge--truncated">
+              {t("session.autoContinueExhausted", {
+                max: badges.maxContinuationRounds,
+              })}
+            </span>
+          ) : null}
+          {badges.truncatedIncomplete && badges.stopReasonKey ? (
+            <span className="dsn-stream__badge-hint">
+              {t("session.truncated_incompleteHint", {
+                reason: t(badges.stopReasonKey),
+              })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {session && (previews.thoughtPreview || previews.lastOutput) ? (
+        <div className="dsn-stream__previews">
+          {previews.thoughtPreview ? (
+            <div className="dsn-stream__preview dsn-stream__preview--thought">
+              <span className="dsn-stream__preview-label">
+                {t("session.thoughtPreview")}
+              </span>
+              <span className="dsn-stream__preview-text" title={previews.thoughtPreview}>
+                {previews.thoughtPreview}
+              </span>
+            </div>
+          ) : null}
+          {previews.lastOutput ? (
+            <div className="dsn-stream__preview dsn-stream__preview--output">
+              <span className="dsn-stream__preview-label">
+                {t("session.lastOutput")}
+              </span>
+              <span className="dsn-stream__preview-text" title={previews.lastOutput}>
+                {previews.lastOutput}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {showErrorBanner ? (
         <div
           className="dsn-error-banner"
@@ -1299,7 +1200,22 @@ export function SessionDetailStream({
               {errorCopyFailed ? t("errorBanner.copyFailed") : errorCopied ? t("errorBanner.copied") : t("errorBanner.copy")}
             </button>
           </div>
-          <pre className="dsn-error-banner-pre">{resolvedErrorMessage}</pre>
+          <pre className="dsn-error-banner-pre">{errorMessageText.text}</pre>
+          {errorMessageText.truncated || errorDiagnosis.messageTruncated ? (
+            <button
+              type="button"
+              className="dsn-error-banner-expand"
+              aria-expanded={errorMessageExpanded}
+              onClick={() => setErrorMessageExpanded((open) => !open)}
+            >
+              {errorMessageExpanded
+                ? <ChevronUpIcon size={11} aria-hidden="true" />
+                : <ChevronDownIcon size={11} aria-hidden="true" />}
+              {errorMessageExpanded
+                ? t("action.collapseDetails")
+                : t("action.expandDetails")}
+            </button>
+          ) : null}
           {resolvedStderrTail ? (
             <div className="dsn-error-banner-stderr-section">
               <button
@@ -1401,11 +1317,11 @@ export function SessionDetailStream({
         ) : null}
 
         <div className="dsn-stream__spacer" style={{ height: Math.max(totalHeight, viewportHeight) }}>
-          {visibleItems.map((item) => {
+          {visibleItems.map((item, itemIndex) => {
             const event = item.event;
             const key = item.key;
             const rawIsOpen = rawOpen.has(key);
-            const rawId = `dsn-raw-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+            const rawId = `dsn-raw-${itemIndex}-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
             const eventLabel = t(SESSION_EVENT_KIND_KEYS[event.kind]);
             const isThought = event.kind === "agent_thought_chunk";
             const isTool = event.kind === "tool_call" || event.kind === "tool_call_update";
@@ -1433,7 +1349,10 @@ export function SessionDetailStream({
                     {eventLabel}
                   </span>
                   <span className="dsn-stream__event-seq">
-                    {t("stream.eventSeq", { seq: formatNumber(event.seq_id, locale), time: formatClock(event.ts_ms, locale) })}
+                    {t("stream.eventSeq", {
+                      seq: formatIntNumber(event.seq_id, locale),
+                      time: formatClock(event.ts_ms, locale),
+                    })}
                   </span>
                   <span className="dsn-stream__event-spacer" />
                   <button
@@ -1465,8 +1384,8 @@ export function SessionDetailStream({
                       <span>{t("stream.thinking")}</span>
                       <span className="dsn-stream__thought-summary">
                         {isThoughtOpen
-                          ? `${t("stream.chars", { count: formatNumber(eventText(event).length, locale) })} · ${formatDuration(event.duration_ms, locale)}`
-                          : `${t("stream.chars", { count: formatNumber(event.char_count ?? eventText(event).length, locale) })} · ${formatDuration(event.duration_ms, locale)} · ${(event.summary ?? eventText(event)).slice(0, 96)}${eventText(event).length > 96 ? "..." : ""}`}
+                          ? `${t("stream.chars", { count: formatIntNumber(eventText(event).length, locale) })} · ${formatDuration(event.duration_ms, locale)}`
+                          : `${t("stream.chars", { count: formatIntNumber(event.char_count ?? eventText(event).length, locale) })} · ${formatDuration(event.duration_ms, locale)} · ${(event.summary ?? eventText(event)).slice(0, 96)}${eventText(event).length > 96 ? "..." : ""}`}
                       </span>
                     </button>
                     {isThoughtOpen ? <div className="dsn-stream__thought-body">{eventText(event)}</div> : null}
@@ -1479,9 +1398,10 @@ export function SessionDetailStream({
 
                 {event.kind === "tool_call" || event.kind === "tool_call_update" ? (
                   <ToolEventBody
+                    itemKey={key}
                     event={event}
                     expanded={isToolOpen}
-                    onToggle={() => toggleSetValue(setExpandedTools, key)}
+                    onToggle={toggleTool}
                   />
                 ) : null}
 
@@ -1502,7 +1422,10 @@ export function SessionDetailStream({
                               : null,
                           (eventUsage.output_tokens ?? 0) > 0
                             ? t("stream.outputTokens", {
-                                count: formatNumber(eventUsage.output_tokens, locale),
+                                count: formatIntNumber(
+                                  eventUsage.output_tokens ?? 0,
+                                  locale,
+                                ),
                               })
                             : null,
                         ]

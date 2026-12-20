@@ -1,10 +1,12 @@
-import { useEffect, useId, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useId, useState, type CSSProperties } from "react";
 import {
   AwaitingApprovalIcon,
+  CloseIcon,
   ConnectionStatusIcon,
   FocusIcon,
   HistoryIcon,
   LiveIcon,
+  LockIcon,
   LogoIcon,
   MinusIcon,
   PlusIcon,
@@ -15,6 +17,7 @@ import {
 import {
   clampConcurrency,
   type AppMode,
+  type AuthState,
   type ConnectionInfo,
   type ConnectionPhase,
   type ConnectionStatus,
@@ -43,6 +46,12 @@ export interface TopBarProps {
   connectionInfo?: ConnectionInfo;
   onReconnect?: () => void;
   gatewayLabel?: string;
+  /** Frozen P0-7 auth contract: unauthorized + sessionStorage token presence. */
+  auth?: AuthState;
+  /** Opens the TokenAuthModal (also used when a token is already stored). */
+  onOpenTokenAuth?: () => void;
+  /** Clears the sessionStorage token without opening the modal. */
+  onClearToken?: () => void;
   className?: string;
 }
 
@@ -86,7 +95,7 @@ function formatSeq(value: number | undefined, locale: "en" | "zh-CN"): string {
     : "#—";
 }
 
-export function TopBar({
+function TopBarComponent({
   mode,
   onModeChange,
   pendingApprovalCount,
@@ -102,6 +111,9 @@ export function TopBar({
   connectionInfo,
   onReconnect,
   gatewayLabel,
+  auth,
+  onOpenTokenAuth,
+  onClearToken,
   className,
 }: TopBarProps) {
   const { t, locale, setLocale } = useI18n();
@@ -132,7 +144,7 @@ export function TopBar({
     running: runningCount,
   });
 
-  const applyConcurrency = async (nextValue: number) => {
+  const applyConcurrency = useCallback(async (nextValue: number) => {
     const next = clampConcurrency(nextValue);
     setDraftConcurrency(String(next));
     if (next === maxConcurrency) return;
@@ -144,16 +156,30 @@ export function TopBar({
     } finally {
       setSavingConcurrency(false);
     }
-  };
+  }, [maxConcurrency, onMaxConcurrencyChange]);
 
-  const commitDraft = () => {
+  const commitDraft = useCallback(() => {
     const parsed = Number(draftConcurrency);
     const next = clampConcurrency(parsed);
     setDraftConcurrency(String(next));
     if (next !== maxConcurrency) {
       void applyConcurrency(next);
     }
-  };
+  }, [applyConcurrency, draftConcurrency, maxConcurrency]);
+
+  const tokenState = !auth
+    ? "hidden"
+    : auth.unauthorized
+      ? "unauthorized"
+      : auth.tokenPresent
+        ? "stored"
+        : "none";
+  const tokenAria = auth?.unauthorized ? t("auth.unauthorizedTitle") : t("auth.title");
+  const tokenTitle = auth?.unauthorized
+    ? t("banner.authRequiredBody")
+    : auth?.tokenPresent
+      ? t("auth.tokenStored")
+      : t("auth.title");
 
   const catchUpPercent = (() => {
     const from = info.catch_up_from_seq;
@@ -225,6 +251,8 @@ export function TopBar({
           font-family: var(--font-sans);
           font-size: var(--text-sm, 0.8125rem);
           white-space: nowrap;
+          flex-wrap: nowrap;
+          min-width: 0;
           overflow: hidden;
         }
         .dsn-topbar * { box-sizing: border-box; }
@@ -377,9 +405,50 @@ export function TopBar({
           color: var(--signal-cyan-text, #7DD3FC);
         }
         .dsn-topbar__focus { display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; flex: 0 0 auto; }
-        .dsn-topbar__locale { gap: 0; padding: 1px; flex: 0 0 auto; }
+        .dsn-topbar__token-group { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 2px; min-width: 0; }
+        .dsn-topbar button.dsn-topbar__token {
+          display: inline-flex;
+          flex: 0 0 auto;
+          align-items: center;
+          gap: 5px;
+          min-height: 26px;
+          padding: 0 7px;
+          border: 1px solid var(--border-subtle, #1F2A37);
+          color: var(--text-secondary, #9FB0C4);
+          white-space: nowrap;
+        }
+        .dsn-topbar__token[data-state="stored"] {
+          border-color: var(--signal-jade, #34D399);
+          background: var(--signal-jade-tint, #06281D);
+          color: var(--signal-jade, #34D399);
+        }
+        .dsn-topbar__token[data-state="unauthorized"] {
+          border-color: var(--signal-amber, #FBBF24);
+          background: var(--signal-amber-tint, #33240B);
+          color: var(--signal-amber, #FBBF24);
+        }
+        .dsn-topbar__token-text { font-size: 11px; font-weight: 600; letter-spacing: 0.01em; }
+        .dsn-topbar button.dsn-topbar__token-clear {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 26px;
+          min-width: 26px;
+          height: 26px;
+          min-height: 26px;
+          padding: 0;
+          border: 1px solid var(--border-subtle, #1F2A37);
+          color: var(--text-muted, #8A9DB2);
+        }
+        .dsn-topbar__token-clear:hover {
+          border-color: var(--signal-red, #F87171);
+          background: var(--signal-red-tint, #3B1219);
+          color: var(--signal-red-text, #FCA5A5);
+        }
+        .dsn-topbar__locale { flex: 0 0 58px; width: 58px; gap: 0; padding: 1px; }
         .dsn-topbar button.dsn-topbar__locale-button {
           display: inline-flex;
+          flex: 0 0 27px;
           align-items: center;
           justify-content: center;
           width: 27px;
@@ -446,12 +515,20 @@ export function TopBar({
           0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
           50% { box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.16); }
         }
+        /* 1280px must render the full command rail without squeezing the frozen
+           58px EN | 中 switcher: shed brand copy, token copy and surplus seq
+           detail before the locale control is ever allowed to shrink. */
+        @media (max-width: 1480px) {
+          .dsn-topbar__brand-text,
+          .dsn-topbar__token-text { display: none; }
+          .dsn-topbar__connection-detail { max-width: 150px; }
+        }
         @media (max-width: 1380px) {
           .dsn-topbar__label { display: none; }
         }
         @media (max-width: 1279px) {
           .dsn-topbar__brand-text { display: none; }
-          .dsn-topbar__connection-detail { max-width: 180px; }
+          .dsn-topbar__connection-detail { max-width: 140px; }
         }
         @media (max-width: 1023px) {
           .dsn-topbar { gap: var(--space-2, 8px); }
@@ -601,6 +678,36 @@ export function TopBar({
         <kbd className="dsn-kbd" aria-hidden="true">F</kbd>
       </button>
 
+      {auth ? (
+        <div className="dsn-topbar__token-group" role="group" aria-label={t("auth.title")}>
+          <button
+            type="button"
+            className="dsn-topbar__token"
+            data-state={tokenState}
+            aria-label={tokenAria}
+            title={tokenTitle}
+            onClick={onOpenTokenAuth}
+            disabled={!onOpenTokenAuth}
+          >
+            <LockIcon size={14} aria-hidden="true" />
+            <span className="dsn-topbar__token-text">
+              {auth.tokenPresent ? t("auth.tokenLabel") : t("auth.requiredBanner")}
+            </span>
+          </button>
+          {auth.tokenPresent && onClearToken ? (
+            <button
+              type="button"
+              className="dsn-topbar__token-clear"
+              aria-label={t("auth.clear")}
+              title={t("auth.clear")}
+              onClick={onClearToken}
+            >
+              <CloseIcon size={12} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       <div
         className="dsn-topbar__group dsn-topbar__locale"
         role="group"
@@ -664,3 +771,6 @@ export function TopBar({
     </header>
   );
 }
+
+/** Memoised command rail: transport ticks do not re-render stable controls. */
+export const TopBar = memo(TopBarComponent);

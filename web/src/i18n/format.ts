@@ -34,12 +34,32 @@ export function formatShortBatchId(id: string): string {
   return compactIdentifier(id, ["dsh_batch_", "batch_"]);
 }
 
+const decimalFormatters = new Map<string, Intl.NumberFormat>();
+const integerFormatters = new Map<string, Intl.NumberFormat>();
+const clockFormatters = new Map<Locale, Intl.DateTimeFormat>();
+const relativeFormatters = new Map<Locale, Intl.RelativeTimeFormat>();
+
 function decimalFormat(locale: Locale, fractionDigits: number): Intl.NumberFormat {
-  return new Intl.NumberFormat(locale, {
-    minimumFractionDigits: fractionDigits,
-    maximumFractionDigits: fractionDigits,
-    useGrouping: false,
-  });
+  const key = locale + ":" + String(fractionDigits);
+  let formatter = decimalFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits,
+      useGrouping: false,
+    });
+    decimalFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function integerFormat(locale: Locale): Intl.NumberFormat {
+  let formatter = integerFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+    integerFormatters.set(locale, formatter);
+  }
+  return formatter;
 }
 
 /**
@@ -51,12 +71,12 @@ export function formatDuration(
   locale: Locale = "en",
 ): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
-  if (ms < 1_000) return new Intl.NumberFormat(locale).format(Math.round(ms)) + " ms";
+  if (ms < 1_000) return integerFormat(locale).format(Math.round(ms)) + " ms";
   if (ms < 60_000) return decimalFormat(locale, 1).format(ms / 1_000) + "s";
   const totalSeconds = Math.floor(ms / 1_000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  return `${new Intl.NumberFormat(locale).format(minutes)}m ${String(seconds).padStart(2, "0")}s`;
+  return `${integerFormat(locale).format(minutes)}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 /**
@@ -83,9 +103,7 @@ export function normalizeToolStatus(
 /** Locale-grouped integer for stable telemetry readouts. */
 export function formatNumber(value: number, locale: Locale): string {
   if (!Number.isFinite(value)) return "0";
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(
-    Math.round(value),
-  );
+  return integerFormat(locale).format(Math.round(value));
 }
 
 /** Compact token counts for dense tree/detail rows: `999`, `1.2k`, `1.25m`. */
@@ -120,9 +138,12 @@ export function formatRelativeTime(ms: number, locale: Locale): string {
     return locale === "zh-CN" ? "刚刚" : "just now";
   }
   const { value, unit } = relativeUnit(Math.max(0, ms));
-  const formatted = new Intl.RelativeTimeFormat(locale, {
-    numeric: "auto",
-  }).format(value, unit);
+  let formatter = relativeFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+    relativeFormatters.set(locale, formatter);
+  }
+  const formatted = formatter.format(value, unit);
   if (locale !== "zh-CN") return formatted;
   return formatted.replace(/^(\d+)([^\d\s])/, "$1 $2");
 }
@@ -131,10 +152,15 @@ export function formatRelativeTime(ms: number, locale: Locale): string {
 export function formatClock(timestampMs: number, locale: Locale = "en"): string {
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(locale, {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(date);
+  let formatter = clockFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    clockFormatters.set(locale, formatter);
+  }
+  return formatter.format(date);
 }

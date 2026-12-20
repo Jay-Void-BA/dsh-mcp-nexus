@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRef, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -69,8 +69,7 @@ pub fn build_router(state: AppState) -> Router {
             crate::security::require_mcp_token,
         ));
 
-    Router::new()
-        .merge(mcp_routes)
+    let api_routes: Router<AppState> = Router::new()
         .route("/api/ws", get(ws_handler))
         .route("/ws/events", get(ws_handler))
         .route("/api/snapshot", get(snapshot_handler))
@@ -95,8 +94,17 @@ pub fn build_router(state: AppState) -> Router {
             patch(update_approval_policy_handler),
         )
         .route("/api/health", get(health_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.pool.clone(),
+            crate::security::require_api_or_ws_token,
+        ));
+
+    Router::new()
+        .merge(mcp_routes)
+        .merge(api_routes)
         .fallback(static_assets_handler)
         .with_state(state)
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(axum::middleware::from_fn(
             crate::security::loopback_security_middleware,
         ))
@@ -146,10 +154,7 @@ async fn sessions_handler(
             "sync" => Some(SessionMode::Sync),
             "batch" => Some(SessionMode::Batch),
             _ => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid session mode: {value}"),
-                );
+                return error_response(StatusCode::BAD_REQUEST, "invalid session mode");
             }
         },
         None => None,
@@ -193,7 +198,7 @@ fn parse_status_filter(raw: Option<&str>) -> Result<Vec<WorkerStatus>, String> {
             continue;
         }
         let Some(status) = parse_worker_status(token) else {
-            return Err(format!("invalid worker status: {token}"));
+            return Err("invalid worker status".to_string());
         };
         if !statuses.contains(&status) {
             statuses.push(status);
@@ -221,6 +226,9 @@ async fn session_events_handler(
     Path(session_id): Path<String>,
     Query(params): Query<EventsQuery>,
 ) -> Response {
+    if crate::security::validate_session_id(&session_id).is_err() {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid session_id");
+    }
     let limit = params.limit.unwrap_or(200).min(1_000);
     let fetch_limit = limit.saturating_add(1);
     match pool.storage().query_session_events(
@@ -253,16 +261,16 @@ async fn cancel_session_handler(
     Path(session_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    if crate::security::validate_session_id(&session_id).is_err() {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid session_id");
+    }
     let request = if body.is_empty() {
         CancelRequest::default()
     } else {
         match serde_json::from_slice::<CancelRequest>(body.as_ref()) {
             Ok(request) => request,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid cancel request: {err}"),
-                );
+            Err(_) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid cancel request");
             }
         }
     };
@@ -275,16 +283,24 @@ async fn batch_cancel_handler(State(pool): State<WorkerPool>, body: Bytes) -> Re
     } else {
         match serde_json::from_slice::<BatchCancelRequest>(body.as_ref()) {
             Ok(request) => request,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid batch cancel request: {err}"),
-                );
+            Err(_) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid batch cancel request");
             }
         }
     };
     let batch_id = request.batch_id;
     let session_ids = request.session_ids.unwrap_or_default();
+    if batch_id
+        .as_deref()
+        .is_some_and(|id| crate::security::validate_batch_id(id).is_err())
+    {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid batch_id");
+    }
+    for session_id in &session_ids {
+        if crate::security::validate_session_id(session_id).is_err() {
+            return error_response(StatusCode::BAD_REQUEST, "Invalid session_id");
+        }
+    }
     Json(pool.cancel_batch(batch_id.as_deref(), &session_ids)).into_response()
 }
 
@@ -292,6 +308,9 @@ async fn batch_cancel_by_id_handler(
     State(pool): State<WorkerPool>,
     Path(batch_id): Path<String>,
 ) -> Response {
+    if crate::security::validate_batch_id(&batch_id).is_err() {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid batch_id");
+    }
     let session_ids: Vec<String> = Vec::new();
     Json(pool.cancel_batch(Some(batch_id.as_str()), &session_ids)).into_response()
 }
@@ -301,6 +320,9 @@ async fn resolve_approval_handler(
     Path(request_id): Path<String>,
     Json(request): Json<ResolveApprovalRequest>,
 ) -> Response {
+    if crate::security::validate_request_id(&request_id).is_err() {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid request_id");
+    }
     let Some(decision) = ApprovalDecision::parse_wire(&request.decision) else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -360,7 +382,8 @@ async fn update_approval_policy_handler(
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
-    let message = message.into();
+    let message: String = message.into();
+    let message = crate::security::redact_sensitive_text(&message);
     (status, Json(json!({ "error": message }))).into_response()
 }
 
@@ -403,13 +426,14 @@ async fn ws_handler(
 }
 
 async fn handle_ws(socket: WebSocket, pool: WorkerPool, last_event_id: Option<u64>) {
+    let boot_id = pool.boot_id().to_string();
     let events = pool.events();
     let mut receiver = events.subscribe();
     let (mut sender, mut socket_rx) = socket.split();
     let mut sent_max_seq = last_event_id.unwrap_or(0);
 
     if let Some(last_seq) = last_event_id {
-        if !send_replay(&mut sender, &events, last_seq, &mut sent_max_seq).await {
+        if !send_replay(&mut sender, &events, &boot_id, last_seq, &mut sent_max_seq).await {
             return;
         }
     }
@@ -452,13 +476,16 @@ async fn handle_ws(socket: WebSocket, pool: WorkerPool, last_event_id: Option<u6
                         let requested_seq = sent_max_seq;
                         let latest_seq = events.latest_seq();
                         sent_max_seq = sent_max_seq.max(latest_seq);
-                        let control = sync_control_envelope(json!({
-                            "phase": "gap_exceeded",
-                            "requested_seq": requested_seq,
-                            "oldest_available_seq": latest_seq.saturating_add(1),
-                            "latest_seq": latest_seq,
-                            "dropped_count": skipped,
-                        }));
+                        let control = sync_control_envelope(
+                            json!({
+                                "phase": "gap_exceeded",
+                                "requested_seq": requested_seq,
+                                "oldest_available_seq": latest_seq.saturating_add(1),
+                                "latest_seq": latest_seq,
+                                "dropped_count": skipped,
+                            }),
+                            boot_id.as_str(),
+                        );
                         if !send_envelope(&mut sender, &control).await {
                             break;
                         }
@@ -473,6 +500,7 @@ async fn handle_ws(socket: WebSocket, pool: WorkerPool, last_event_id: Option<u6
 async fn send_replay(
     sender: &mut SplitSink<WebSocket, Message>,
     events: &EventBus,
+    boot_id: &str,
     last_event_id: u64,
     sent_max_seq: &mut u64,
 ) -> bool {
@@ -480,6 +508,7 @@ async fn send_replay(
         ReplayResult::UpToDate { latest_seq } => {
             if !send_sync_control(
                 sender,
+                boot_id,
                 json!({
                     "phase": "replay_start",
                     "from_seq": last_event_id.saturating_add(1),
@@ -492,6 +521,7 @@ async fn send_replay(
             }
             if !send_sync_control(
                 sender,
+                boot_id,
                 json!({
                     "phase": "replay_end",
                     "from_seq": last_event_id.saturating_add(1),
@@ -512,6 +542,7 @@ async fn send_replay(
         } => {
             if !send_sync_control(
                 sender,
+                boot_id,
                 json!({
                     "phase": "replay_start",
                     "from_seq": from_seq,
@@ -533,6 +564,7 @@ async fn send_replay(
             }
             if !send_sync_control(
                 sender,
+                boot_id,
                 json!({
                     "phase": "replay_end",
                     "from_seq": from_seq,
@@ -555,6 +587,7 @@ async fn send_replay(
             *sent_max_seq = (*sent_max_seq).max(latest_seq);
             send_sync_control(
                 sender,
+                boot_id,
                 json!({
                     "phase": "gap_exceeded",
                     "requested_seq": requested_seq,
@@ -568,12 +601,23 @@ async fn send_replay(
     }
 }
 
-async fn send_sync_control(sender: &mut SplitSink<WebSocket, Message>, payload: Value) -> bool {
-    let envelope = sync_control_envelope(payload);
+async fn send_sync_control(
+    sender: &mut SplitSink<WebSocket, Message>,
+    boot_id: &str,
+    payload: Value,
+) -> bool {
+    let envelope = sync_control_envelope(payload, boot_id);
     send_envelope(sender, &envelope).await
 }
 
-fn sync_control_envelope(payload: Value) -> WsEnvelope {
+fn sync_control_envelope(payload: Value, boot_id: &str) -> WsEnvelope {
+    let payload = match payload {
+        Value::Object(mut map) => {
+            map.insert("boot_id".to_string(), Value::String(boot_id.to_string()));
+            Value::Object(map)
+        }
+        other => json!({ "payload": other, "boot_id": boot_id }),
+    };
     WsEnvelope {
         seq_id: 0,
         ts_ms: chrono::Utc::now().timestamp_millis(),

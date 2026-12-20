@@ -389,7 +389,7 @@ fn has_id(request: &Value) -> bool {
 }
 
 fn error_message(err: &PoolError) -> String {
-    match err {
+    let raw = match err {
         PoolError::InvalidRequest(message)
         | PoolError::NotFound(message)
         | PoolError::InvalidConcurrency(message)
@@ -401,7 +401,56 @@ fn error_message(err: &PoolError) -> String {
         }
         PoolError::Storage(err) => format!("storage error: {err}"),
         PoolError::Acp(err) => format!("acp error: {err}"),
+    };
+    crate::security::redact_sensitive_text(&raw)
+}
+
+fn validate_session_arg(session_id: &str) -> Result<String, String> {
+    crate::security::validate_session_id(session_id)
+        .map(str::to_string)
+        .map_err(|_| "invalid session_id".to_string())
+}
+
+fn validate_batch_arg(batch_id: &str) -> Result<String, String> {
+    crate::security::validate_batch_id(batch_id)
+        .map(str::to_string)
+        .map_err(|_| "invalid batch_id".to_string())
+}
+
+fn validate_tool_arguments(name: &str, params: &Value) -> Result<(), String> {
+    match name {
+        TOOL_DSH_RUN | TOOL_DSH_HISTORY | TOOL_DSH_CANCEL => {
+            if let Some(session_id) = params.get("session_id").and_then(Value::as_str) {
+                validate_session_arg(session_id)?;
+            }
+        }
+        TOOL_DSH_POLL | TOOL_DSH_WAIT_ANY => {
+            if let Some(batch_id) = params.get("batch_id").and_then(Value::as_str) {
+                validate_batch_arg(batch_id)?;
+            }
+            if let Some(items) = params.get("session_ids").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(session_id) = item.as_str() {
+                        validate_session_arg(session_id)?;
+                    }
+                }
+            }
+        }
+        TOOL_DSH_SPAWN_BATCH => {
+            if let Some(batch_id) = params.get("batch_id").and_then(Value::as_str) {
+                validate_batch_arg(batch_id)?;
+            }
+            if let Some(items) = params.get("tasks").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(session_id) = item.get("session_id").and_then(Value::as_str) {
+                        validate_session_arg(session_id)?;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 fn required_string(params: &Value, key: &str) -> Result<String, String> {
@@ -514,29 +563,81 @@ fn run_result_value(result: &RunTaskResult) -> Value {
     })
 }
 
-async fn tool_run(pool: &WorkerPool, params: &Value, forced_session_id: Option<&str>) -> Value {
+async fn tool_run(
+    pool: &WorkerPool,
+    params: &Value,
+    forced_session_id: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Value {
     let prompt = match required_string(params, "prompt") {
         Ok(value) => value,
         Err(err) => return tool_error(TOOL_DSH_RUN, &err),
     };
+    let requested_session_id = match forced_session_id {
+        Some(value) => Some(match validate_session_arg(value) {
+            Ok(id) => id,
+            Err(err) => return tool_error(TOOL_DSH_RUN, &err),
+        }),
+        None => match optional_string(params, "session_id") {
+            Some(value) => Some(match validate_session_arg(&value) {
+                Ok(id) => id,
+                Err(err) => return tool_error(TOOL_DSH_RUN, &err),
+            }),
+            None => None,
+        },
+    };
     let request = RunTaskRequest {
         prompt,
-        session_id: forced_session_id
-            .map(str::to_string)
-            .or_else(|| optional_string(params, "session_id")),
+        session_id: requested_session_id,
         cwd: optional_string(params, "cwd"),
         provider: optional_string(params, "provider"),
         model: optional_string(params, "model"),
         timeout_ms: optional_u64(params, "timeout_ms"),
         worktree: optional_bool(params, "worktree").unwrap_or(false),
     };
-    let (guard, cancel_rx) = CancelOnDropGuard::new();
     let result = pool.run_sync(request, cancel_rx).await;
-    drop(guard);
     match result {
         Ok(value) => {
-            let text = serde_json::to_string(&run_result_value(&value))
-                .unwrap_or_else(|_| "{}".to_string());
+            let mut payload = run_result_value(&value);
+            if let Ok(Some(summary)) = pool.storage().get_session(&value.session_id) {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("last_summary".to_string(), json!(summary.last_summary));
+                    if summary.stop_reason.is_some() || !object.contains_key("stop_reason") {
+                        object.insert("stop_reason".to_string(), json!(summary.stop_reason));
+                    }
+                    object.insert(
+                        "truncated_incomplete".to_string(),
+                        json!(summary.truncated_incomplete),
+                    );
+                    object.insert(
+                        "continuation_rounds".to_string(),
+                        json!(summary.continuation_rounds),
+                    );
+                    object.insert(
+                        "auto_continue_rounds".to_string(),
+                        json!(summary.auto_continue_rounds),
+                    );
+                    object.insert(
+                        "auto_continue_active".to_string(),
+                        json!(summary.auto_continue_active),
+                    );
+                    object.insert("thought_chars".to_string(), json!(summary.thought_chars));
+                    object.insert("message_chars".to_string(), json!(summary.message_chars));
+                    object.insert("auth_enabled".to_string(), json!(summary.auth_enabled));
+                    object.insert(
+                        "last_thought_preview".to_string(),
+                        json!(summary.last_thought_preview),
+                    );
+                }
+            }
+            if let Some(object) = payload.as_object_mut() {
+                for key in ["error", "error_message", "stderr_tail"] {
+                    if let Some(Value::String(text)) = object.get_mut(key) {
+                        *text = crate::security::redact_sensitive_text(text);
+                    }
+                }
+            }
+            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
             if value.status == WorkerStatus::Error {
                 tool_error(TOOL_DSH_RUN, &text)
             } else {
@@ -547,60 +648,174 @@ async fn tool_run(pool: &WorkerPool, params: &Value, forced_session_id: Option<&
     }
 }
 
+fn truncate_history_text(text: &str, limit: usize) -> String {
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(total - limit).collect();
+    format!("[truncated: showing last {limit} of {total} chars]\n{tail}")
+}
+
+fn truncate_json_text_field(value: &mut Value, limit: usize) {
+    match value {
+        Value::String(text) => {
+            *text = truncate_history_text(text, limit);
+        }
+        Value::Object(map) => {
+            if let Some(Value::String(text)) = map.get_mut("text") {
+                *text = truncate_history_text(text, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn chunk_text(payload: &Map<String, Value>) -> Option<&str> {
+    if let Some(delta) = payload
+        .get("delta")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return Some(delta);
+    }
+    if let Some(content) = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return Some(content);
+    }
+    if let Some(content_text) = payload
+        .get("content")
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("text"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return Some(content_text);
+    }
+    payload
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
 fn tool_history(pool: &WorkerPool, params: &Value, forced_session_id: Option<&str>) -> Value {
-    let session_id = match forced_session_id {
+    let raw_session_id = match forced_session_id {
         Some(value) => value.to_string(),
         None => match required_string(params, "session_id") {
             Ok(value) => value,
             Err(err) => return tool_error(TOOL_DSH_HISTORY, &err),
         },
     };
-    let limit = optional_usize(params, "limit").unwrap_or(200);
+    let session_id = match validate_session_arg(&raw_session_id) {
+        Ok(id) => id,
+        Err(err) => return tool_error(TOOL_DSH_HISTORY, &err),
+    };
+    let limit = optional_usize(params, "limit")
+        .unwrap_or(500)
+        .clamp(1, 2000);
     let max_text_chars = optional_usize(params, "max_text_chars");
     match pool
         .storage()
         .query_session_events(&session_id, None, None, limit)
     {
-        Ok(events) => {
+        Ok(mut events) => {
+            events.sort_by_key(|event| event.seq_id);
+            let mut assistant_text = String::new();
             let trimmed: Vec<Value> = events
                 .iter()
                 .map(|event| {
                     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
-                    if let Some(limit) = max_text_chars {
-                        if let Some(payload) =
-                            value.get_mut("payload").and_then(Value::as_object_mut)
-                        {
-                            let text = payload
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if text.chars().count() > limit {
-                                let truncated: String = text.chars().take(limit).collect();
-                                payload.insert("text".to_string(), Value::String(truncated));
+                    if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
+                        let kind = payload
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if kind == "agent_message_chunk" {
+                            if let Some(text) = chunk_text(payload) {
+                                assistant_text.push_str(text);
+                            }
+                        }
+                        if let Some(limit) = max_text_chars {
+                            for key in ["delta", "content", "text"] {
+                                if let Some(field) = payload.get_mut(key) {
+                                    truncate_json_text_field(field, limit);
+                                }
                             }
                         }
                     }
                     value
                 })
                 .collect();
+            let summary = pool.storage().get_session(&session_id).ok().flatten();
+            let mut summary_text: Option<String> = None;
+            let mut stop_reason: Option<String> = None;
+            let mut truncated_incomplete = false;
+            let mut continuation_rounds: u32 = 0;
+            let mut auto_continue_rounds: u32 = 0;
+            let mut auto_continue_active = false;
+            let mut thought_chars: u64 = 0;
+            let mut message_chars: u64 = 0;
+            let mut auth_enabled = false;
+            if let Some(summary) = &summary {
+                summary_text = Some(summary.last_summary.clone());
+                stop_reason = summary.stop_reason.clone();
+                truncated_incomplete = summary.truncated_incomplete;
+                continuation_rounds = summary.continuation_rounds;
+                auto_continue_rounds = summary.auto_continue_rounds;
+                auto_continue_active = summary.auto_continue_active;
+                thought_chars = summary.thought_chars;
+                message_chars = summary.message_chars;
+                auth_enabled = summary.auth_enabled;
+            }
+            if assistant_text.is_empty() && message_chars > 0 {
+                if let Some(fallback) = summary_text.as_ref().filter(|text| !text.is_empty()) {
+                    assistant_text = fallback.clone();
+                }
+            }
+            if let Some(limit) = max_text_chars {
+                assistant_text = truncate_history_text(&assistant_text, limit);
+            }
+            let event_count = trimmed.len();
             let text = serde_json::to_string(&json!({
                 "session_id": session_id,
+                "assistant_text": assistant_text,
+                "summary": summary_text,
+                "stop_reason": stop_reason,
+                "truncated_incomplete": truncated_incomplete,
+                "continuation_rounds": continuation_rounds,
+                "auto_continue_rounds": auto_continue_rounds,
+                "auto_continue_active": auto_continue_active,
+                "thought_chars": thought_chars,
+                "message_chars": message_chars,
+                "auth_enabled": auth_enabled,
                 "events": trimmed,
+                "event_count": event_count,
             }))
             .unwrap_or_else(|_| "{}".to_string());
             tool_text(text)
         }
-        Err(err) => tool_error(TOOL_DSH_HISTORY, &format!("storage error: {err}")),
+        Err(err) => tool_error(
+            TOOL_DSH_HISTORY,
+            &crate::security::redact_sensitive_text(&format!("storage error: {err}")),
+        ),
     }
 }
 
 fn tool_cancel(pool: &WorkerPool, params: &Value, forced_session_id: Option<&str>) -> Value {
-    let session_id = match forced_session_id {
+    let raw_session_id = match forced_session_id {
         Some(value) => value.to_string(),
         None => match required_string(params, "session_id") {
             Ok(value) => value,
             Err(err) => return tool_error(TOOL_DSH_CANCEL, &err),
         },
+    };
+    let session_id = match validate_session_arg(&raw_session_id) {
+        Ok(id) => id,
+        Err(err) => return tool_error(TOOL_DSH_CANCEL, &err),
     };
     let response = pool.cancel_session(&session_id, optional_string(params, "reason").as_deref());
     let text = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
@@ -608,16 +823,25 @@ fn tool_cancel(pool: &WorkerPool, params: &Value, forced_session_id: Option<&str
 }
 
 fn tool_info(pool: &WorkerPool, session_id: &str) -> Value {
-    let Some(summary) = pool.session_snapshot(session_id) else {
-        return tool_error(TOOL_DSH_INFO, &format!("session not found: {session_id}"));
+    let session_id = match validate_session_arg(session_id) {
+        Ok(id) => id,
+        Err(err) => return tool_error(TOOL_DSH_INFO, &err),
     };
-    let exported = pool.exports().get(session_id);
+    let Some(summary) = pool.session_snapshot(&session_id) else {
+        return tool_error(
+            TOOL_DSH_INFO,
+            &crate::security::redact_sensitive_text(&format!(
+                "session not found: {session_id}"
+            )),
+        );
+    };
+    let exported = pool.exports().get(&session_id);
     let (exported_at_ms, endpoint) = match &exported {
         Some(record) => (Some(record.exported_at_ms), Some(record.endpoint.clone())),
         None => (None, None),
     };
     let output = pool
-        .session_result(session_id)
+        .session_result(&session_id)
         .map(|result| truncate_output(&result.output));
     let text = serde_json::to_string(&json!({
         "session_id": summary.session_id,
@@ -632,13 +856,22 @@ fn tool_info(pool: &WorkerPool, session_id: &str) -> Value {
         "updated_at_ms": summary.updated_at_ms,
         "ended_at_ms": summary.ended_at_ms,
         "tool_call_count": summary.tool_call_count,
-        "turns": pool.session_turn_count(session_id),
+        "turns": pool.session_turn_count(&session_id),
         "duration_ms": summary.duration_ms,
         "exit_reason": summary.exit_reason,
         "error_code": summary.error_code,
         "error_message": summary.error_message,
         "stderr_tail": summary.stderr_tail,
         "last_summary": summary.last_summary,
+        "last_thought_preview": summary.last_thought_preview,
+        "stop_reason": summary.stop_reason,
+        "truncated_incomplete": summary.truncated_incomplete,
+        "continuation_rounds": summary.continuation_rounds,
+        "auto_continue_rounds": summary.auto_continue_rounds,
+        "auto_continue_active": summary.auto_continue_active,
+        "thought_chars": summary.thought_chars,
+        "message_chars": summary.message_chars,
+        "auth_enabled": summary.auth_enabled,
         "worktree_path": summary.worktree_path,
         "worktree_branch": summary.worktree_branch,
         "usage": {
@@ -673,24 +906,25 @@ async fn execute_tool_call(
     name: &str,
     params: &Value,
     scope: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Value {
     if let Some(session_id) = scope {
         return match name {
-            TOOL_DSH_RUN => tool_run(pool, params, Some(session_id)).await,
+            TOOL_DSH_RUN => tool_run(pool, params, Some(session_id), cancel_rx).await,
             TOOL_DSH_HISTORY => tool_history(pool, params, Some(session_id)),
             TOOL_DSH_CANCEL => tool_cancel(pool, params, Some(session_id)),
             TOOL_DSH_INFO => tool_info(pool, session_id),
             other => tool_error(
                 other,
-                &format!(
+                &crate::security::redact_sensitive_text(&format!(
                     "tool is not available in an exported session scope: {other}; available \
                      tools: {TOOL_DSH_RUN}, {TOOL_DSH_HISTORY}, {TOOL_DSH_CANCEL}, {TOOL_DSH_INFO}"
-                ),
+                )),
             ),
         };
     }
     match name {
-        TOOL_DSH_RUN => tool_run(pool, params, None).await,
+        TOOL_DSH_RUN => tool_run(pool, params, None, cancel_rx).await,
         TOOL_DSH_SESSIONS => {
             let query = crate::models::SessionsQuery {
                 q: optional_string(params, "q"),
@@ -779,7 +1013,9 @@ async fn execute_tool_call(
             if !matches!(wait_mode.as_str(), "none" | "any" | "all") {
                 return tool_error(
                     name,
-                    &format!("invalid wait_mode '{wait_mode}'; expected one of: none, any, all"),
+                    &crate::security::redact_sensitive_text(&format!(
+                        "invalid wait_mode '{wait_mode}'; expected one of: none, any, all"
+                    )),
                 );
             }
             let max_timeout_ms = pool.config().max_timeout_ms.max(1);
@@ -797,23 +1033,47 @@ async fn execute_tool_call(
             };
             let wait_timeout_ms = wait_timeout_ms.clamp(1, max_timeout_ms);
             let tasks = match params.get("tasks").and_then(Value::as_array) {
-                Some(items) => items
-                    .iter()
-                    .map(|item| {
-                        serde_json::from_value::<RunTaskRequest>(item.clone())
-                            .map_err(|err| format!("invalid task: {err}"))
-                    })
-                    .collect::<Result<Vec<RunTaskRequest>, String>>(),
+                Some(items) => {
+                    if items.len() > crate::models::MAX_BATCH_TASKS {
+                        return tool_error(
+                            name,
+                            &format!(
+                                "too many tasks: {} exceeds maximum {}",
+                                items.len(),
+                                crate::models::MAX_BATCH_TASKS
+                            ),
+                        );
+                    }
+                    items
+                        .iter()
+                        .map(|item| {
+                            let mut task = serde_json::from_value::<RunTaskRequest>(item.clone())
+                                .map_err(|err| {
+                                    crate::security::redact_sensitive_text(&format!(
+                                        "invalid task: {err}"
+                                    ))
+                                })?;
+                            if let Some(session_id) = task.session_id.as_deref() {
+                                task.session_id = Some(validate_session_arg(session_id)?);
+                            }
+                            Ok(task)
+                        })
+                        .collect::<Result<Vec<RunTaskRequest>, String>>()
+                }
                 None => Err("missing required argument: tasks".to_string()),
             };
             let tasks = match tasks {
                 Ok(value) => value,
                 Err(err) => return tool_error(name, &err),
             };
-            let request = SpawnBatchRequest {
-                tasks,
-                batch_id: optional_string(params, "batch_id"),
+            let batch_id = match optional_string(params, "batch_id") {
+                Some(value) => match validate_batch_arg(&value) {
+                    Ok(id) => Some(id),
+                    Err(err) => return tool_error(name, &err),
+                },
+                None => None,
             };
+            let request = SpawnBatchRequest { tasks, batch_id };
             let spawned = match pool.spawn_batch(request) {
                 Ok(response) => response,
                 Err(err) => return tool_error(name, &error_message(&err)),
@@ -824,12 +1084,33 @@ async fn execute_tool_call(
             }
             let timeout_ms = Some(wait_timeout_ms);
             if wait_mode == "any" {
-                let response = match pool
-                    .wait_any(Some(&spawned.batch_id), &spawned.session_ids, timeout_ms)
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(err) => return tool_error(name, &error_message(&err)),
+                let mut wait_cancel_rx = cancel_rx.clone();
+                if *wait_cancel_rx.borrow() {
+                    for session_id in &spawned.session_ids {
+                        let _ = pool.cancel_session(session_id, Some("client disconnected"));
+                    }
+                    return tool_error(name, "request cancelled: client disconnected");
+                }
+                let response = tokio::select! {
+                    result = pool.wait_any(
+                        Some(&spawned.batch_id),
+                        &spawned.session_ids,
+                        timeout_ms,
+                    ) => match result {
+                        Ok(response) => response,
+                        Err(err) => return tool_error(name, &error_message(&err)),
+                    },
+                    changed = wait_cancel_rx.changed() => {
+                        let _ = changed;
+                        if *wait_cancel_rx.borrow() {
+                            for session_id in &spawned.session_ids {
+                                let _ =
+                                    pool.cancel_session(session_id, Some("client disconnected"));
+                            }
+                            return tool_error(name, "request cancelled: client disconnected");
+                        }
+                        return tool_error(name, "wait interrupted before completion");
+                    }
                 };
                 let sessions = response.sessions;
                 let (completed, failed, cancelled, running) = count_statuses(&sessions);
@@ -850,14 +1131,38 @@ async fn execute_tool_call(
                 .unwrap_or_else(|_| "{}".to_string());
                 return tool_text(text);
             }
-            let response = match pool
-                .wait_all(Some(&spawned.batch_id), &spawned.session_ids, timeout_ms)
-                .await
-            {
-                Ok(response) => response,
-                Err(err) => return tool_error(name, &error_message(&err)),
+            let mut wait_cancel_rx = cancel_rx;
+            if *wait_cancel_rx.borrow() {
+                for session_id in &spawned.session_ids {
+                    let _ = pool.cancel_session(session_id, Some("client disconnected"));
+                }
+                return tool_error(name, "request cancelled: client disconnected");
+            }
+            let response = tokio::select! {
+                result = pool.wait_all(
+                    Some(&spawned.batch_id),
+                    &spawned.session_ids,
+                    timeout_ms,
+                ) => {
+                    match result {
+                        Ok(response) => response,
+                        Err(err) => return tool_error(name, &error_message(&err)),
+                    }
+                }
+                changed = wait_cancel_rx.changed() => {
+                    let _ = changed;
+                    if *wait_cancel_rx.borrow() {
+                        for session_id in &spawned.session_ids {
+                            let _ =
+                                pool.cancel_session(session_id, Some("client disconnected"));
+                        }
+                        return tool_error(name, "request cancelled: client disconnected");
+                    }
+                    return tool_error(name, "wait interrupted before completion");
+                }
             };
-            let text = serde_json::to_string(&json!({
+            let session_metadata = session_metadata_map(pool, &response.session_ids);
+            let mut payload = json!({
                 "batch_id": spawned.batch_id,
                 "wait_mode": "all",
                 "timed_out": response.timed_out,
@@ -870,35 +1175,110 @@ async fn execute_tool_call(
                 "results": response.results,
                 "sessions": response.sessions,
                 "batches": response.batches,
-            }))
-            .unwrap_or_else(|_| "{}".to_string());
+            });
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("session_metadata".to_string(), session_metadata);
+            }
+            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
             tool_text(text)
         }
         TOOL_DSH_POLL => {
-            let batch_id = optional_string(params, "batch_id");
-            let session_ids = string_array(params, "session_ids").unwrap_or_default();
+            let batch_id = match optional_string(params, "batch_id") {
+                Some(value) => match validate_batch_arg(&value) {
+                    Ok(id) => Some(id),
+                    Err(err) => return tool_error(name, &err),
+                },
+                None => None,
+            };
+            let mut session_ids = match string_array(params, "session_ids") {
+                Ok(values) => values,
+                Err(err) => return tool_error(name, &err),
+            };
+            for session_id in &mut session_ids {
+                match validate_session_arg(session_id) {
+                    Ok(id) => *session_id = id,
+                    Err(err) => return tool_error(name, &err),
+                }
+            }
             let response = pool.poll_tasks(batch_id.as_deref(), &session_ids);
             let text = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
             tool_text(text)
         }
         TOOL_DSH_WAIT_ANY => {
-            let batch_id = optional_string(params, "batch_id");
-            let session_ids = string_array(params, "session_ids").unwrap_or_default();
-            let timeout_ms = optional_u64(params, "timeout_ms").unwrap_or(DEFAULT_TIMEOUT_MS);
-            let result = pool
-                .wait_any(batch_id.as_deref(), &session_ids, Some(timeout_ms))
-                .await;
-            match result {
-                Ok(response) => {
-                    let text =
-                        serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
-                    tool_text(text)
+            let batch_id = match optional_string(params, "batch_id") {
+                Some(value) => match validate_batch_arg(&value) {
+                    Ok(id) => Some(id),
+                    Err(err) => return tool_error(name, &err),
+                },
+                None => None,
+            };
+            let mut session_ids = match string_array(params, "session_ids") {
+                Ok(values) => values,
+                Err(err) => return tool_error(name, &err),
+            };
+            for session_id in &mut session_ids {
+                match validate_session_arg(session_id) {
+                    Ok(id) => *session_id = id,
+                    Err(err) => return tool_error(name, &err),
                 }
-                Err(err) => tool_error(name, &error_message(&err)),
+            }
+            let timeout_ms = optional_u64(params, "timeout_ms").unwrap_or(DEFAULT_TIMEOUT_MS);
+            let mut wait_cancel_rx = cancel_rx;
+            if *wait_cancel_rx.borrow() {
+                return tool_error(name, "request cancelled: client disconnected");
+            }
+            tokio::select! {
+                result = pool.wait_any(batch_id.as_deref(), &session_ids, Some(timeout_ms)) => {
+                    match result {
+                        Ok(response) => {
+                            let text = serde_json::to_string(&response)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            tool_text(text)
+                        }
+                        Err(err) => tool_error(name, &error_message(&err)),
+                    }
+                }
+                changed = wait_cancel_rx.changed() => {
+                    let _ = changed;
+                    if *wait_cancel_rx.borrow() {
+                        for session_id in &session_ids {
+                            let _ = pool.cancel_session(session_id, Some("client disconnected"));
+                        }
+                        tool_error(name, "request cancelled: client disconnected")
+                    } else {
+                        tool_error(name, "wait interrupted before completion")
+                    }
+                }
             }
         }
-        other => tool_error(name, &format!("unknown tool: {other}")),
+        other => tool_error(
+            name,
+            &crate::security::redact_sensitive_text(&format!("unknown tool: {other}")),
+        ),
     }
+}
+
+fn session_metadata_map(pool: &WorkerPool, session_ids: &[String]) -> Value {
+    let mut map = Map::new();
+    for session_id in session_ids {
+        if let Ok(Some(summary)) = pool.storage().get_session(session_id) {
+            map.insert(
+                session_id.clone(),
+                json!({
+                    "stop_reason": summary.stop_reason,
+                    "truncated_incomplete": summary.truncated_incomplete,
+                    "continuation_rounds": summary.continuation_rounds,
+                    "auto_continue_rounds": summary.auto_continue_rounds,
+                    "auto_continue_active": summary.auto_continue_active,
+                    "thought_chars": summary.thought_chars,
+                    "message_chars": summary.message_chars,
+                    "auth_enabled": summary.auth_enabled,
+                    "last_thought_preview": summary.last_thought_preview,
+                }),
+            );
+        }
+    }
+    Value::Object(map)
 }
 
 fn negotiate_protocol_version(request: &Value) -> String {
@@ -912,7 +1292,12 @@ fn negotiate_protocol_version(request: &Value) -> String {
     }
 }
 
-async fn execute_request(pool: &WorkerPool, request: &Value, scope: Option<&str>) -> Value {
+async fn execute_request(
+    pool: &WorkerPool,
+    request: &Value,
+    scope: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Value {
     let id = request_id(request);
     let is_notification = !has_id(request);
 
@@ -972,7 +1357,14 @@ async fn execute_request(pool: &WorkerPool, request: &Value, scope: Option<&str>
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Map::new()));
-            let value = execute_tool_call(pool, &name, &arguments, scope).await;
+            if let Err(message) = validate_tool_arguments(&name, &arguments) {
+                return if is_notification {
+                    Value::Null
+                } else {
+                    invalid_params_response(id, &message)
+                };
+            }
+            let value = execute_tool_call(pool, &name, &arguments, scope, cancel_rx).await;
             if is_notification {
                 Value::Null
             } else {
@@ -989,8 +1381,13 @@ async fn execute_request(pool: &WorkerPool, request: &Value, scope: Option<&str>
     }
 }
 
-async fn run_one(pool: &WorkerPool, request: &Value, scope: Option<&str>) -> Value {
-    execute_request(pool, request, scope).await
+async fn run_one(
+    pool: &WorkerPool,
+    request: &Value,
+    scope: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Value {
+    execute_request(pool, request, scope, cancel_rx).await
 }
 
 fn wants_sse(headers: &HeaderMap) -> bool {
@@ -1043,10 +1440,35 @@ pub async fn mcp_dsh_session_handler(
     // both the authorization check and the tool scope so `/%20id` cannot pass
     // the check as `id` while executing against `" id"`.
     let session_id = session_id.trim().to_string();
-    if session_id.is_empty() || !pool.exports().is_exported(&session_id) {
+    let session_id = match crate::security::validate_session_id(&session_id) {
+        Ok(id) => id.to_string(),
+        Err(_) => {
+            return invalid_session_path_response(&body);
+        }
+    };
+    if !pool.exports().is_exported(&session_id) {
         return session_not_exported_response(&session_id, &body);
     }
     handle_mcp_request(pool, headers, body, Some(session_id)).await
+}
+
+fn invalid_session_path_response(body: &[u8]) -> Response {
+    let id = serde_json::from_slice::<Value>(body)
+        .ok()
+        .map(|value| request_id(&value))
+        .unwrap_or(Value::Null);
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "id": id,
+            "error": {
+                "code": INVALID_PARAMS,
+                "message": "invalid session_id",
+            },
+        })),
+    )
+        .into_response()
 }
 
 /// DELETE /mcp/dsh/:session_id handler: stateless transport teardown.
@@ -1092,12 +1514,15 @@ async fn handle_mcp_request(
             if items.is_empty() {
                 return Json(vec![invalid_request_response(Value::Null)]).into_response();
             }
-            let responses = join_all(
-                items
-                    .iter()
-                    .map(|item| run_one(&pool, item, scope.as_deref())),
-            )
+            if items.len() > crate::models::MAX_JSONRPC_BATCH_ITEMS {
+                return Json(vec![invalid_request_response(Value::Null)]).into_response();
+            }
+            let (batch_guard, batch_cancel_rx) = CancelOnDropGuard::new();
+            let responses = join_all(items.iter().map(|item| {
+                run_one(&pool, item, scope.as_deref(), batch_cancel_rx.clone())
+            }))
             .await;
+            drop(batch_guard);
             let filtered: Vec<Value> = responses
                 .into_iter()
                 .zip(items.iter())
@@ -1126,8 +1551,7 @@ async fn handle_mcp_request(
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(4);
                 let handle = tokio::spawn(async move {
                     let _task_guard = task_guard;
-                    let response = run_one(&pool, &single, task_scope.as_deref()).await;
-                    let _ = cancel_rx;
+                    let response = run_one(&pool, &single, task_scope.as_deref(), cancel_rx).await;
                     let payload =
                         serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
                     let event = Event::default().event("message").data(payload);
@@ -1160,9 +1584,8 @@ async fn run_json_request(
     scope: Option<String>,
 ) -> Response {
     let _guard = guard;
-    let _ = cancel_rx;
     let is_notification = !has_id(&request);
-    let response = run_one(&pool, &request, scope.as_deref()).await;
+    let response = run_one(&pool, &request, scope.as_deref(), cancel_rx).await;
     if is_notification {
         StatusCode::ACCEPTED.into_response()
     } else {
@@ -1184,7 +1607,7 @@ struct ExposeControlRequest {
 }
 
 fn expose_error_response(status: StatusCode, message: impl Into<String>) -> Response {
-    let message = message.into();
+    let message = crate::security::redact_sensitive_text(&message.into());
     (status, Json(json!({ "ok": false, "error": message }))).into_response()
 }
 
@@ -1219,6 +1642,10 @@ pub async fn mcp_expose_api_post_handler(
     if session_id.is_empty() {
         return expose_error_response(StatusCode::BAD_REQUEST, "session_id must not be empty");
     }
+    let session_id = match validate_session_arg(&session_id) {
+        Ok(id) => id,
+        Err(err) => return expose_error_response(StatusCode::BAD_REQUEST, err),
+    };
     match action.as_str() {
         "export" => match pool.exports().export(&session_id) {
             Ok(record) => Json(json!({
@@ -1233,7 +1660,10 @@ pub async fn mcp_expose_api_post_handler(
             Err(ExportError::InvalidSessionId(message)) => {
                 expose_error_response(StatusCode::BAD_REQUEST, message)
             }
-            Err(err) => expose_error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            Err(err) => expose_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::security::redact_sensitive_text(&err.to_string()),
+            ),
         },
         "revoke" => match pool.exports().revoke(&session_id) {
             // `exported` reports the state after the action, not whether an
@@ -1249,7 +1679,10 @@ pub async fn mcp_expose_api_post_handler(
             Err(ExportError::InvalidSessionId(message)) => {
                 expose_error_response(StatusCode::BAD_REQUEST, message)
             }
-            Err(err) => expose_error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            Err(err) => expose_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::security::redact_sensitive_text(&err.to_string()),
+            ),
         },
         other => expose_error_response(
             StatusCode::BAD_REQUEST,

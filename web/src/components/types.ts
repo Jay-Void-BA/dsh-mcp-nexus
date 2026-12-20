@@ -1,5 +1,6 @@
 import type { I18nRef, TranslationKey } from "../i18n";
 import type {
+  AuthState as RootAuthState,
   ConflictGroup as RootConflictGroup,
   ConflictSeverity as RootConflictSeverity,
   ConnectionState as RootConnectionState,
@@ -10,6 +11,7 @@ import type {
   PoolMetrics as RootPoolMetrics,
   SessionMode as RootSessionMode,
   SessionSummary as RootSessionSummary,
+  StopReason as RootStopReason,
   StreamBlock,
   WorkerStatus as RootWorkerStatus,
 } from "../types";
@@ -116,6 +118,11 @@ export type ConflictSeverity = RootConflictSeverity;
 export type ToolRisk = "read_only" | "mutating" | "shell";
 
 export type ApprovalDecision = PermissionDecision;
+
+export type StopReason = RootStopReason;
+
+/** Frozen token auth status consumed by TokenAuthModal (P0-7). */
+export type AuthState = RootAuthState;
 
 export type ApprovalStatus = "pending" | "submitting" | "resolved" | "expired_cancelled";
 
@@ -250,6 +257,16 @@ export interface TokenUsage {
 export interface SessionViewExtras {
   worker_id?: string;
   summary?: string;
+  /** Separate thought preview; never concatenated into last_summary. */
+  thought_preview?: string | null;
+  last_thought_preview?: string | null;
+  stop_reason?: StopReason | null;
+  truncated_incomplete?: boolean;
+  continuation_rounds?: number;
+  auto_continue_active?: boolean;
+  thought_chars?: number;
+  message_chars?: number;
+  auth_enabled?: boolean;
   tool_name?: string | null;
   context_used?: number;
   tokens_in?: number;
@@ -462,4 +479,78 @@ export const DENSITY_LANE_HEIGHT: Record<Density, number> = {
 export function clampConcurrency(value: number): number {
   if (!Number.isFinite(value)) return 8;
   return Math.min(32, Math.max(1, Math.round(value)));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Frozen component Props contracts for Wave 2A parallel UI work              */
+/* -------------------------------------------------------------------------- */
+
+export interface TopologySwimlanesProps {
+  sessions: readonly WorkerSession[];
+  metrics: TopologyMetrics;
+  density: Density;
+  batches?: readonly BatchSummary[];
+  conflicts?: readonly ConflictGroup[];
+  selectedSessionId?: string | null;
+  selectedSessionIds?: readonly string[];
+  onSelectSession: (sessionId: string) => void;
+  onSelectionChange?: (sessionIds: string[]) => void;
+  onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
+  onFilterStatus?: (status: WorkerStatus | "all") => void;
+  conflictFilterActive?: boolean;
+  onToggleConflictFilter?: () => void;
+  className?: string;
+  emptyMessage?: string;
+}
+
+export interface HistoryReplayProps {
+  sessions: readonly HistorySession[];
+  selectedSessionId?: string | null;
+  events: readonly SessionEvent[];
+  density?: Density;
+  loading?: boolean;
+  eventsLoading?: boolean;
+  onSelectSession: (sessionId: string) => void;
+  onQueryChange?: (filters: HistoryFilters) => void;
+  className?: string;
+}
+
+export interface SessionDetailStreamProps {
+  session?: WorkerSession | null;
+  events: readonly SessionEvent[];
+  pendingApproval?: ApprovalRequest | null;
+  density?: Density;
+  readOnly?: boolean;
+  onCancelSession?: (sessionId: string) => void | Promise<void>;
+  batchSessions?: readonly WorkerSession[];
+  onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
+  onOpenApprovals?: (requestId?: string) => void;
+  onResolveApproval?: (
+    requestId: string,
+    decision: "allow_once" | "reject_once",
+  ) => void | Promise<void>;
+  /** Session ids whose cancel request is in flight; their approvals stay locked. */
+  cancellingSessionIds?: readonly string[];
+  jumpToSeq?: number | null;
+  onJumpComplete?: () => void;
+  className?: string;
+  emptyMessage?: string;
+}
+
+export interface BatchCancelDialogProps {
+  open: boolean;
+  batchId: string;
+  sessions: readonly WorkerSession[];
+  onClose: () => void;
+  onConfirm: (batchId: string, sessionIds: string[]) => void | Promise<void>;
+}
+
+export interface TokenAuthModalProps {
+  open: boolean;
+  auth: AuthState;
+  onSubmit: (token: string) => void | Promise<void>;
+  onClear?: () => void | Promise<void>;
+  onClose?: () => void;
+  errorMessage?: string;
+  className?: string;
 }

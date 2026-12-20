@@ -22,22 +22,48 @@ import type { ReactNode } from 'react';
 
 import {
   ApiError,
-  WS_PATH,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  buildWsUrl,
   cancelBatch as apiCancelBatch,
   cancelSession as apiCancelSession,
+  clearStoredAuthToken,
   fetchSnapshot,
   getSessionEvents,
+  getStoredAuthToken,
   patchConfig,
   resolveApproval as apiResolveApproval,
+  setStoredAuthToken,
 } from './api';
-import { translate } from './i18n';
-import type {
-  I18nRef,
-  TranslationKey,
-  TranslationParams,
-} from './i18n';
+import type { I18nRef, TranslationKey } from './i18n';
+import {
+  MAX_GLOBAL_CACHED_EVENTS,
+  MAX_GLOBAL_CACHED_TEXT_BYTES,
+  MAX_METRICS_HISTORY,
+  applyUpdateToSession,
+  createToast as createToastFromLogic,
+  detectRestart,
+  englishText,
+  i18nRef,
+  mergeIncoming,
+  mergeLifecycleSession,
+  parseEnvelope,
+  preservePositiveUsage,
+  pruneRemovedSessionCaches,
+  selectActiveSessionCount as selectActiveSessionCountFromLogic,
+  selectDrainState as selectDrainStateFromLogic,
+  selectPendingApprovalCount as selectPendingApprovalCountFromLogic,
+  selectSelectedSession as selectSelectedSessionFromLogic,
+  selectSelectedSessionEvents as selectSelectedSessionEventsFromLogic,
+  selectTerminalSessionCount as selectTerminalSessionCountFromLogic,
+  selectVisibleSessions as selectVisibleSessionsFromLogic,
+  selectWorkerStatusCounts as selectWorkerStatusCountsFromLogic,
+  shallowEqual,
+  trimEventCache,
+  trimGlobalEventCache,
+} from './storeLogic';
 import type {
   ApprovalPolicy,
+  AuthState,
   BatchSummary,
   CancelConfirmState,
   CancelTarget,
@@ -46,7 +72,6 @@ import type {
   ConnectionStatus,
   DensityMode,
   DrainState,
-  EventEnvelope,
   GatewayConfig,
   GatewayMeta,
   PermissionRequest,
@@ -54,16 +79,32 @@ import type {
   ResolvablePermissionDecision,
   SessionEventsQuery,
   SessionFilter,
-  SessionLifecyclePayload,
   SessionSummary,
-  SessionUpdatePayload,
   SnapshotResponse,
   SystemNotice,
   Toast,
   ToastInput,
   WorkerStatus,
 } from './types';
-import { CONSOLE_EVENT_TYPES, WORKER_STATUSES } from './types';
+
+export {
+  MAX_CACHED_EVENTS_PER_SESSION,
+  MAX_CACHED_TEXT_BYTES,
+  MAX_GLOBAL_CACHED_EVENTS,
+  MAX_GLOBAL_CACHED_TEXT_BYTES,
+  MAX_METRICS_HISTORY,
+  applyUpdateToSession,
+  detectRestart,
+  estimateEventBytes,
+  mergeIncoming,
+  mergeLifecycleSession,
+  parseEnvelope,
+  preservePositiveUsage,
+  pruneRemovedSessionCaches,
+  shallowEqual,
+  trimEventCache,
+  trimGlobalEventCache,
+} from './storeLogic';
 
 /* ----------------------------------------------------------------------------
    Constants
@@ -72,9 +113,6 @@ import { CONSOLE_EVENT_TYPES, WORKER_STATUSES } from './types';
 const DENSITY_STORAGE_KEY = 'dsh-mcp-nexus:density';
 
 export const CANCEL_CONFIRM_WINDOW_MS = 3000;
-export const MAX_CACHED_EVENTS_PER_SESSION = 5000;
-export const MAX_CACHED_TEXT_BYTES = 4 * 1024 * 1024;
-export const MAX_METRICS_HISTORY = 300;
 
 const MAX_RECONNECT_ATTEMPTS = 8;
 const RECONNECT_BASE_MS = 500;
@@ -102,7 +140,14 @@ export interface ConsoleState {
   resyncing: boolean;
   reconnectAttempt: number;
   lastSeq: number;
+  /** Unique gateway boot id observed from snapshot/sync_control (P0-6). */
+  bootId: string | null;
   snapshotLoadedAt: number | null;
+  /** Token auth status frozen for TokenAuthModal (P0-7). */
+  authRequired: boolean;
+  authState: AuthState;
+  snapshotLoading: boolean;
+  snapshotError: string | null;
 
   config: GatewayConfig | null;
   gatewayMeta: GatewayMeta | null;
@@ -119,6 +164,7 @@ export interface ConsoleState {
   sessionEvents: Record<string, ConsoleEvent[]>;
   eventsLoading: Record<string, boolean>;
   eventsHasMore: Record<string, boolean>;
+  loadingOlder: Record<string, boolean>;
   /** Batch ids explicitly collapsed in the Antigravity → DSH tree. */
   collapsedBatches: Record<string, boolean>;
 
@@ -156,9 +202,17 @@ export interface ConsoleActions {
   setBatchCollapsed(batchId: string, collapsed: boolean): void;
   expandAllBatches(): void;
   collapseAllBatches(batchIds: string[]): void;
+  /** Expand multiple batches in a single state commit (P1-2). */
+  expandBatches(batchIds: string[]): void;
   loadSessionEvents(sessionId: string, options?: LoadSessionEventsOptions): Promise<void>;
   /** Transparent backwards pagination via before_seq. */
   loadOlderEvents(sessionId: string): Promise<void>;
+  /** Submit a gateway access token (stored in sessionStorage) and reconnect. */
+  submitAuthToken(token: string): Promise<void>;
+  /** Clear any stored gateway token and mark auth required. */
+  clearAuthToken(): void;
+  /** Dismiss the auth modal without clearing the stored token. */
+  closeAuthModal(): void;
   setFilter(patch: Partial<SessionFilter>): void;
   resetFilter(): void;
   setDensity(density: DensityMode): void;
@@ -216,65 +270,11 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
-/** One-level structural equality, suitable for selector results. */
-export function shallowEqual<T>(left: T, right: T): boolean {
-  if (Object.is(left, right)) return true;
-  if (
-    left === null ||
-    right === null ||
-    typeof left !== 'object' ||
-    typeof right !== 'object'
-  ) {
-    return false;
-  }
-  const leftRecord = left as Record<string, unknown>;
-  const rightRecord = right as Record<string, unknown>;
-  const leftKeys = Object.keys(leftRecord);
-  const rightKeys = Object.keys(rightRecord);
-  if (leftKeys.length !== rightKeys.length) return false;
-  return leftKeys.every((key) => Object.is(leftRecord[key], rightRecord[key]));
-}
-
-function i18nRef(
-  key: TranslationKey,
-  params?: TranslationParams,
-): I18nRef {
-  return params ? { key, params } : { key };
-}
-
-function englishText(key: TranslationKey, params?: TranslationParams): string {
-  return translate('en', key, params);
-}
-
 function createToast(input: ToastInput): Toast {
-  const tone: Toast['tone'] =
-    input.kind === 'success'
-      ? 'success'
-      : input.kind === 'warning'
-        ? 'warning'
-        : input.kind === 'error'
-          ? 'danger'
-          : 'neutral';
-  // Structured refs win when present so the legacy text fields always carry an
-  // English fallback, even if a caller passes copy in a different language.
-  const title = input.titleRef
-    ? englishText(input.titleRef.key, input.titleRef.params)
-    : input.title;
-  const message = input.messageRef
-    ? englishText(input.messageRef.key, input.messageRef.params)
-    : input.message;
-  return {
+  return createToastFromLogic({
+    ...input,
     id: input.id ?? uid('toast'),
-    tone,
-    text: message ? title + ' · ' + message : title,
-    kind: input.kind,
-    title,
-    message,
-    titleRef: input.titleRef,
-    messageRef: input.messageRef,
-    createdAt: input.createdAt ?? Date.now(),
-    timeoutMs: input.timeoutMs ?? 5000,
-  };
+  });
 }
 
 interface NoticeSeed {
@@ -299,255 +299,23 @@ function createNotice(seed: NoticeSeed): SystemNotice {
   };
 }
 
-function isTerminalStatus(status: WorkerStatus): boolean {
-  return status === 'completed' || status === 'error' || status === 'cancelled';
-}
-
-function isActiveStatus(status: WorkerStatus): boolean {
-  return status === 'thinking' || status === 'tool-running' || status === 'awaiting-approval';
-}
-
-function mergeLifecycleSession(
-  payload: SessionLifecyclePayload,
-  tsMs: number,
-  existing: SessionSummary | undefined,
-): SessionSummary {
-  const isError = payload.status === 'error';
-  // A successful/active lifecycle transition retires stale diagnostics.
-  const clearsDiagnostics =
-    payload.status === 'queued' ||
-    payload.status === 'thinking' ||
-    payload.status === 'tool-running' ||
-    payload.status === 'completed' ||
-    payload.status === 'cancelled';
-  return {
-    session_id: payload.session_id,
-    batch_id: payload.batch_id,
-    label: payload.label ?? existing?.label ?? null,
-    status: payload.status,
-    mode: payload.mode,
-    cwd: payload.cwd,
-    workspace_key: payload.workspace_key,
-    worktree_path: payload.worktree_path,
-    worktree_branch: payload.worktree_branch,
-    provider: payload.provider,
-    model: payload.model,
-    queue_rank: payload.queue_rank,
-    started_at_ms: existing?.started_at_ms ?? Math.max(0, tsMs - payload.duration_ms),
-    updated_at_ms: tsMs,
-    ended_at_ms: isTerminalStatus(payload.status)
-      ? existing?.ended_at_ms ?? tsMs
-      : existing?.ended_at_ms ?? null,
-    duration_ms: payload.duration_ms,
-    prompt_preview: existing?.prompt_preview ?? '',
-    last_summary: existing?.last_summary ?? '',
-    active_tool: payload.active_tool,
-    active_turn_id: payload.active_turn_id,
-    tool_call_count: existing?.tool_call_count ?? 0,
-    context_tokens: existing?.context_tokens ?? 0,
-    context_limit: existing?.context_limit ?? 0,
-    output_tokens: existing?.output_tokens ?? 0,
-    exit_reason: payload.exit_reason,
-    error_code:
-      clearsDiagnostics
-        ? null
-        : payload.error_code ??
-          (isError
-            ? existing?.error_code ?? payload.exit_reason ?? null
-            : existing?.error_code ?? null),
-    error_message:
-      clearsDiagnostics
-        ? null
-        : payload.error_message ??
-          payload.error ??
-          existing?.error_message ??
-          null,
-    stderr_tail:
-      clearsDiagnostics ? null : payload.stderr_tail ?? existing?.stderr_tail ?? null,
-    cancelling: payload.cancelling,
-    pending_approval_count: payload.pending_approval_count,
-    pid: payload.pid,
-  };
-}
-
-function applyUpdateToSession(
-  current: SessionSummary,
-  payload: SessionUpdatePayload,
-  tsMs: number,
-): SessionSummary {
-  const updated: SessionSummary = { ...current, updated_at_ms: tsMs };
-
-  switch (payload.kind) {
-    case 'user_prompt':
-      updated.prompt_preview = (payload.delta || '').slice(0, 240);
-      break;
-    case 'agent_message_chunk':
-    case 'agent_thought_chunk': {
-      const combined = updated.last_summary + (payload.delta ?? '');
-      updated.last_summary = combined.length > 200 ? combined.slice(-200) : combined;
-      break;
-    }
-    case 'tool_call':
-      updated.active_tool = payload.tool_name ?? null;
-      updated.tool_call_count = updated.tool_call_count + 1;
-      break;
-    case 'tool_call_update': {
-      const toolStatus = (payload.tool_status ?? '').toLowerCase();
-      if (toolStatus === 'completed' || toolStatus === 'failed' || toolStatus === 'cancelled') {
-        updated.active_tool = null;
-      }
-      break;
-    }
-    case 'usage_update': {
-      // Bug 5: ACP may emit missing/zero counters before the first real usage
-      // frame. Never let a zero overwrite a positive value already observed.
-      const contextTokens = payload.context_tokens ?? 0;
-      const contextLimit = payload.context_limit ?? 0;
-      const outputTokens = payload.output_tokens ?? 0;
-      if (contextTokens > 0) updated.context_tokens = contextTokens;
-      if (contextLimit > 0) updated.context_limit = contextLimit;
-      if (outputTokens > 0) updated.output_tokens = outputTokens;
-      break;
-    }
-    default:
-      break;
-  }
-
-  return updated;
-}
-
-/**
- * Snapshot payloads can legitimately omit usage for older rows. Keep positive
- * counters already observed instead of replacing them with zero values.
- */
-function preservePositiveUsage(
-  incoming: SessionSummary,
-  existing: SessionSummary | undefined,
-): SessionSummary {
-  if (!existing) return incoming;
-  return {
-    ...incoming,
-    context_tokens:
-      incoming.context_tokens > 0 ? incoming.context_tokens : existing.context_tokens,
-    context_limit:
-      incoming.context_limit > 0 ? incoming.context_limit : existing.context_limit,
-    output_tokens:
-      incoming.output_tokens > 0 ? incoming.output_tokens : existing.output_tokens,
-    error_code:
-      incoming.error_code ?? (incoming.status === 'error' ? existing.error_code ?? null : null),
-    error_message:
-      incoming.error_message ??
-      (incoming.status === 'error' ? existing.error_message ?? null : null),
-    stderr_tail:
-      incoming.stderr_tail ??
-      (incoming.status === 'error' ? existing.stderr_tail ?? null : null),
-  };
-}
-
-function buildWsUrl(lastSeq: number): string {
-  const base =
-    typeof document !== 'undefined'
-      ? new URL(WS_PATH, document.baseURI)
-      : new URL('http://127.0.0.1:3081/' + WS_PATH);
-  base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
-  if (Number.isFinite(lastSeq)) base.searchParams.set('last_event_id', String(Math.max(0, lastSeq)));
-  return base.toString();
-}
-
-function parseEnvelope(raw: string): ConsoleEvent | null {
-  try {
-    const value = JSON.parse(raw) as Partial<EventEnvelope> | null;
-    if (!value || typeof value.seq_id !== 'number' || typeof value.type !== 'string') return null;
-    if (!(CONSOLE_EVENT_TYPES as readonly string[]).includes(value.type)) return null;
-    if (!('payload' in value)) return null;
-    return value as ConsoleEvent;
-  } catch {
-    return null;
-  }
-}
-
-function mergeIncoming(events: ConsoleEvent[]): ConsoleEvent[] {
-  const merged: ConsoleEvent[] = [];
-  const chunkIndex = new Map<string, number>();
-
-  for (const event of events) {
-    if (event.type !== 'session_update' || !event.session_id) {
-      merged.push(event);
-      continue;
-    }
-    const payload = event.payload;
-    if (payload.kind !== 'agent_message_chunk' && payload.kind !== 'agent_thought_chunk') {
-      merged.push(event);
-      continue;
-    }
-    const key = event.session_id + '\u0000' + (payload.block_id ?? '') + '\u0000' + payload.kind;
-    const existingIndex = chunkIndex.get(key);
-    if (existingIndex !== undefined) {
-      const previous = merged[existingIndex];
-      if (
-        previous &&
-        previous.type === 'session_update' &&
-        (previous.payload.kind === 'agent_message_chunk' ||
-          previous.payload.kind === 'agent_thought_chunk')
-      ) {
-        merged[existingIndex] = {
-          ...previous,
-          seq_id: event.seq_id,
-          ts_ms: event.ts_ms,
-          payload: {
-            ...previous.payload,
-            delta: (previous.payload.delta ?? '') + (payload.delta ?? ''),
-          },
-        } as ConsoleEvent;
-        continue;
-      }
-    }
-    chunkIndex.set(key, merged.length);
-    merged.push(event);
-  }
-
-  return merged;
-}
-
-function estimateEventBytes(event: ConsoleEvent): number {
-  try {
-    return JSON.stringify(event).length * 2;
-  } catch {
-    return 1024;
-  }
-}
-
-/**
- * Keep the newest blocks within both caps: 5,000 blocks or 4 MB of text.
- * Older blocks remain retrievable through GET /api/sessions/:id/events.
- */
-function trimEventCache(events: ConsoleEvent[]): ConsoleEvent[] {
-  if (events.length <= 1) return events;
-  const kept: ConsoleEvent[] = [];
-  let bytes = 0;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    if (kept.length >= MAX_CACHED_EVENTS_PER_SESSION) break;
-    const event = events[index];
-    if (!event) continue;
-    const size = estimateEventBytes(event);
-    if (kept.length > 0 && bytes + size > MAX_CACHED_TEXT_BYTES) break;
-    bytes += size;
-    kept.push(event);
-  }
-  return kept.reverse();
-}
-
 /* ----------------------------------------------------------------------------
    Store
    -------------------------------------------------------------------------- */
 
 function createInitialState(): ConsoleState {
+  const tokenPresent = getStoredAuthToken() !== null;
   return {
     connection: 'hydrating',
     resyncing: false,
     reconnectAttempt: 0,
     lastSeq: 0,
+    bootId: null,
     snapshotLoadedAt: null,
+    authRequired: false,
+    authState: { unauthorized: false, tokenPresent },
+    snapshotLoading: false,
+    snapshotError: null,
     config: null,
     gatewayMeta: null,
     metrics: null,
@@ -561,6 +329,7 @@ function createInitialState(): ConsoleState {
     sessionEvents: {},
     eventsLoading: {},
     eventsHasMore: {},
+    loadingOlder: {},
     collapsedBatches: {},
     filter: { ...DEFAULT_FILTER, statuses: [] },
     density: readStoredDensity(),
@@ -596,6 +365,10 @@ export class ConsoleStore implements ConsoleActions {
   private lastMessageAt = 0;
   private shouldRun = false;
   private resyncInFlight = false;
+  /** Shared in-flight snapshot request for bootstrap/refresh/resync (P0-3). */
+  private snapshotInFlight: Promise<SnapshotResponse> | null = null;
+  /** LRU access order for session event caches (oldest first, P0-4). */
+  private eventAccessOrder: string[] = [];
   private visibilityHandler: (() => void) | null = null;
 
   constructor() {
@@ -681,24 +454,86 @@ export class ConsoleStore implements ConsoleActions {
     this.incoming = [];
   };
 
-  private async bootstrap(): Promise<void> {
-    this.patch(() => ({ connection: 'hydrating', resyncing: false }));
-    try {
-      const snapshot = await fetchSnapshot();
-      if (!this.shouldRun) return;
-      this.applySnapshot(snapshot, false);
-    } catch (error) {
-      if (!this.shouldRun) return;
-      const detail = describeError(error);
+  /* --------------------------- auth + snapshot --------------------------- */
+
+  private markUnauthorized(): void {
+    this.clearReconnectTimer();
+    this.teardownSocket();
+    this.patch(() => ({
+      authRequired: true,
+      authState: { unauthorized: true, tokenPresent: getStoredAuthToken() !== null },
+      connection: 'offline_manual',
+      resyncing: false,
+    }));
+  }
+
+  private isUnauthorizedError(error: unknown): boolean {
+    return error instanceof ApiError && error.isUnauthorized;
+  }
+
+  private describeSnapshotFailure(
+    error: unknown,
+    kind: 'bootstrap' | 'resync' | 'refresh',
+  ): string {
+    const detail = describeError(error);
+    const isTimeout = error instanceof ApiError && error.isTimeout;
+    const timeoutKey: TranslationKey =
+      kind === 'resync' ? 'notice.resyncTimeout' : 'notice.snapshotTimeout';
+    const noticeKey: TranslationKey =
+      kind === 'resync' ? 'notice.resyncFailed' : 'notice.snapshotFailed';
+    if (isTimeout) {
+      const message = englishText(timeoutKey, { timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS });
       this.addNotice({
         kind: 'error',
-        message: 'Snapshot failed: ' + detail,
+        message,
         title: 'Gateway error',
         titleRef: i18nRef('banner.gatewayError'),
-        messageRef: i18nRef('notice.snapshotFailed', { error: detail }),
+        messageRef: i18nRef(timeoutKey, { timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
+      });
+      return message;
+    }
+    this.addNotice({
+      kind: 'error',
+      message: (kind === 'resync' ? 'Snapshot resync failed: ' : 'Snapshot failed: ') + detail,
+      title: 'Gateway error',
+      titleRef: i18nRef('banner.gatewayError'),
+      messageRef: i18nRef(noticeKey, { error: detail }),
+    });
+    return detail;
+  }
+
+  /**
+   * Single-flight snapshot fetch shared by bootstrap, refreshSnapshot and
+   * resyncFromSnapshot (P0-3). Uses the default 8000 ms timeout in api.ts.
+   */
+  private fetchSnapshotOnce(): Promise<SnapshotResponse> {
+    if (!this.snapshotInFlight) {
+      this.snapshotInFlight = fetchSnapshot().finally(() => {
+        this.snapshotInFlight = null;
       });
     }
+    return this.snapshotInFlight;
+  }
+
+  private async bootstrap(): Promise<void> {
+    this.patch(() => ({ connection: 'hydrating', resyncing: false, snapshotLoading: true }));
+    try {
+      const snapshot = await this.fetchSnapshotOnce();
+      if (!this.shouldRun) return;
+      this.applySnapshot(snapshot, false);
+      this.patch(() => ({ snapshotLoading: false, snapshotError: null }));
+    } catch (error) {
+      if (!this.shouldRun) return;
+      if (this.isUnauthorizedError(error)) {
+        this.patch(() => ({ snapshotLoading: false, snapshotError: 'unauthorized' }));
+        this.markUnauthorized();
+        return;
+      }
+      const detail = this.describeSnapshotFailure(error, 'bootstrap');
+      this.patch(() => ({ snapshotLoading: false, snapshotError: detail }));
+    }
     if (!this.shouldRun) return;
+    if (this.state.authRequired) return;
     this.openSocket();
   }
 
@@ -706,6 +541,7 @@ export class ConsoleStore implements ConsoleActions {
 
   private openSocket(): void {
     if (!this.shouldRun) return;
+    if (this.state.authRequired) return;
     this.teardownSocket();
 
     let socket: WebSocket;
@@ -818,6 +654,7 @@ export class ConsoleStore implements ConsoleActions {
 
   private scheduleReconnect(): void {
     if (!this.shouldRun) return;
+    if (this.state.authRequired) return;
     if (this.reconnectHandle !== null) return;
     this.reconnectAttempt += 1;
     this.patch(() => ({ reconnectAttempt: this.reconnectAttempt }));
@@ -841,9 +678,46 @@ export class ConsoleStore implements ConsoleActions {
     this.shouldRun = true;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
-    this.patch(() => ({ connection: 'reconnecting', resyncing: false, reconnectAttempt: 0 }));
+    this.patch(() => ({
+      connection: 'reconnecting',
+      resyncing: false,
+      reconnectAttempt: 0,
+      authRequired: false,
+    }));
     this.teardownSocket();
     this.openSocket();
+  };
+
+  submitAuthToken = async (token: string): Promise<void> => {
+    setStoredAuthToken(token);
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    this.patch(() => ({
+      authRequired: false,
+      authState: { unauthorized: false, tokenPresent: getStoredAuthToken() !== null },
+      snapshotError: null,
+    }));
+    this.shouldRun = true;
+    await this.bootstrap();
+  };
+
+  clearAuthToken = (): void => {
+    clearStoredAuthToken();
+    this.clearReconnectTimer();
+    this.teardownSocket();
+    this.patch(() => ({
+      authRequired: true,
+      authState: { unauthorized: true, tokenPresent: false },
+      connection: 'offline_manual',
+      resyncing: false,
+    }));
+  };
+
+  closeAuthModal = (): void => {
+    this.patch(() => ({
+      authRequired: false,
+      connection: this.state.connection === 'connected' ? 'connected' : 'offline_manual',
+    }));
   };
 
   private armResyncFailsafe(): void {
@@ -896,13 +770,16 @@ export class ConsoleStore implements ConsoleActions {
     this.commit(reduced.state);
     for (const toast of reduced.addedToasts) this.scheduleToastDismiss(toast);
     if (reduced.gapExceeded || reduced.restartDetected) void this.resyncFromSnapshot();
-    // A rollback flag means the "replay ended" frame belongs to the restarted
-    // gateway; announcing recovery here would claim a connection we are about
-    // to drop for the snapshot resync.
     if (reduced.replayEnded && !reduced.restartDetected) {
       this.clearResyncFailsafe();
       this.announcePendingApprovals();
     }
+  }
+
+  private touchEventSession(sessionId: string): void {
+    const index = this.eventAccessOrder.indexOf(sessionId);
+    if (index >= 0) this.eventAccessOrder.splice(index, 1);
+    this.eventAccessOrder.push(sessionId);
   }
 
   private reduceEvents(events: ConsoleEvent[]): {
@@ -912,20 +789,16 @@ export class ConsoleStore implements ConsoleActions {
     replayEnded: boolean;
     restartDetected: boolean;
   } {
-    const next: ConsoleState = {
-      ...this.state,
-      sessions: [...this.state.sessions],
-      batches: [...this.state.batches],
-      pendingApprovals: [...this.state.pendingApprovals],
-      conflicts: [...this.state.conflicts],
-      metricsHistory: [...this.state.metricsHistory],
-      metricsRing: [...this.state.metricsRing],
-      sessionEvents: { ...this.state.sessionEvents },
-      toasts: [...this.state.toasts],
-      systemNotices: [...this.state.systemNotices],
-      resolvingApprovals: { ...this.state.resolvingApprovals },
-      cancellingSessions: { ...this.state.cancellingSessions },
-    };
+    // Structural sharing (P0-5): start from the current state and only clone
+    // array/object fields when the corresponding event actually mutates them.
+    const next: ConsoleState = { ...this.state };
+    let sessionsTouched = false;
+    let pendingApprovalsTouched = false;
+    let conflictsTouched = false;
+    let metricsTouched = false;
+    let sessionEventsTouched = false;
+    let systemNoticesTouched = false;
+
     const cacheAdds = new Map<string, ConsoleEvent[]>();
     const addedToasts: Toast[] = [];
     let gapExceeded = false;
@@ -934,21 +807,86 @@ export class ConsoleStore implements ConsoleActions {
 
     for (const event of events) {
       if (event.seq_id > next.lastSeq) next.lastSeq = event.seq_id;
-      const flags = this.reduceEvent(next, event, cacheAdds, addedToasts);
+      const flags = this.reduceEvent(
+        next,
+        event,
+        cacheAdds,
+        addedToasts,
+        {
+          markSessions: () => {
+            if (!sessionsTouched) {
+              next.sessions = [...next.sessions];
+              sessionsTouched = true;
+            }
+          },
+          markPendingApprovals: () => {
+            if (!pendingApprovalsTouched) {
+              next.pendingApprovals = [...next.pendingApprovals];
+              pendingApprovalsTouched = true;
+            }
+          },
+          markConflicts: () => {
+            if (!conflictsTouched) {
+              next.conflicts = [...next.conflicts];
+              conflictsTouched = true;
+            }
+          },
+          markMetrics: () => {
+            if (!metricsTouched) {
+              next.metricsHistory = [...next.metricsHistory];
+              next.metricsRing = [...next.metricsRing];
+              metricsTouched = true;
+            }
+          },
+          markSessionEvents: () => {
+            if (!sessionEventsTouched) {
+              next.sessionEvents = { ...next.sessionEvents };
+              sessionEventsTouched = true;
+            }
+          },
+          markSystemNotices: () => {
+            if (!systemNoticesTouched) {
+              next.systemNotices = [...next.systemNotices];
+              systemNoticesTouched = true;
+            }
+          },
+        },
+      );
       if (flags.gapExceeded) gapExceeded = true;
       if (flags.replayEnded) replayEnded = true;
       if (flags.restartDetected) restartDetected = true;
     }
 
     if (cacheAdds.size > 0) {
+      if (!sessionEventsTouched) {
+        next.sessionEvents = { ...next.sessionEvents };
+        sessionEventsTouched = true;
+      }
       for (const [sessionId, additions] of cacheAdds) {
         const existing = next.sessionEvents[sessionId] ?? [];
         next.sessionEvents[sessionId] = trimEventCache(existing.concat(additions));
+        this.touchEventSession(sessionId);
       }
     }
 
     if (addedToasts.length > 0) {
       next.toasts = next.toasts.concat(addedToasts).slice(-5);
+    }
+
+    if (sessionEventsTouched && this.eventAccessOrder.length > 0) {
+      const trimmed = trimGlobalEventCache(
+        next.sessionEvents,
+        this.eventAccessOrder,
+        next.selectedSessionId,
+        MAX_GLOBAL_CACHED_EVENTS,
+        MAX_GLOBAL_CACHED_TEXT_BYTES,
+      );
+      if (trimmed.evictedSessionIds.length > 0) {
+        next.sessionEvents = trimmed.sessionEvents;
+        this.eventAccessOrder = this.eventAccessOrder.filter(
+          (id) => !trimmed.evictedSessionIds.includes(id),
+        );
+      }
     }
 
     return { state: next, addedToasts, gapExceeded, replayEnded, restartDetected };
@@ -959,6 +897,14 @@ export class ConsoleStore implements ConsoleActions {
     event: ConsoleEvent,
     cacheAdds: Map<string, ConsoleEvent[]>,
     addedToasts: Toast[],
+    marks: {
+      markSessions: () => void;
+      markPendingApprovals: () => void;
+      markConflicts: () => void;
+      markMetrics: () => void;
+      markSessionEvents: () => void;
+      markSystemNotices: () => void;
+    },
   ): { gapExceeded: boolean; replayEnded: boolean; restartDetected: boolean } {
     let gapExceeded = false;
     let replayEnded = false;
@@ -967,6 +913,7 @@ export class ConsoleStore implements ConsoleActions {
     switch (event.type) {
       case 'session_lifecycle': {
         const payload = event.payload;
+        marks.markSessions();
         const index = state.sessions.findIndex(
           (session) => session.session_id === payload.session_id,
         );
@@ -988,6 +935,7 @@ export class ConsoleStore implements ConsoleActions {
             (session) => session.session_id === event.session_id,
           );
           if (index >= 0) {
+            marks.markSessions();
             state.sessions[index] = applyUpdateToSession(
               state.sessions[index],
               event.payload,
@@ -1005,6 +953,7 @@ export class ConsoleStore implements ConsoleActions {
 
       case 'permission_requested': {
         const payload = event.payload;
+        marks.markPendingApprovals();
         const existingIndex = state.pendingApprovals.findIndex(
           (approval) => approval.request_id === payload.request_id,
         );
@@ -1017,6 +966,7 @@ export class ConsoleStore implements ConsoleActions {
           (session) => session.session_id === payload.session_id,
         );
         if (sessionIndex >= 0) {
+          marks.markSessions();
           const count = state.pendingApprovals.filter(
             (approval) => approval.session_id === payload.session_id,
           ).length;
@@ -1056,6 +1006,7 @@ export class ConsoleStore implements ConsoleActions {
       case 'permission_resolved': {
         const payload = event.payload;
         this.clearApprovalActionIds(payload.request_id);
+        marks.markPendingApprovals();
         const target = state.pendingApprovals.find(
           (approval) => approval.request_id === payload.request_id,
         );
@@ -1067,6 +1018,7 @@ export class ConsoleStore implements ConsoleActions {
           (session) => session.session_id === sessionId,
         );
         if (sessionIndex >= 0) {
+          marks.markSessions();
           const count = state.pendingApprovals.filter(
             (approval) => approval.session_id === sessionId,
           ).length;
@@ -1087,6 +1039,7 @@ export class ConsoleStore implements ConsoleActions {
           };
         }
         if (payload.decision === 'expired_cancelled') {
+          marks.markSystemNotices();
           state.systemNotices = state.systemNotices
             .concat(
               createNotice({
@@ -1102,6 +1055,7 @@ export class ConsoleStore implements ConsoleActions {
       }
 
       case 'pool_metrics': {
+        marks.markMetrics();
         state.metrics = event.payload;
         state.metricsHistory = state.metricsHistory
           .concat(event.payload)
@@ -1113,23 +1067,34 @@ export class ConsoleStore implements ConsoleActions {
       }
 
       case 'conflict_update': {
+        marks.markConflicts();
         state.conflicts = event.payload.conflicts;
         break;
       }
 
       case 'sync_control': {
         const payload = event.payload;
-        // A gateway restart reopens the seq space below the last seen frame.
-        // Left undetected, every later frame is dropped as stale and the console
-        // freezes silently, so treat the rollback as a full resync trigger.
-        const replayToSeq = payload.to_seq;
-        if (
-          (payload.phase === 'replay_start' || payload.phase === 'replay_end') &&
-          typeof replayToSeq === 'number' &&
-          replayToSeq < state.lastSeq
-        ) {
-          state.lastSeq = replayToSeq;
+        // P0-6: detect gateway restart via boot_id change or seq rollback.
+        const restart = detectRestart({
+          previousBootId: state.bootId,
+          incomingBootId: payload.boot_id,
+          previousLastSeq: state.lastSeq,
+          fromSeq:
+            payload.phase === 'replay_start' || payload.phase === 'replay_end'
+              ? payload.from_seq
+              : undefined,
+          toSeq:
+            payload.phase === 'replay_start' || payload.phase === 'replay_end'
+              ? payload.to_seq
+              : undefined,
+        });
+        if (restart.nextBootId && restart.nextBootId !== state.bootId) {
+          state.bootId = restart.nextBootId;
+        }
+        if (restart.restartDetected) {
           restartDetected = true;
+          // Reset cursor so a restarted gateway is never masked by old seq.
+          state.lastSeq = restart.nextLastSeq !== null ? restart.nextLastSeq : 0;
         }
         if (payload.phase === 'replay_start') {
           state.connection = 'resyncing';
@@ -1143,6 +1108,7 @@ export class ConsoleStore implements ConsoleActions {
           state.resyncing = true;
           const message = englishText('stream.divider.gapExceeded');
           const dividerRef = i18nRef('stream.divider.gapExceeded');
+          marks.markSystemNotices();
           state.systemNotices = state.systemNotices
             .concat(
               createNotice({
@@ -1156,6 +1122,7 @@ export class ConsoleStore implements ConsoleActions {
             .slice(-50);
           const selected = state.selectedSessionId;
           if (selected) {
+            marks.markSessionEvents();
             const divider: ConsoleEvent = {
               seq_id: event.seq_id,
               ts_ms: event.ts_ms,
@@ -1196,21 +1163,19 @@ export class ConsoleStore implements ConsoleActions {
     this.teardownSocket();
     this.incoming = [];
     try {
-      const snapshot = await fetchSnapshot();
+      const snapshot = await this.fetchSnapshotOnce();
       if (!this.shouldRun) return;
       this.applySnapshot(snapshot, true);
     } catch (error) {
-      const detail = describeError(error);
-      this.addNotice({
-        kind: 'error',
-        message: 'Snapshot resync failed: ' + detail,
-        title: 'Gateway error',
-        titleRef: i18nRef('banner.gatewayError'),
-        messageRef: i18nRef('notice.resyncFailed', { error: detail }),
-      });
+      if (!this.shouldRun) return;
+      if (this.isUnauthorizedError(error)) {
+        this.markUnauthorized();
+        return;
+      }
+      this.describeSnapshotFailure(error, 'resync');
     } finally {
       this.resyncInFlight = false;
-      if (this.shouldRun) {
+      if (this.shouldRun && !this.state.authRequired) {
         this.teardownSocket();
         this.openSocket();
       }
@@ -1244,14 +1209,37 @@ export class ConsoleStore implements ConsoleActions {
         ? this.state.selectedSessionId
         : null;
 
-    // A resync snapshot supersedes the sticky "synced from snapshot" banner.
     const systemNotices = fromResync
       ? this.state.systemNotices.filter((notice) => notice.kind !== 'sync')
       : this.state.systemNotices;
 
+    // P0-4: prune caches for sessions removed by the snapshot (keep selected).
+    const pruned = pruneRemovedSessionCaches(
+      this.state.sessionEvents,
+      this.state.eventsHasMore,
+      this.state.eventsLoading,
+      seen,
+      selectedSessionId,
+    );
+    if (pruned.removedSessionIds.length > 0) {
+      this.eventAccessOrder = this.eventAccessOrder.filter(
+        (id) => !pruned.removedSessionIds.includes(id),
+      );
+    }
+    const prunedLoadingOlder = { ...this.state.loadingOlder };
+    for (const id of pruned.removedSessionIds) delete prunedLoadingOlder[id];
+
+    const snapshotBootId = snapshot.boot_id ?? snapshot.gateway_meta?.boot_id ?? null;
+    const previousBootId = this.state.bootId;
+    const bootChanged =
+      snapshotBootId !== null &&
+      previousBootId !== null &&
+      snapshotBootId !== previousBootId;
+
     const next: ConsoleState = {
       ...this.state,
       snapshotLoadedAt: Date.now(),
+      bootId: snapshotBootId ?? previousBootId,
       config: snapshot.config,
       gatewayMeta: snapshot.gateway_meta,
       metrics: lastMetric ?? this.state.metrics,
@@ -1261,29 +1249,49 @@ export class ConsoleStore implements ConsoleActions {
       batches: snapshot.batches ?? [],
       pendingApprovals: snapshot.pending_approvals ?? [],
       conflicts: snapshot.conflicts ?? [],
-      lastSeq: fromResync
-        ? snapshot.snapshot_seq
-        : Math.max(this.state.lastSeq, snapshot.snapshot_seq),
+      lastSeq:
+        fromResync || bootChanged
+          ? snapshot.snapshot_seq
+          : Math.max(this.state.lastSeq, snapshot.snapshot_seq),
       selectedSessionId,
+      sessionEvents: pruned.sessionEvents,
+      eventsHasMore: pruned.eventsHasMore,
+      eventsLoading: pruned.eventsLoading,
+      loadingOlder: prunedLoadingOlder,
       systemNotices,
     };
     this.commit(next);
   }
 
   async refreshSnapshot(): Promise<SnapshotResponse | null> {
+    this.patch(() => ({ snapshotLoading: true }));
     try {
-      const snapshot = await fetchSnapshot();
-      if (!this.shouldRun) return snapshot;
+      const snapshot = await this.fetchSnapshotOnce();
+      if (!this.shouldRun) {
+        this.patch(() => ({ snapshotLoading: false }));
+        return snapshot;
+      }
       this.applySnapshot(snapshot, false);
+      this.patch(() => ({ snapshotLoading: false, snapshotError: null }));
       return snapshot;
     } catch (error) {
+      this.patch(() => ({ snapshotLoading: false }));
+      if (this.isUnauthorizedError(error)) {
+        this.markUnauthorized();
+        return null;
+      }
+      const isTimeout = error instanceof ApiError && error.isTimeout;
       const detail = describeError(error);
       this.pushToast({
         kind: 'error',
-        title: 'Snapshot refresh failed',
-        titleRef: i18nRef('toast.snapshotRefreshFailed.title'),
+        title: isTimeout ? 'Snapshot request timed out' : 'Snapshot refresh failed',
+        titleRef: i18nRef(
+          isTimeout ? 'toast.snapshotTimeout.title' : 'toast.snapshotRefreshFailed.title',
+        ),
         message: detail,
-        messageRef: i18nRef('toast.errorDetail', { error: detail }),
+        messageRef: isTimeout
+          ? i18nRef('notice.snapshotTimeout', { timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
+          : i18nRef('toast.errorDetail', { error: detail }),
       });
       return null;
     }
@@ -1338,8 +1346,11 @@ export class ConsoleStore implements ConsoleActions {
           }
         : {}),
     }));
-    if (sessionId && this.state.sessionEvents[sessionId] === undefined) {
-      void this.loadSessionEvents(sessionId);
+    if (sessionId) {
+      this.touchEventSession(sessionId);
+      if (this.state.sessionEvents[sessionId] === undefined) {
+        void this.loadSessionEvents(sessionId);
+      }
     }
   };
 
@@ -1384,6 +1395,22 @@ export class ConsoleStore implements ConsoleActions {
     });
   };
 
+  /** Expand multiple batches in one commit (P1-2). */
+  expandBatches = (batchIds: string[]): void => {
+    if (batchIds.length === 0) return;
+    this.patch((state) => {
+      let changed = false;
+      const collapsedBatches = { ...state.collapsedBatches };
+      for (const batchId of batchIds) {
+        if (batchId && collapsedBatches[batchId] !== false) {
+          collapsedBatches[batchId] = false;
+          changed = true;
+        }
+      }
+      return changed ? { collapsedBatches } : {};
+    });
+  };
+
   loadSessionEvents = async (
     sessionId: string,
     options: LoadSessionEventsOptions = {},
@@ -1410,17 +1437,32 @@ export class ConsoleStore implements ConsoleActions {
 
     try {
       const response = await getSessionEvents(sessionId, query);
+      if (!this.shouldRun) return;
+      this.touchEventSession(sessionId);
       this.patch((state) => {
         const existing = state.sessionEvents[sessionId] ?? [];
         const bySeq = new Map<number, ConsoleEvent>();
         for (const item of response.events ?? []) bySeq.set(item.seq_id, item);
         for (const item of existing) bySeq.set(item.seq_id, item);
         const merged = Array.from(bySeq.values()).sort((left, right) => left.seq_id - right.seq_id);
+        const trimmedSessionEvents = {
+          ...state.sessionEvents,
+          [sessionId]: trimEventCache(merged),
+        };
+        const lru = trimGlobalEventCache(
+          trimmedSessionEvents,
+          this.eventAccessOrder,
+          state.selectedSessionId,
+          MAX_GLOBAL_CACHED_EVENTS,
+          MAX_GLOBAL_CACHED_TEXT_BYTES,
+        );
+        if (lru.evictedSessionIds.length > 0) {
+          this.eventAccessOrder = this.eventAccessOrder.filter(
+            (id) => !lru.evictedSessionIds.includes(id),
+          );
+        }
         return {
-          sessionEvents: {
-            ...state.sessionEvents,
-            [sessionId]: trimEventCache(merged),
-          },
+          sessionEvents: lru.sessionEvents,
           eventsHasMore: {
             ...state.eventsHasMore,
             [sessionId]: response.has_more ?? (response.events?.length ?? 0) >= (options.limit ?? 200),
@@ -1428,6 +1470,11 @@ export class ConsoleStore implements ConsoleActions {
         };
       });
     } catch (error) {
+      if (!this.shouldRun) return;
+      if (this.isUnauthorizedError(error)) {
+        this.markUnauthorized();
+        return;
+      }
       const detail = describeError(error);
       this.pushToast({
         kind: 'error',
@@ -1437,19 +1484,34 @@ export class ConsoleStore implements ConsoleActions {
         messageRef: i18nRef('toast.errorDetail', { error: detail }),
       });
     } finally {
-      this.patch((state) => ({
-        eventsLoading: { ...state.eventsLoading, [sessionId]: false },
-      }));
+      if (this.shouldRun) {
+        this.patch((state) => ({
+          eventsLoading: { ...state.eventsLoading, [sessionId]: false },
+        }));
+      }
     }
   };
 
   loadOlderEvents = async (sessionId: string): Promise<void> => {
-    const existing = this.state.sessionEvents[sessionId] ?? [];
-    const first = existing[0];
-    await this.loadSessionEvents(sessionId, {
-      beforeSeq: first ? first.seq_id : undefined,
-      force: true,
-    });
+    // P2-8: independent loadingOlder guard prevents concurrent older-page drops.
+    if (this.state.loadingOlder[sessionId]) return;
+    this.patch((state) => ({
+      loadingOlder: { ...state.loadingOlder, [sessionId]: true },
+    }));
+    try {
+      const existing = this.state.sessionEvents[sessionId] ?? [];
+      const first = existing[0];
+      await this.loadSessionEvents(sessionId, {
+        beforeSeq: first ? first.seq_id : undefined,
+        force: true,
+      });
+    } finally {
+      if (this.shouldRun) {
+        this.patch((state) => ({
+          loadingOlder: { ...state.loadingOlder, [sessionId]: false },
+        }));
+      }
+    }
   };
 
   /* ------------------------------ UI state ------------------------------ */
@@ -1955,89 +2017,83 @@ export function useSelectedSessionEvents(): ConsoleEvent[] {
   return useConsoleSelector((state) => selectSelectedSessionEvents(state));
 }
 
+export function useAuthState(): AuthState {
+  return useConsoleSelector((state) => state.authState);
+}
+
 /* ----------------------------------------------------------------------------
-   Pure selectors for useConsoleSelector
+   Pure selectors for useConsoleSelector (delegating to storeLogic.ts)
    -------------------------------------------------------------------------- */
 
-const EMPTY_EVENTS: ConsoleEvent[] = [];
-
 export function selectVisibleSessions(state: ConsoleState): SessionSummary[] {
-  const filter = state.filter;
-  const search = filter.search.trim().toLowerCase();
-  const conflictIds = filter.conflictOnly
-    ? new Set(state.conflicts.flatMap((conflict) => conflict.session_ids))
-    : null;
-
-  return state.sessions.filter((session) => {
-    if (filter.statuses.length > 0 && !filter.statuses.includes(session.status)) return false;
-    if (filter.mode !== 'all' && session.mode !== filter.mode) return false;
-    if (filter.batchId && session.batch_id !== filter.batchId) return false;
-    if (filter.cwdPrefix && !session.cwd.startsWith(filter.cwdPrefix)) return false;
-    if (conflictIds && !conflictIds.has(session.session_id)) return false;
-    if (!search) return true;
-    const haystack = [
-      session.session_id,
-      session.label ?? '',
-      session.cwd,
-      session.workspace_key,
-      session.active_tool ?? '',
-      session.prompt_preview,
-      session.last_summary,
-      session.model,
-    ]
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(search);
-  });
+  return selectVisibleSessionsFromLogic(state.sessions, state.filter, state.conflicts);
 }
 
 export function selectSelectedSession(state: ConsoleState): SessionSummary | null {
-  if (!state.selectedSessionId) return null;
-  return state.sessions.find((session) => session.session_id === state.selectedSessionId) ?? null;
+  return selectSelectedSessionFromLogic(state.sessions, state.selectedSessionId);
 }
 
 export function selectSelectedSessionEvents(state: ConsoleState): ConsoleEvent[] {
-  if (!state.selectedSessionId) return EMPTY_EVENTS;
-  return state.sessionEvents[state.selectedSessionId] ?? EMPTY_EVENTS;
+  return selectSelectedSessionEventsFromLogic(state.sessionEvents, state.selectedSessionId);
 }
 
 export function selectPendingApprovalCount(state: ConsoleState): number {
-  return state.pendingApprovals.length;
+  return selectPendingApprovalCountFromLogic(state.pendingApprovals);
 }
 
 export function selectDrainState(state: ConsoleState): DrainState | null {
-  if (!state.metrics) return null;
-  const targetMax = state.config?.max_concurrency ?? state.metrics.max_concurrency;
-  const running = state.metrics.running;
-  return {
-    running,
-    maxConcurrency: state.metrics.max_concurrency,
-    targetMax,
-    draining: state.metrics.draining || running > targetMax,
-    drainingExcess: Math.max(
-      state.metrics.draining_excess,
-      running - targetMax,
-      0,
-    ),
-  };
+  return selectDrainStateFromLogic(state.metrics, state.config?.max_concurrency);
 }
 
 export function selectWorkerStatusCounts(state: ConsoleState): Record<WorkerStatus, number> {
-  const counts = Object.fromEntries(WORKER_STATUSES.map((status) => [status, 0])) as Record<
-    WorkerStatus,
-    number
-  >;
-  for (const session of state.sessions) {
-    counts[session.status] = (counts[session.status] ?? 0) + 1;
-  }
-  return counts;
+  return selectWorkerStatusCountsFromLogic(state.sessions);
 }
 
 export function selectActiveSessionCount(state: ConsoleState): number {
-  return state.sessions.filter((session) => isActiveStatus(session.status)).length;
+  return selectActiveSessionCountFromLogic(state.sessions);
 }
 
 export function selectTerminalSessionCount(state: ConsoleState): number {
-  return state.sessions.filter((session) => isTerminalStatus(session.status)).length;
+  return selectTerminalSessionCountFromLogic(state.sessions);
+}
+
+export function selectAuthState(state: ConsoleState): AuthState {
+  return state.authState;
+}
+
+export function selectSessions(state: ConsoleState): SessionSummary[] {
+  return state.sessions;
+}
+
+export function selectBatches(state: ConsoleState): BatchSummary[] {
+  return state.batches;
+}
+
+export function selectConflicts(state: ConsoleState): ConflictGroup[] {
+  return state.conflicts;
+}
+
+export function selectMetrics(state: ConsoleState): PoolMetrics | null {
+  return state.metrics;
+}
+
+export function selectMetricsRing(state: ConsoleState): PoolMetrics[] {
+  return state.metricsRing;
+}
+
+export function selectGatewayMeta(state: ConsoleState): GatewayMeta | null {
+  return state.gatewayMeta;
+}
+
+export function selectConfig(state: ConsoleState): GatewayConfig | null {
+  return state.config;
+}
+
+export function selectFilter(state: ConsoleState): SessionFilter {
+  return state.filter;
+}
+
+export function selectConnection(state: ConsoleState): ConnectionStatus {
+  return state.connection;
 }
 

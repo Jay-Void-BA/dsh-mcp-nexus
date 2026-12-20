@@ -9,6 +9,19 @@ pub const APPROVAL_DECISION_ALLOW_ONCE: &str = "allow_once";
 pub const APPROVAL_DECISION_REJECT_ONCE: &str = "reject_once";
 pub const HEALTH_STATUS_OK: &str = "ok";
 
+pub const STOP_REASON_END_TURN: &str = "end_turn";
+pub const STOP_REASON_MAX_TOKENS: &str = "max_tokens";
+pub const STOP_REASON_MAX_TURN_REQUESTS: &str = "max_turn_requests";
+pub const STOP_REASON_REFUSAL: &str = "refusal";
+pub const STOP_REASON_CANCELLED: &str = "cancelled";
+
+pub const EXIT_REASON_TRUNCATED_INCOMPLETE: &str = "truncated_incomplete";
+pub const EXIT_REASON_EMPTY_OUTPUT: &str = "empty_output";
+
+pub const MAX_BATCH_TASKS: usize = 64;
+pub const MAX_JSONRPC_BATCH_ITEMS: usize = 64;
+pub const MAX_STDOUT_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkerStatus {
@@ -62,6 +75,24 @@ pub struct SessionSummary {
     pub duration_ms: i64,
     pub prompt_preview: String,
     pub last_summary: String,
+    #[serde(default)]
+    pub last_thought_preview: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub truncated_incomplete: bool,
+    #[serde(default)]
+    pub continuation_rounds: u32,
+    #[serde(default)]
+    pub auto_continue_rounds: u32,
+    #[serde(default)]
+    pub auto_continue_active: bool,
+    #[serde(default)]
+    pub thought_chars: u64,
+    #[serde(default)]
+    pub message_chars: u64,
+    #[serde(default)]
+    pub auth_enabled: bool,
     pub active_tool: Option<String>,
     pub active_turn_id: Option<String>,
     pub tool_call_count: u32,
@@ -163,6 +194,8 @@ pub struct WsEnvelope {
 pub struct GatewayMeta {
     pub server: String,
     pub version: String,
+    #[serde(default)]
+    pub boot_id: String,
     pub bind_addr: String,
     pub pid: u32,
     pub started_at_ms: i64,
@@ -178,6 +211,8 @@ pub struct GatewayMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSnapshot {
     pub snapshot_seq: u64,
+    #[serde(default)]
+    pub boot_id: String,
     pub config: RuntimeConfig,
     pub metrics_history_60s: Vec<PoolMetrics>,
     pub sessions_active: Vec<SessionSummary>,
@@ -350,6 +385,8 @@ pub struct EventsQuery {
 pub struct HealthResponse {
     pub status: String,
     pub version: String,
+    #[serde(default)]
+    pub boot_id: String,
     pub pid: u32,
     pub started_at_ms: i64,
     pub uptime_ms: i64,

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -67,16 +68,20 @@ impl UpstreamProbeStats {
             .samples
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        samples.push_back(ProbeSample {
-            at: now,
-            latency_ms,
-            status: status_code,
-        });
-        prune_probe_samples(&mut samples, now);
-        while samples.len() > MAX_PROBE_SAMPLES {
-            samples.pop_front();
-        }
+        push_probe_sample(&mut samples, latency_ms, status_code);
+    }
+
+    fn record_and_snapshot(
+        &self,
+        latency_ms: u64,
+        status_code: Option<u16>,
+    ) -> UpstreamProbeSnapshot {
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        push_probe_sample(&mut samples, latency_ms, status_code);
+        compute_probe_snapshot(&samples)
     }
 
     pub fn snapshot(&self) -> UpstreamProbeSnapshot {
@@ -117,8 +122,7 @@ impl UpstreamProbeStats {
         let started = Instant::now();
         let (status_code, error) = probe_upstream_http(upstream_url).await;
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.record_upstream_sample(latency_ms, status_code);
-        let stats = self.snapshot();
+        let stats = self.record_and_snapshot(latency_ms, status_code);
         UpstreamProbeResult {
             upstream_url: upstream_url.to_string(),
             healthy: stats.healthy,
@@ -137,6 +141,23 @@ fn prune_probe_samples(samples: &mut VecDeque<ProbeSample>, now: Instant) {
         } else {
             break;
         }
+    }
+}
+
+fn push_probe_sample(
+    samples: &mut VecDeque<ProbeSample>,
+    latency_ms: u64,
+    status_code: Option<u16>,
+) {
+    let now = Instant::now();
+    samples.push_back(ProbeSample {
+        at: now,
+        latency_ms,
+        status: status_code,
+    });
+    prune_probe_samples(samples, now);
+    while samples.len() > MAX_PROBE_SAMPLES {
+        samples.pop_front();
     }
 }
 
@@ -198,8 +219,13 @@ async fn probe_upstream_http(upstream_url: &str) -> (Option<u16>, Option<String>
                 )
             })?;
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            target.request_path, target.host_header, UPSTREAM_USER_AGENT
+            concat!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n",
+                "Accept: application/json\r\nConnection: close\r\n\r\n"
+            ),
+            target.request_path,
+            target.host_header,
+            UPSTREAM_USER_AGENT
         );
         stream
             .write_all(request.as_bytes())
@@ -362,16 +388,38 @@ fn parse_upstream_port(raw: &str) -> Result<u16, String> {
     Ok(port)
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct ProcessResourceSample {
     pub rss_mb: f64,
     pub open_fds: u64,
     pub fd_limit: u64,
 }
 
+#[derive(Debug)]
+struct ResourceCacheState {
+    latest: ProcessResourceSample,
+    refresh_pending: bool,
+    last_refresh: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct ResourceRequest {
+    cache: Weak<Mutex<ResourceCacheState>>,
+    gateway_pid: u32,
+    worker_pids: Vec<u32>,
+}
+
+// `collect` only reads this cache and enqueues one coalesced refresh per tick;
+// the single sampler thread performs all potentially slow `/proc`/libproc IO.
+const RESOURCE_REFRESH_INTERVAL: Duration = Duration::from_millis(900);
+static RESOURCE_REQUEST_TX: OnceLock<Mutex<Option<(u64, mpsc::Sender<ResourceRequest>)>>> =
+    OnceLock::new();
+static RESOURCE_SENDER_GEN: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct ProcessResourceCollector {
     gateway_pid: u32,
+    cache: Arc<Mutex<ResourceCacheState>>,
 }
 
 impl Default for ProcessResourceCollector {
@@ -382,13 +430,30 @@ impl Default for ProcessResourceCollector {
 
 impl ProcessResourceCollector {
     pub fn new() -> Self {
-        Self {
-            gateway_pid: std::process::id(),
-        }
+        Self::with_gateway_pid(std::process::id())
     }
 
     pub fn with_gateway_pid(gateway_pid: u32) -> Self {
-        Self { gateway_pid }
+        let rss_mb = if gateway_pid == 0 {
+            0.0
+        } else {
+            rss_mb_for_pids(&[gateway_pid])
+        };
+        let initial = ProcessResourceSample {
+            rss_mb,
+            open_fds: 0,
+            fd_limit: fd_limit_value(),
+        };
+        let collector = Self {
+            gateway_pid,
+            cache: Arc::new(Mutex::new(ResourceCacheState {
+                latest: initial,
+                refresh_pending: false,
+                last_refresh: None,
+            })),
+        };
+        collector.request_and_latest(&[]);
+        collector
     }
 
     pub fn gateway_pid(&self) -> u32 {
@@ -396,44 +461,203 @@ impl ProcessResourceCollector {
     }
 
     pub fn collect(&self, worker_pids: &[u32]) -> ProcessResourceSample {
-        ProcessResourceSample {
-            rss_mb: self.rss_mb(worker_pids),
-            open_fds: self.open_fds(),
-            fd_limit: self.fd_limit(),
-        }
+        self.request_and_latest(worker_pids)
     }
 
     pub fn rss_mb(&self, worker_pids: &[u32]) -> f64 {
-        let mut pids: Vec<u32> = Vec::with_capacity(worker_pids.len() + 1);
-        if self.gateway_pid != 0 {
-            pids.push(self.gateway_pid);
-        }
-        for pid in worker_pids {
-            if *pid != 0 && !pids.contains(pid) {
-                pids.push(*pid);
-            }
-        }
-        if pids.is_empty() {
-            return 0.0;
-        }
-        rss_mb_for_pids(&pids)
+        self.request_and_latest(worker_pids).rss_mb
     }
 
     pub fn open_fds(&self) -> u64 {
-        open_fd_count()
+        self.latest_sample().open_fds
     }
 
     pub fn fd_limit(&self) -> u64 {
-        fd_limit_value()
+        self.latest_sample().fd_limit
+    }
+
+    fn latest_sample(&self) -> ProcessResourceSample {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.latest
+    }
+
+    fn request_and_latest(&self, worker_pids: &[u32]) -> ProcessResourceSample {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stale = cache
+            .last_refresh
+            .is_none_or(|last| last.elapsed() >= RESOURCE_REFRESH_INTERVAL);
+        if cache.refresh_pending || !stale {
+            return cache.latest;
+        }
+        cache.refresh_pending = true;
+        let request = ResourceRequest {
+            cache: Arc::downgrade(&self.cache),
+            gateway_pid: self.gateway_pid,
+            worker_pids: worker_pids.to_vec(),
+        };
+        let latest = cache.latest;
+        drop(cache);
+        if let Some((gen, sender)) = resource_request_sender() {
+            if sender.send(request).is_ok() {
+                return latest;
+            }
+            clear_resource_request_sender(gen);
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.refresh_pending = false;
+        latest
     }
 }
 
-#[cfg(unix)]
-fn rss_mb_for_pids(pids: &[u32]) -> f64 {
-    if let Some(rss_mb) = rss_mb_via_ps(pids) {
-        return rss_mb;
+impl ResourceRequest {
+    fn execute(self) {
+        let Some(shared) = self.cache.upgrade() else {
+            return;
+        };
+        let sample = sample_resources(self.gateway_pid, &self.worker_pids);
+        let mut cache = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.latest = sample;
+        cache.refresh_pending = false;
+        cache.last_refresh = Some(Instant::now());
     }
-    current_process_rss_mb()
+}
+
+fn resource_request_sender() -> Option<(u64, mpsc::Sender<ResourceRequest>)> {
+    let slot = RESOURCE_REQUEST_TX.get_or_init(|| Mutex::new(None));
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((gen, sender)) = slot.as_ref() {
+        return Some((*gen, sender.clone()));
+    }
+    let (sender, receiver) = mpsc::channel();
+    let spawn = std::thread::Builder::new()
+        .name("dsh-resource-sampler".to_string())
+        .spawn(move || {
+            while let Ok(request) = receiver.recv() {
+                request.execute();
+            }
+        });
+    match spawn {
+        Ok(_) => {
+            let gen = RESOURCE_SENDER_GEN.fetch_add(1, Ordering::Relaxed);
+            *slot = Some((gen, sender.clone()));
+            Some((gen, sender))
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to start resource sampler thread");
+            None
+        }
+    }
+}
+
+fn clear_resource_request_sender(dead_gen: u64) {
+    let Some(slot) = RESOURCE_REQUEST_TX.get() else {
+        return;
+    };
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|(gen, _)| *gen == dead_gen) {
+        *slot = None;
+    }
+}
+
+fn sample_resources(gateway_pid: u32, worker_pids: &[u32]) -> ProcessResourceSample {
+    let pids = collect_target_pids(gateway_pid, worker_pids);
+    let (rss_mb, open_fds) = if pids.is_empty() {
+        (0.0, 0)
+    } else {
+        (rss_mb_for_pids(&pids), open_fd_count_for_pids(&pids))
+    };
+    ProcessResourceSample {
+        rss_mb,
+        open_fds,
+        fd_limit: fd_limit_value(),
+    }
+}
+
+fn collect_target_pids(gateway_pid: u32, worker_pids: &[u32]) -> Vec<u32> {
+    let mut pids = Vec::with_capacity(worker_pids.len() + 1);
+    if gateway_pid != 0 {
+        pids.push(gateway_pid);
+    }
+    for pid in worker_pids {
+        if *pid != 0 && !pids.contains(pid) {
+            pids.push(*pid);
+        }
+    }
+    pids
+}
+
+#[cfg(target_os = "linux")]
+fn rss_mb_for_pids(pids: &[u32]) -> f64 {
+    let page_size = page_size_bytes();
+    let mut total_bytes = 0u64;
+    let mut parsed_any = false;
+    for pid in pids {
+        if let Some(bytes) = linux_process_rss_bytes(*pid, page_size) {
+            total_bytes = total_bytes.saturating_add(bytes);
+            parsed_any = true;
+        }
+    }
+    if parsed_any {
+        total_bytes as f64 / (1024.0 * 1024.0)
+    } else if pids.contains(&std::process::id()) {
+        current_process_rss_mb()
+    } else {
+        0.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rss_mb_for_pids(pids: &[u32]) -> f64 {
+    let mut total_bytes = 0u64;
+    let mut parsed_any = false;
+    for pid in pids {
+        let Ok(pid) = i32::try_from(*pid) else {
+            continue;
+        };
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V2,
+                &mut info as *mut _ as *mut libc::rusage_info_t,
+            )
+        };
+        if rc == 0 {
+            total_bytes = total_bytes.saturating_add(info.ri_phys_footprint);
+            parsed_any = true;
+        }
+    }
+    if parsed_any {
+        total_bytes as f64 / (1024.0 * 1024.0)
+    } else if pids.contains(&std::process::id()) {
+        current_process_rss_mb()
+    } else {
+        0.0
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rss_mb_for_pids(pids: &[u32]) -> f64 {
+    if pids.contains(&std::process::id()) {
+        current_process_rss_mb()
+    } else {
+        0.0
+    }
 }
 
 #[cfg(not(unix))]
@@ -441,36 +665,17 @@ fn rss_mb_for_pids(_pids: &[u32]) -> f64 {
     0.0
 }
 
-#[cfg(unix)]
-fn rss_mb_via_ps(pids: &[u32]) -> Option<f64> {
-    if pids.is_empty() {
-        return None;
-    }
-    let pid_list = pids
-        .iter()
-        .map(|pid| pid.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let output = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", pid_list.as_str()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut total_kb: u64 = 0;
-    let mut parsed_any = false;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Ok(kb) = line.trim().parse::<u64>() {
-            total_kb = total_kb.saturating_add(kb);
-            parsed_any = true;
-        }
-    }
-    if parsed_any {
-        Some(total_kb as f64 / 1024.0)
-    } else {
-        None
-    }
+#[cfg(target_os = "linux")]
+fn page_size_bytes() -> u64 {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(page_size).unwrap_or(4096).max(1)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_rss_bytes(pid: u32, page_size: u64) -> Option<u64> {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let resident_pages = statm.split_ascii_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(resident_pages.saturating_mul(page_size))
 }
 
 #[cfg(unix)]
@@ -488,11 +693,84 @@ fn current_process_rss_mb() -> f64 {
     }
 }
 
-fn open_fd_count() -> u64 {
+#[cfg(unix)]
+fn open_fd_count_for_pids(pids: &[u32]) -> u64 {
+    let mut total = 0u64;
+    for pid in pids {
+        total = total.saturating_add(open_fd_count_for_pid(*pid));
+    }
+    if total == 0 && pids.contains(&std::process::id()) {
+        return count_dev_fd();
+    }
+    total
+}
+
+#[cfg(unix)]
+fn count_dev_fd() -> u64 {
     match std::fs::read_dir("/dev/fd") {
         Ok(entries) => entries.filter_map(|entry| entry.ok()).count() as u64,
         Err(_) => 0,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn open_fd_count_for_pid(pid: u32) -> u64 {
+    match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(entries) => entries.filter_map(|entry| entry.ok()).count() as u64,
+        Err(_) => 0,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_fd_count_for_pid(pid: u32) -> u64 {
+    const MAX_PROC_FDS: usize = 16 * 1024;
+    let Ok(pid) = i32::try_from(pid) else {
+        return 0;
+    };
+    let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+    if fd_size == 0 {
+        return 0;
+    }
+    let mut capacity = 1024usize;
+    loop {
+        let buffer_len = capacity.saturating_mul(fd_size);
+        let Ok(buffer_len_i32) = i32::try_from(buffer_len) else {
+            return 0;
+        };
+        let mut buffer: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
+        buffer.resize_with(capacity, || unsafe { std::mem::zeroed() });
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                buffer.as_mut_ptr().cast(),
+                buffer_len_i32,
+            )
+        };
+        if rc <= 0 {
+            return 0;
+        }
+        let written = rc as usize;
+        if written < buffer_len || capacity >= MAX_PROC_FDS {
+            return (written / fd_size) as u64;
+        }
+        capacity = capacity.saturating_mul(2).min(MAX_PROC_FDS);
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn open_fd_count_for_pid(pid: u32) -> u64 {
+    if pid == std::process::id() {
+        count_dev_fd()
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn open_fd_count_for_pids(_pids: &[u32]) -> u64 {
+    0
 }
 
 #[cfg(unix)]

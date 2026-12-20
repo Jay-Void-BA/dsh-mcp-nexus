@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -16,7 +18,6 @@ import {
   ChevronUpIcon,
   CloseIcon,
   LockIcon,
-  SearchIcon,
   SyncIcon,
   WorkerStatusIcon,
   WorkersIcon,
@@ -25,17 +26,10 @@ import {
 import {
   DENSITY_LANE_HEIGHT,
   TOKENS,
-  WORKER_STATUS_ORDER,
   sessionContextUsed,
-  sessionPromptText,
-  sessionSummaryText,
-  sessionToolName,
   sessionWorkerId,
   workerStatusColor,
-  type BatchSummary,
-  type ConflictGroup,
-  type Density,
-  type TopologyMetrics,
+  type TopologySwimlanesProps,
   type WorkerSession,
   type WorkerStatus,
 } from "./types";
@@ -44,750 +38,54 @@ import {
   formatDuration,
   formatShortBatchId,
   formatShortSessionId,
-  translate,
   useI18n,
   type TranslationKey,
 } from "../i18n";
-import { useNexusStore } from "../store";
-
-export interface TopologySwimlanesProps {
-  sessions: readonly WorkerSession[];
-  metrics: TopologyMetrics;
-  density: Density;
-  batches?: readonly BatchSummary[];
-  conflicts?: readonly ConflictGroup[];
-  selectedSessionId?: string | null;
-  selectedSessionIds?: readonly string[];
-  onSelectSession: (sessionId: string) => void;
-  onSelectionChange?: (sessionIds: string[]) => void;
-  onCancelBatch?: (batchId: string, sessionIds: string[]) => void | Promise<void>;
-  onFilterStatus?: (status: WorkerStatus | "all") => void;
-  conflictFilterActive?: boolean;
-  onToggleConflictFilter?: () => void;
-  className?: string;
-  emptyMessage?: string;
-}
-
-interface BatchGroupView {
-  batchId: string;
-  sessions: WorkerSession[];
-  total: number;
-  finished: number;
-  approvals: number;
-  activeCount: number;
-  hasWriteRisk: boolean;
-}
-
-type TreeRow =
-  | {
-      kind: "batch";
-      key: string;
-      offset: number;
-      height: number;
-      group: BatchGroupView;
-      collapsed: boolean;
-    }
-  | {
-      kind: "session";
-      key: string;
-      offset: number;
-      height: number;
-      session: WorkerSession;
-      batchId: string | null;
-      depth: 1 | 2;
-      last: boolean;
-    };
+import { useConsoleActions, useConsoleSelector } from "../store";
+import {
+  AUTO_CONTINUE_MAX_ROUNDS,
+  OVERSCAN_ROWS,
+  ROOT_HEIGHT,
+  buildConflictMap,
+  buildTree,
+  contextTone,
+  findFirstVisible,
+  findLastVisible,
+  flattenNavigableSessionIds,
+  hasActiveSessions,
+  isSubagentTool,
+  lastPathSegment,
+  resolveTreeNavAction,
+  resolveSessionActivity,
+  sessionDiagnostics,
+  terminalStatus,
+  type BatchGroupView,
+  type TreeRow,
+  type TreeNavAction,
+} from "./treeModel";
 
 interface PendingCancel {
   batchId: string;
-  sessions: WorkerSession[];
-  source: "batch" | "selection";
+  /** Full batch id list from BatchSummary, not the upstream-filtered sessions. */
+  sessionIds: string[];
 }
 
-const BATCH_HEIGHT = 36;
-const ROOT_HEIGHT = 54;
-const OVERSCAN_ROWS = 4;
-const SUBAGENT_TOOL_NAMES = new Set([
-  "subagent",
-  "subagent_fork",
-  "invoke_subagent",
-]);
-
-function terminalStatus(status: WorkerStatus): boolean {
-  return status === "completed" || status === "error" || status === "cancelled";
-}
-
-function lastPathSegment(value: string): string {
-  const trimmed = value.replace(/[\\/]+$/, "");
-  if (!trimmed) return value;
-  const parts = trimmed.split(/[\\/]/).filter(Boolean);
-  if (parts.length === 0) return value;
-  const tail = parts[parts.length - 1] ?? value;
-  return parts.length > 1 ? `…/${tail}` : tail;
-}
-
-/** Full diagnostic text for an errored branch, most specific field first. */
-function sessionErrorDetail(session: WorkerSession): string {
-  if (session.status !== "error") return "";
-  if (session.error_message && session.error_message.trim().length > 0) {
-    return session.error_message;
-  }
-  if (session.error_code && session.error_code.trim().length > 0) {
-    return session.error_code;
-  }
-  if (session.exit_reason && session.exit_reason.trim().length > 0) {
-    return session.exit_reason;
-  }
-  return session.last_summary ?? "";
-}
-
-/** Concise single-line summary rendered inside the errored node card. */
-function sessionErrorSummary(session: WorkerSession): string {
-  const detail = sessionErrorDetail(session);
-  if (!detail) return "";
-  const line = detail.split(/\r?\n/).find((part) => part.trim().length > 0);
-  return line ? line.trim() : "";
-}
-
-
-
-function contextTone(percentUsed: number): string {
-  if (percentUsed >= 95) return TOKENS.signalRed;
-  if (percentUsed >= 85) return TOKENS.signalAmber;
-  return TOKENS.signalCyan;
-}
-
-function compareSessions(left: WorkerSession, right: WorkerSession): number {
-  if (left.status === "queued" && right.status === "queued") {
-    const leftRank = typeof left.queue_rank === "number"
-      ? left.queue_rank
-      : Number.POSITIVE_INFINITY;
-    const rightRank = typeof right.queue_rank === "number"
-      ? right.queue_rank
-      : Number.POSITIVE_INFINITY;
-    if (leftRank !== rightRank) return leftRank - rightRank;
-  }
-  if (left.started_at_ms !== right.started_at_ms) {
-    return left.started_at_ms - right.started_at_ms;
-  }
-  return left.session_id.localeCompare(right.session_id);
-}
-
-function findFirstVisible(rows: readonly TreeRow[], y: number): number {
-  let low = 0;
-  let high = rows.length - 1;
-  let result = rows.length;
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    const row = rows[mid];
-    if (!row) break;
-    if (row.offset + row.height >= y) {
-      result = mid;
-      high = mid - 1;
-    } else {
-      low = mid + 1;
-    }
-  }
-  return Math.min(result, rows.length);
-}
-
-function findLastVisible(rows: readonly TreeRow[], y: number): number {
-  let low = 0;
-  let high = rows.length - 1;
-  let result = -1;
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    const row = rows[mid];
-    if (!row) break;
-    if (row.offset <= y) {
-      result = mid;
-      low = mid + 1;
-    } else {
-      high = mid - 1;
-    }
-  }
-  return result;
-}
-
-function isSubagentTool(tool: string | null): boolean {
-  if (!tool) return false;
-  if (SUBAGENT_TOOL_NAMES.has(tool)) return true;
-  return tool.startsWith("subagent");
-}
-
-export function TopologySwimlanes({
-  sessions,
-  metrics,
-  density,
-  batches,
-  conflicts,
-  selectedSessionId,
-  selectedSessionIds,
-  onSelectSession,
-  onSelectionChange,
-  onCancelBatch,
-  onFilterStatus,
-  conflictFilterActive = false,
-  onToggleConflictFilter,
-  className,
-  emptyMessage,
-}: TopologySwimlanesProps) {
-  const { t, locale } = useI18n();
-  const {
-    collapsedBatches,
-    selectedSessionId: storeSelectedSessionId,
-    filter: storeFilter,
-    toggleBatchCollapsed,
-    setBatchCollapsed,
-    expandAllBatches,
-    collapseAllBatches,
-    ensureSessionVisible,
-    resetFilter,
-  } = useNexusStore();
-
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const scrollRaf = useRef<number | null>(null);
-  const dialogTitleId = useId();
-
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(420);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [internalSelected, setInternalSelected] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [query, setQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<WorkerStatus | "all">("all");
-  const [internalConflictOnly, setInternalConflictOnly] = useState(false);
-  const [pendingCancel, setPendingCancel] = useState<PendingCancel | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [dialogError, setDialogError] = useState(false);
-
-  const laneHeight = DENSITY_LANE_HEIGHT[density];
-  const activeSelectedId =
-    selectedSessionId !== undefined ? selectedSessionId : storeSelectedSessionId;
-  const selectedSet = useMemo(
-    () => (selectedSessionIds !== undefined
-      ? new Set(selectedSessionIds)
-      : internalSelected),
-    [selectedSessionIds, internalSelected],
-  );
-  const conflictOnly = conflictFilterActive || internalConflictOnly;
-
-  const batchSummaryById = useMemo(
-    () => new Map((batches ?? []).map((batch) => [batch.batch_id, batch])),
-    [batches],
-  );
-
-  const conflictBySession = useMemo(() => {
-    const map = new Map<string, "shared" | "write_risk">();
-    for (const group of conflicts ?? []) {
-      for (const sessionId of group.session_ids) {
-        const current = map.get(sessionId);
-        if (!current || group.severity === "write_risk") {
-          map.set(sessionId, group.severity);
+const TREE_CSS = `
+        .dsn-tree__activity--thought { color: var(--signal-cyan-text, #7DD3FC); font-style: italic; }
+        .dsn-tree__chip--truncated { border-color: var(--signal-amber, #FBBF24); background: var(--signal-amber-tint, #33240B); color: var(--signal-amber, #FBBF24); font-weight: 600; }
+        .dsn-tree__chip--continuing { border-color: var(--signal-cyan, #38BDF8); background: var(--signal-cyan-tint, #0C2538); color: var(--signal-cyan-text, #7DD3FC); font-weight: 600; }
+        .dsn-tree__chip--thought { border-color: var(--signal-cyan-tint, #0C2538); color: var(--signal-cyan-text, #7DD3FC); }
+        .dsn-tree__chip--summary { border-color: var(--border-subtle, #1F2A37); color: var(--text-secondary, #9FB0C4); }
+        .dsn-tree__status-strip {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex: 0 0 auto;
+          padding: 4px 10px;
+          border-bottom: 1px solid var(--border-subtle, #1F2A37);
+          background: var(--bg-surface, #111720);
         }
-      }
-    }
-    return map;
-  }, [conflicts]);
-
-  const searchIndexBySession = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const session of sessions) {
-      const conflict = session.conflict ?? conflictBySession.get(session.session_id) ?? "";
-      const statusKey = `status.${session.status}` as TranslationKey;
-      const shortStatusKey = `status.short.${session.status}` as TranslationKey;
-      const modeKey: TranslationKey = session.mode === "sync" ? "mode.sync" : "mode.batch";
-      map.set(
-        session.session_id,
-        [
-          session.session_id,
-          session.label ?? "",
-          session.batch_id ?? "",
-          session.cwd,
-          session.workspace_key,
-          session.worktree_path ?? "",
-          session.worktree_branch ?? "",
-          session.provider,
-          session.model,
-          session.prompt_preview,
-          session.last_summary,
-          session.active_tool ?? "",
-          session.exit_reason ?? "",
-          session.status,
-          translate("en", statusKey),
-          translate("zh-CN", statusKey),
-          translate("en", shortStatusKey),
-          translate("zh-CN", shortStatusKey),
-          session.mode,
-          translate("en", modeKey),
-          translate("zh-CN", modeKey),
-          conflict,
-        ].join("\u0000").toLowerCase(),
-      );
-    }
-    return map;
-  }, [sessions, conflictBySession]);
-
-  const normalizedQuery = query.trim().toLowerCase();
-  const filterActive = normalizedQuery.length > 0 || statusFilter !== "all" || conflictOnly;
-  const externalFilterActive =
-    storeFilter.search.trim().length > 0 ||
-    storeFilter.statuses.length > 0 ||
-    storeFilter.conflictOnly ||
-    storeFilter.mode !== "all" ||
-    storeFilter.batchId !== null ||
-    storeFilter.cwdPrefix.length > 0;
-
-  const filteredSessions = useMemo(() => {
-    return sessions.filter((session) => {
-      if (statusFilter !== "all" && session.status !== statusFilter) return false;
-      const conflict = session.conflict ?? conflictBySession.get(session.session_id);
-      if (conflictOnly && conflict !== "write_risk") return false;
-      if (!normalizedQuery) return true;
-      return (searchIndexBySession.get(session.session_id) ?? "").includes(normalizedQuery);
-    });
-  }, [sessions, statusFilter, conflictOnly, normalizedQuery, searchIndexBySession]);
-
-  const selectedSession = useMemo(
-    () => activeSelectedId
-      ? sessions.find((session) => session.session_id === activeSelectedId)
-      : undefined,
-    [sessions, activeSelectedId],
-  );
-  const selectedBatchId = selectedSession?.batch_id ?? null;
-  const pathTone = selectedSession?.status === "awaiting-approval" ? "amber" : "cyan";
-  const pathColor = pathTone === "amber"
-    ? TOKENS.signalAmber
-    : TOKENS.signalCyan;
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    const element = listRef.current;
-    if (!element) return;
-    const update = () => setViewportHeight(Math.max(120, element.clientHeight));
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!activeSelectedId) return;
-    ensureSessionVisible(activeSelectedId);
-  }, [activeSelectedId, ensureSessionVisible]);
-
-  useEffect(() => {
-    if (!filterActive && !externalFilterActive) return;
-    for (const session of filteredSessions) {
-      const batchId = session.batch_id;
-      if (batchId && collapsedBatches[batchId] === true) {
-        setBatchCollapsed(batchId, false);
-      }
-    }
-  }, [
-    filterActive,
-    externalFilterActive,
-    filteredSessions,
-    collapsedBatches,
-    setBatchCollapsed,
-  ]);
-
-  const { rows, groups, totalHeight } = useMemo(() => {
-    const groupMap = new Map<string, WorkerSession[]>();
-    const syncSessions: WorkerSession[] = [];
-    for (const session of filteredSessions) {
-      if (session.batch_id) {
-        const group = groupMap.get(session.batch_id);
-        if (group) group.push(session);
-        else groupMap.set(session.batch_id, [session]);
-      } else {
-        syncSessions.push(session);
-      }
-    }
-
-    const sortedBatchIds = [...groupMap.keys()].sort((leftId, rightId) => {
-      const leftSummary = batchSummaryById.get(leftId);
-      const rightSummary = batchSummaryById.get(rightId);
-      const leftSessions = groupMap.get(leftId) ?? [];
-      const rightSessions = groupMap.get(rightId) ?? [];
-      const leftCreated = leftSummary?.created_at_ms ??
-        Math.min(...leftSessions.map((session) => session.started_at_ms));
-      const rightCreated = rightSummary?.created_at_ms ??
-        Math.min(...rightSessions.map((session) => session.started_at_ms));
-      if (leftCreated !== rightCreated) return rightCreated - leftCreated;
-      return leftId.localeCompare(rightId);
-    });
-
-    const nextRows: TreeRow[] = [];
-    const nextGroups: BatchGroupView[] = [];
-    let offset = 0;
-
-    for (const batchId of sortedBatchIds) {
-      const groupSessions = [...(groupMap.get(batchId) ?? [])].sort(compareSessions);
-      if (groupSessions.length === 0) continue;
-      const summary = batchSummaryById.get(batchId);
-      const terminalCount = groupSessions.filter((session) =>
-        terminalStatus(session.status)
-      ).length;
-      const batchDone = groupSessions.reduce(
-        (max, session) => Math.max(max, session.batch_done ?? 0),
-        0,
-      );
-      const batchApprovals = groupSessions.reduce(
-        (max, session) => Math.max(max, session.batch_approvals ?? 0),
-        0,
-      );
-      const batchTotal = groupSessions.reduce(
-        (max, session) => Math.max(max, session.batch_total ?? 0),
-        0,
-      );
-      const group: BatchGroupView = {
-        batchId,
-        sessions: groupSessions,
-        total: Math.max(groupSessions.length, batchTotal, summary?.total ?? 0),
-        finished: Math.max(terminalCount, batchDone, summary?.completed ?? 0),
-        approvals: Math.max(
-          groupSessions.filter((session) => session.status === "awaiting-approval").length,
-          batchApprovals,
-          summary?.awaiting_approval ?? 0,
-        ),
-        activeCount: groupSessions.filter((session) => !terminalStatus(session.status)).length,
-        hasWriteRisk: groupSessions.some((session) =>
-          (session.conflict ?? conflictBySession.get(session.session_id)) === "write_risk"
-        ),
-      };
-      const collapsed = collapsedBatches[batchId] === true;
-      nextGroups.push(group);
-      nextRows.push({
-        kind: "batch",
-        key: `batch:${batchId}`,
-        offset,
-        height: BATCH_HEIGHT,
-        group,
-        collapsed,
-      });
-      offset += BATCH_HEIGHT;
-
-      if (!collapsed) {
-        groupSessions.forEach((session, index) => {
-          nextRows.push({
-            kind: "session",
-            key: `session:${session.session_id}:batch`,
-            offset,
-            height: laneHeight,
-            session,
-            batchId,
-            depth: 2,
-            last: index === groupSessions.length - 1,
-          });
-          offset += laneHeight;
-        });
-      }
-    }
-
-    const sortedSyncSessions = [...syncSessions].sort(compareSessions);
-    sortedSyncSessions.forEach((session, index) => {
-      nextRows.push({
-        kind: "session",
-        key: `session:${session.session_id}:sync`,
-        offset,
-        height: laneHeight,
-        session,
-        batchId: null,
-        depth: 1,
-        last: index === sortedSyncSessions.length - 1,
-      });
-      offset += laneHeight;
-    });
-
-    return { rows: nextRows, groups: nextGroups, totalHeight: offset };
-  }, [
-    filteredSessions,
-    batchSummaryById,
-    collapsedBatches,
-    laneHeight,
-    conflictBySession,
-  ]);
-
-  const batchIds = useMemo(() => groups.map((group) => group.batchId), [groups]);
-  const allCollapsed = batchIds.length > 0 &&
-    batchIds.every((batchId) => collapsedBatches[batchId] === true);
-
-  const overscanPx = laneHeight * OVERSCAN_ROWS;
-  const firstVisible = useMemo(
-    () => findFirstVisible(rows, Math.max(0, scrollTop - overscanPx)),
-    [rows, scrollTop, overscanPx],
-  );
-  const lastVisible = useMemo(
-    () => findLastVisible(rows, scrollTop + viewportHeight + overscanPx),
-    [rows, scrollTop, viewportHeight, overscanPx],
-  );
-  const visibleRows = rows.slice(
-    Math.max(0, firstVisible - 2),
-    Math.min(rows.length, lastVisible + 3),
-  );
-
-  const selectedRow = useMemo(() => {
-    if (!activeSelectedId) return undefined;
-    return rows.find(
-      (entry) =>
-        entry.kind === "session" &&
-        entry.session.session_id === activeSelectedId,
-    );
-  }, [rows, activeSelectedId]);
-  const selectedOffset = selectedRow?.offset ?? null;
-  const selectedRowHeight = selectedRow?.height ?? laneHeight;
-
-  const isOnSelectedPath = (row: TreeRow): boolean => {
-    if (selectedOffset === null || row.offset >= selectedOffset) return false;
-    if (row.kind === "batch") {
-      return selectedBatchId !== null && row.group.batchId === selectedBatchId;
-    }
-    // Only the selected leaf and its parent batch form the active path. Every
-    // unrelated batch/sync leaf above the selection must keep the neutral line.
-    return row.session.session_id === activeSelectedId;
-  };
-
-  useEffect(() => {
-    if (selectedOffset === null) return;
-    const element = listRef.current;
-    if (!element) return;
-    const viewBottom = element.scrollTop + element.clientHeight;
-    if (selectedOffset < element.scrollTop || selectedOffset + selectedRowHeight > viewBottom) {
-      element.scrollTop = Math.max(0, selectedOffset - 8);
-    }
-  }, [selectedOffset, selectedRowHeight]);
-
-  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
-    const element = event.currentTarget;
-    if (scrollRaf.current !== null) return;
-    scrollRaf.current = requestAnimationFrame(() => {
-      scrollRaf.current = null;
-      setScrollTop(element.scrollTop);
-    });
-  };
-
-  const toggleSelected = (sessionId: string) => {
-    const next = new Set(selectedSet);
-    if (next.has(sessionId)) next.delete(sessionId);
-    else next.add(sessionId);
-    if (selectedSessionIds === undefined) setInternalSelected(next);
-    onSelectionChange?.([...next]);
-  };
-
-  const clearSelection = () => {
-    if (selectedSessionIds === undefined) setInternalSelected(new Set());
-    onSelectionChange?.([]);
-  };
-
-  const toggleConflictFilter = () => {
-    if (onToggleConflictFilter) {
-      onToggleConflictFilter();
-      setInternalConflictOnly(false);
-    } else {
-      setInternalConflictOnly((value) => !value);
-    }
-  };
-
-  const applyStatusFilter = (status: WorkerStatus | "all") => {
-    setStatusFilter(status);
-    onFilterStatus?.(status);
-  };
-
-  const resetFilters = () => {
-    setQuery("");
-    setStatusFilter("all");
-    setInternalConflictOnly(false);
-    if (conflictFilterActive) onToggleConflictFilter?.();
-    resetFilter();
-    onFilterStatus?.("all");
-  };
-
-  const toggleAllBatches = () => {
-    if (batchIds.length === 0) return;
-    if (allCollapsed) expandAllBatches();
-    else collapseAllBatches(batchIds);
-  };
-
-  const selectedWorkerSessions = useMemo(
-    () => sessions.filter((session) => selectedSet.has(session.session_id)),
-    [sessions, selectedSet],
-  );
-  const selectedBatchForCancel = useMemo(() => {
-    if (selectedWorkerSessions.length < 2) return null;
-    const batchId = selectedWorkerSessions[0]?.batch_id;
-    if (!batchId) return null;
-    return selectedWorkerSessions.every((session) => session.batch_id === batchId)
-      ? batchId
-      : null;
-  }, [selectedWorkerSessions]);
-  const canCancelSelected = selectedBatchForCancel !== null && Boolean(onCancelBatch);
-
-  const openBatchCancel = (group: BatchGroupView) => {
-    setDialogError(false);
-    setPendingCancel({
-      batchId: group.batchId,
-      sessions: group.sessions.filter((session) => !terminalStatus(session.status)),
-      source: "batch",
-    });
-  };
-
-  const openSelectionCancel = () => {
-    if (!selectedBatchForCancel) return;
-    setDialogError(false);
-    setPendingCancel({
-      batchId: selectedBatchForCancel,
-      sessions: selectedWorkerSessions,
-      source: "selection",
-    });
-  };
-
-  const closeDialog = () => {
-    setPendingCancel(null);
-    setDialogError(false);
-  };
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (pendingCancel && !dialog.open) {
-      try {
-        dialog.showModal();
-      } catch {
-        /* Older WebKit builds may reject showModal on detached nodes. */
-      }
-    } else if (!pendingCancel && dialog.open) {
-      dialog.close();
-    }
-  }, [pendingCancel]);
-
-  const confirmCancel = async () => {
-    if (!pendingCancel || !onCancelBatch) return;
-    const target = pendingCancel;
-    setCancelling(true);
-    setDialogError(false);
-    try {
-      await onCancelBatch(
-        target.batchId,
-        target.sessions.map((session) => session.session_id),
-      );
-      setPendingCancel(null);
-      clearSelection();
-    } catch {
-      setDialogError(true);
-    } finally {
-      setCancelling(false);
-    }
-  };
-
-  const focusBatchRow = (batchId: string) => {
-    const row = rows.find(
-      (entry) => entry.kind === "batch" && entry.group.batchId === batchId,
-    );
-    if (row && listRef.current) {
-      listRef.current.scrollTop = Math.max(0, row.offset - 8);
-    }
-    window.setTimeout(() => {
-      const root = listRef.current;
-      if (!root) return;
-      const target = [...root.querySelectorAll<HTMLElement>("[data-batch-id]")]
-        .find((element) => element.dataset.batchId === batchId);
-      target?.focus();
-    }, 0);
-  };
-
-  const isImeEvent = (event: ReactKeyboardEvent<HTMLElement>): boolean =>
-    event.nativeEvent.isComposing ||
-    event.keyCode === 229 ||
-    event.key === "Process";
-
-  const onRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.target !== event.currentTarget || isImeEvent(event)) return;
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      toggleAllBatches();
-    } else if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      collapseAllBatches(batchIds);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      expandAllBatches();
-    }
-  };
-
-  const onBatchKeyDown = (
-    event: ReactKeyboardEvent<HTMLDivElement>,
-    group: BatchGroupView,
-    collapsed: boolean,
-  ) => {
-    if (event.target !== event.currentTarget || isImeEvent(event)) return;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      event.stopPropagation();
-      setBatchCollapsed(group.batchId, true);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (collapsed) setBatchCollapsed(group.batchId, false);
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      event.stopPropagation();
-      toggleBatchCollapsed(group.batchId);
-    }
-  };
-
-  const onLeafKeyDown = (
-    event: ReactKeyboardEvent<HTMLDivElement>,
-    session: WorkerSession,
-  ) => {
-    if (event.target !== event.currentTarget || isImeEvent(event)) return;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!session.batch_id) return;
-      setBatchCollapsed(session.batch_id, true);
-      focusBatchRow(session.batch_id);
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      event.stopPropagation();
-      onSelectSession(session.session_id);
-    }
-  };
-
-  const rootMetrics = t("tree.root.metrics", {
-    running: metrics.running,
-    max: Math.max(1, metrics.max_concurrency),
-    queued: metrics.queued,
-    rate: metrics.throughput_per_min.toFixed(1),
-  });
-  const rootToggleLabel = t(allCollapsed ? "tree.expandAll" : "tree.collapseAll");
-  const selectedCount = selectedWorkerSessions.length;
-  const cancelSelectionTitle = selectedBatchForCancel
-    ? t("lanes.cancelSelectedTitle.valid", {
-        batch: formatShortBatchId(selectedBatchForCancel),
-      })
-    : t("lanes.cancelSelectedTitle.invalid");
-
-  return (
-    <section
-      className={`dsn-tree${className ? ` ${className}` : ""}`}
-      data-density={density}
-      aria-label={t("tree.aria")}
-    >
-      <style>{`
+        .dsn-tree__status-strip .dsn-tree__count { margin-left: 0; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .dsn-tree {
           display: flex;
           flex-direction: column;
@@ -865,63 +163,6 @@ export function TopologySwimlanes({
           cursor: pointer;
         }
         .dsn-tree__root-toggle:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
-        .dsn-tree__toolbar {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          flex: 0 0 auto;
-          flex-wrap: wrap;
-          padding: 6px 10px;
-          border-bottom: 1px solid var(--border-subtle, #1F2A37);
-          background: var(--bg-surface, #111720);
-        }
-        .dsn-tree__search {
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          flex: 1 1 190px;
-          min-width: 150px;
-          height: 26px;
-          padding: 0 7px;
-          border: 1px solid var(--border-control, #5A718F);
-          border-radius: var(--radius-xs, 2px);
-          background: var(--bg-surface-inset, #080C10);
-          color: var(--text-muted, #8A9DB2);
-        }
-        .dsn-tree__search input { flex: 1 1 auto; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text-primary, #E6EDF5); font-size: 12px; }
-        .dsn-tree__search input::placeholder { color: var(--text-muted, #8A9DB2); }
-        .dsn-tree__select {
-          height: 26px;
-          flex: 0 0 auto;
-          padding: 0 6px;
-          border: 1px solid var(--border-subtle, #1F2A37);
-          border-radius: var(--radius-xs, 2px);
-          background: var(--bg-surface-inset, #080C10);
-          color: var(--text-secondary, #9FB0C4);
-          font-size: 11px;
-          cursor: pointer;
-        }
-        .dsn-tree__toolbar-button {
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          flex: 0 0 auto;
-          height: 26px;
-          padding: 0 8px;
-          border: 1px solid var(--border-subtle, #1F2A37);
-          border-radius: var(--radius-xs, 2px);
-          background: transparent;
-          color: var(--text-muted, #8A9DB2);
-          font-size: 11px;
-          white-space: nowrap;
-          cursor: pointer;
-        }
-        .dsn-tree__toolbar-button:hover { background: var(--bg-hover, #1D2836); color: var(--text-primary, #E6EDF5); }
-        .dsn-tree__toolbar-button[aria-pressed="true"] { border-color: var(--signal-orange, #FB923C); background: var(--signal-orange-tint, #361E0D); color: var(--signal-orange, #FB923C); }
-        .dsn-tree__toolbar-button--danger { border-color: var(--border-default, #2D3B4E); color: var(--text-secondary, #9FB0C4); }
-        .dsn-tree__toolbar-button--danger:hover:not(:disabled) { border-color: var(--signal-red, #F87171); color: var(--signal-red, #F87171); background: var(--signal-red-tint, #3B1219); }
-        .dsn-tree__toolbar-button:disabled { opacity: 0.45; cursor: not-allowed; }
-        .dsn-tree__count { flex: 0 0 auto; margin-left: auto; color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .dsn-tree__viewport {
           position: relative;
           flex: 1 1 auto;
@@ -1175,76 +416,940 @@ export function TopologySwimlanes({
         .dsn-tree__dialog-button:disabled { opacity: 0.55; cursor: not-allowed; }
         @media (max-width: 1279px) {
           .dsn-tree__root-bridge { max-width: 210px; }
-          .dsn-tree__count { display: none; }
+
         }
         @media (max-width: 1023px) {
-          .dsn-tree__toolbar { gap: 4px; }
           .dsn-tree__batch-progress { display: none; }
           .dsn-tree__batch-cancel { padding: 0 4px; }
         }
         @media (prefers-reduced-motion: reduce) {
           .dsn-tree * { scroll-behavior: auto; }
         }
-      `}</style>
+      `;
 
-      <div className="dsn-tree__toolbar">
-        <label className="dsn-tree__search">
-          <SearchIcon size={12} aria-hidden="true" />
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t("lanes.searchPlaceholder")}
-            aria-label={t("lanes.searchAria")}
-          />
-        </label>
-        <select
-          className="dsn-tree__select"
-          value={statusFilter}
-          aria-label={t("lanes.filterLabel")}
-          onChange={(event) =>
-            applyStatusFilter(event.target.value as WorkerStatus | "all")}
+interface BatchRowProps {
+  row: Extract<TreeRow, { kind: "batch" }>;
+  isActivePath: boolean;
+  isPathTrunk: boolean;
+  pathTone: string;
+  canCancel: boolean;
+  onToggle: (batchId: string) => void;
+  onCancel: (group: BatchGroupView) => void;
+  onKeyDown: (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    group: BatchGroupView,
+    collapsed: boolean,
+  ) => void;
+}
+
+const BatchRow = memo(function BatchRow({
+  row,
+  isActivePath,
+  isPathTrunk,
+  pathTone,
+  canCancel,
+  onToggle,
+  onCancel,
+  onKeyDown,
+}: BatchRowProps) {
+  const { t } = useI18n();
+  const group = row.group;
+  const shortBatchId = formatShortBatchId(group.batchId);
+  const cancelAria = t(
+    group.activeCount === 1
+      ? "tree.batch.cancelAria.one"
+      : "tree.batch.cancelAria.other",
+    { batch: shortBatchId, count: group.activeCount },
+  );
+  const toggleLabel = t(
+    row.collapsed ? "tree.batch.expandAria" : "tree.batch.collapseAria",
+    { batch: shortBatchId },
+  );
+  return (
+    <div
+      className={`dsn-tree__batch${isActivePath ? " is-active-path" : ""}`}
+      style={{ top: row.offset, height: row.height }}
+      role="treeitem"
+      aria-level={2}
+      aria-expanded={!row.collapsed}
+      data-batch-id={group.batchId}
+      data-path-tone={pathTone}
+      data-path-trunk={isPathTrunk ? "true" : undefined}
+      tabIndex={0}
+      onClick={() => onToggle(group.batchId)}
+      onKeyDown={(event) => onKeyDown(event, group, row.collapsed)}
+    >
+      <button
+        type="button"
+        className="dsn-tree__chevron"
+        onClick={(event) => {
+          event.stopPropagation();
+          onToggle(group.batchId);
+        }}
+        aria-label={toggleLabel}
+        title={toggleLabel}
+      >
+        {row.collapsed
+          ? <ChevronRightIcon size={12} aria-hidden="true" />
+          : <ChevronDownIcon size={12} aria-hidden="true" />}
+      </button>
+      <span className="dsn-tree__batch-icon"><BatchIcon size={12} aria-hidden="true" /></span>
+      <span className="dsn-tree__batch-title">
+        {t("tree.batch.title", { batch: shortBatchId })}
+      </span>
+      <span className="dsn-tree__batch-progress">
+        {t("tree.batch.progress", { done: group.finished, total: group.total })}
+      </span>
+      {group.approvals > 0 ? (
+        <span
+          className="dsn-tree__batch-approval"
+          title={t("tree.batch.approvals", { count: group.approvals })}
+          aria-label={t("tree.batch.approvals", { count: group.approvals })}
         >
-          <option value="all">{t("lanes.allStatuses")}</option>
-          {WORKER_STATUS_ORDER.map((status) => (
-            <option value={status} key={status}>
-              {t(`status.${status}` as TranslationKey)}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="dsn-tree__toolbar-button"
-          aria-pressed={conflictOnly}
-          onClick={toggleConflictFilter}
-          title={t("lanes.conflictFilterTitle")}
+          ◆ {group.approvals}
+        </span>
+      ) : null}
+      {group.hasWriteRisk ? (
+        <span
+          className="dsn-tree__batch-write"
+          title={t("conflict.writeRisk")}
+          aria-label={t("conflict.writeRisk")}
+          role="img"
         >
           <WriteConflictShieldIcon size={11} aria-hidden="true" />
-          {t("lanes.conflictsOnly")}
-        </button>
+        </span>
+      ) : null}
+      {canCancel && group.activeCount > 0 ? (
         <button
           type="button"
-          className="dsn-tree__toolbar-button"
-          onClick={resetFilters}
-          title={t("action.reset")}
+          className="dsn-tree__batch-cancel"
+          onClick={(event) => {
+            event.stopPropagation();
+            onCancel(group);
+          }}
+          aria-label={cancelAria}
+          title={cancelAria}
         >
-          {t("action.reset")}
+          {t("action.cancelBatch")}
         </button>
-        <button
-          type="button"
-          className="dsn-tree__toolbar-button dsn-tree__toolbar-button--danger"
-          onClick={openSelectionCancel}
-          disabled={!canCancelSelected}
-          title={cancelSelectionTitle}
-          aria-label={cancelSelectionTitle}
-        >
-          {t("lanes.cancelSelected", { count: selectedCount })}
-        </button>
+      ) : null}
+    </div>
+  );
+});
+
+interface SessionRowProps {
+  row: Extract<TreeRow, { kind: "session" }>;
+  density: "compact" | "comfortable";
+  isSelected: boolean;
+  isChecked: boolean;
+  isPathTrunk: boolean;
+  pathTone: string;
+  conflict: "shared" | "write_risk" | null;
+  nowMs: number;
+  onSelect: (sessionId: string) => void;
+  onToggleSelected: (sessionId: string) => void;
+  onStatusFilter?: (status: WorkerStatus | "all") => void;
+  onConflictFilter?: () => void;
+  onKeyDown: (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    session: WorkerSession,
+  ) => void;
+}
+
+const SessionRow = memo(function SessionRow({
+  row,
+  density,
+  isSelected,
+  isChecked,
+  isPathTrunk,
+  pathTone,
+  conflict,
+  nowMs,
+  onSelect,
+  onToggleSelected,
+  onStatusFilter,
+  onConflictFilter,
+  onKeyDown,
+}: SessionRowProps) {
+  const { t, locale } = useI18n();
+  const statusFilter = onStatusFilter;
+  const conflictFilter = onConflictFilter;
+  const session = row.session;
+  const statusKey = `status.${session.status}` as TranslationKey;
+  const statusLabel = t(statusKey);
+  const modeLabel = session.mode === "sync"
+    ? t("mode.sync")
+    : t("tree.batch.title", {
+        batch: session.batch_id ? formatShortBatchId(session.batch_id) : "—",
+      });
+  const contextLimit = session.context_limit ?? 0;
+  const contextUsed = sessionContextUsed(session);
+  const contextPercent = contextLimit > 0
+    ? Math.min(100, (contextUsed / contextLimit) * 100)
+    : 0;
+  const elapsed = nowMs > 0
+    ? Math.max(0, nowMs - session.started_at_ms)
+    : 0;
+  const duration = terminalStatus(session.status)
+    ? session.duration_ms
+    : Math.max(session.duration_ms, elapsed);
+  const diagnostics = sessionDiagnostics(session);
+  const activity = resolveSessionActivity(session, diagnostics);
+  const activityText = activity.kind === "error"
+    ? t("tree.errorSummary", { message: activity.text })
+    : activity.kind === "tool"
+      ? t("tree.toolLabel", { tool: activity.text })
+      : activity.kind === "waiting"
+        ? t("tree.waitingSlot")
+        : activity.kind === "thought"
+          ? `${t("session.thoughtPreview")}: ${activity.text}`
+          : activity.kind === "exit"
+            ? t("tree.exitReason", { reason: activity.text })
+            : activity.text || "—";
+  const pendingApprovals = session.status === "awaiting-approval"
+    ? Math.max(1, session.pending_approval_count ?? 0)
+    : session.pending_approval_count ?? 0;
+  const isCompact = density === "compact";
+  const displayId = session.label?.trim() || formatShortSessionId(session.session_id);
+  const rowTitle = `${session.cwd} · ${
+    diagnostics.errorSummary ||
+    diagnostics.summaryText ||
+    diagnostics.thoughtPreview ||
+    diagnostics.promptText ||
+    statusLabel
+  }`;
+  const stopReasonKey = session.stop_reason
+    ? (`session.stopReason.${session.stop_reason}` as TranslationKey)
+    : null;
+  const stopReasonLabel = stopReasonKey ? t(stopReasonKey) : null;
+  const truncatedTitle = diagnostics.autoContinueRound >= AUTO_CONTINUE_MAX_ROUNDS
+    ? t("session.autoContinueExhausted", { max: AUTO_CONTINUE_MAX_ROUNDS })
+    : t("session.truncated_incompleteHint", {
+        reason: stopReasonLabel ?? t("errorBanner.codeUnknown"),
+      });
+  const autoContinueTitle = t("session.autoContinuingAria", {
+    round: diagnostics.autoContinueRound,
+    max: AUTO_CONTINUE_MAX_ROUNDS,
+  });
+  return (
+    <div
+      className={`dsn-tree__leaf dsn-tree__leaf--${
+        row.depth === 2 ? "batch" : "sync"
+      } dsn-tree__leaf--${density}${
+        isSelected ? " is-selected is-active-path" : ""
+      }`}
+      style={{ top: row.offset, height: row.height }}
+      role="treeitem"
+      aria-level={row.depth + 1}
+      aria-selected={isSelected}
+      aria-label={t("tree.sessionAria", {
+        id: session.session_id,
+        status: statusLabel,
+        mode: modeLabel,
+        cwd: session.cwd,
+      })}
+      data-session-id={session.session_id}
+      data-status={session.status}
+      data-last={row.last ? "true" : "false"}
+      data-path-tone={pathTone}
+      data-path-trunk={isPathTrunk ? "true" : undefined}
+      tabIndex={0}
+      onClick={() => onSelect(session.session_id)}
+      onKeyDown={(event) => onKeyDown(event, session)}
+    >
+      <span
+        className="dsn-tree__leaf-select"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <input
+          type="checkbox"
+          checked={isChecked}
+          onChange={() => onToggleSelected(session.session_id)}
+          aria-label={t("tree.selectAria", { id: sessionWorkerId(session) })}
+        />
+      </span>
+      <div className="dsn-tree__card">
+        <div className="dsn-tree__row1">
+          <span
+            className="dsn-tree__status-icon"
+            style={{ color: workerStatusColor(session.status) }}
+          >
+            <WorkerStatusIcon
+              status={session.status}
+              size={isCompact ? 12 : 14}
+              aria-hidden="true"
+            />
+          </span>
+          <span className="dsn-tree__id" title={session.session_id}>{displayId}</span>
+          {session.mode === "sync" ? (
+            <span className="dsn-tree__badge dsn-tree__badge--sync">
+              <SyncIcon size={9} aria-hidden="true" />
+              {t("mode.sync")}
+            </span>
+          ) : null}
+          {session.status === "queued" && typeof session.queue_rank === "number" ? (
+            <span className="dsn-tree__badge dsn-tree__badge--queue">#Q{session.queue_rank}</span>
+          ) : null}
+          <span className="dsn-tree__row-spacer" aria-hidden="true" />
+          {statusFilter ? (
+            <button
+              type="button"
+              className="dsn-tree__status-badge"
+              style={{ "--dsn-status-color": workerStatusColor(session.status) } as CSSProperties}
+              onClick={(event) => {
+                event.stopPropagation();
+                statusFilter(session.status);
+              }}
+              aria-label={t("tree.filterStatusAria", { status: statusLabel })}
+              title={t("tree.filterStatusAria", { status: statusLabel })}
+            >
+              {statusLabel}
+            </button>
+          ) : (
+            <span
+              className="dsn-tree__status-badge"
+              style={{ "--dsn-status-color": workerStatusColor(session.status) } as CSSProperties}
+            >
+              {statusLabel}
+            </span>
+          )}
+          <span className="dsn-tree__duration">{formatDuration(duration, locale)}</span>
+        </div>
+        <div className="dsn-tree__row2">
+          <span className="dsn-tree__work" title={rowTitle}>
+            <span className="dsn-tree__cwd">{lastPathSegment(session.cwd)}</span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`dsn-tree__activity${activity.toneClass}`}
+              title={diagnostics.errorDetail || activityText}
+            >
+              {activityText}
+            </span>
+          </span>
+          {diagnostics.truncatedIncomplete ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--truncated"
+              title={truncatedTitle}
+              aria-label={truncatedTitle}
+              role="status"
+            >
+              {t("session.truncated_incomplete")}
+            </span>
+          ) : null}
+          {diagnostics.autoContinueActive ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--continuing"
+              title={autoContinueTitle}
+              aria-label={autoContinueTitle}
+              role="status"
+            >
+              {t("session.autoContinuing", {
+                round: diagnostics.autoContinueRound,
+                max: AUTO_CONTINUE_MAX_ROUNDS,
+              })}
+            </span>
+          ) : null}
+          {diagnostics.thoughtPreview && activity.kind !== "thought" ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--thought"
+              title={`${t("session.thoughtPreview")}: ${diagnostics.thoughtPreview}`}
+            >
+              {t("session.thoughtPreview")}
+            </span>
+          ) : null}
+          {isSubagentTool(diagnostics.activeTool) ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--subagent"
+              title={t("tree.subagent.aria", { name: diagnostics.activeTool ?? "subagent" })}
+            >
+              ↳ {t("tree.subagent.chip")}
+            </span>
+          ) : null}
+          {pendingApprovals > 0 ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--approval"
+              title={t("tree.batch.approvals", { count: pendingApprovals })}
+              aria-label={t("tree.batch.approvals", { count: pendingApprovals })}
+            >
+              ◆ {pendingApprovals}
+            </span>
+          ) : null}
+          {conflict === "write_risk" ? (
+            conflictFilter ? (
+              <button
+                type="button"
+                className="dsn-tree__chip dsn-tree__chip--write"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  conflictFilter();
+                }}
+                title={t("conflict.writeAria", { cwd: session.cwd })}
+                aria-label={t("conflict.writeAria", { cwd: session.cwd })}
+              >
+                <WriteConflictShieldIcon size={10} aria-hidden="true" />
+                {t("conflict.writeRisk")}
+              </button>
+            ) : (
+              <span
+                className="dsn-tree__chip dsn-tree__chip--write"
+                title={t("conflict.writeRisk")}
+              >
+                <WriteConflictShieldIcon size={10} aria-hidden="true" />
+                {t("conflict.writeRisk")}
+              </span>
+            )
+          ) : conflict === "shared" ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--shared"
+              title={t("conflict.sharedTitle")}
+            >
+              <LockIcon size={9} aria-hidden="true" />
+              {t("conflict.sharedCwd")}
+            </span>
+          ) : session.is_read_only ? (
+            <span
+              className="dsn-tree__chip dsn-tree__chip--readonly"
+              title={t("conflict.readOnlyTitle")}
+            >
+              <LockIcon size={9} aria-hidden="true" />
+              {t("conflict.readOnly")}
+            </span>
+          ) : null}
+          {contextLimit > 0 ? (
+            <span
+              className="dsn-tree__context"
+              role="img"
+              aria-label={t("tree.contextAria", {
+                used: formatCompactTokens(contextUsed),
+                limit: formatCompactTokens(contextLimit),
+                percent: Math.round(contextPercent),
+              })}
+              title={t("tree.contextTitle", {
+                used: formatCompactTokens(contextUsed),
+                limit: formatCompactTokens(contextLimit),
+                percent: contextPercent.toFixed(1),
+              })}
+            >
+              <span className="dsn-tree__context-bar" aria-hidden="true">
+                <span
+                  className="dsn-tree__context-fill"
+                  style={{
+                    width: `${contextPercent}%`,
+                    "--dsn-context-tone": contextTone(contextPercent),
+                  } as CSSProperties}
+                />
+              </span>
+              {Math.round(contextPercent)}%
+            </span>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export function TopologySwimlanes({
+  sessions,
+  metrics,
+  density,
+  batches,
+  conflicts,
+  selectedSessionId,
+  selectedSessionIds,
+  onSelectSession,
+  onSelectionChange,
+  onCancelBatch,
+  onFilterStatus,
+  conflictFilterActive = false,
+  onToggleConflictFilter,
+  className,
+  emptyMessage,
+}: TopologySwimlanesProps) {
+  const { t } = useI18n();
+  const actions = useConsoleActions();
+  const {
+    toggleBatchCollapsed,
+    setBatchCollapsed,
+    expandAllBatches,
+    collapseAllBatches,
+    expandBatches,
+    ensureSessionVisible,
+  } = actions;
+  const collapsedBatches = useConsoleSelector(
+    (state) => state.collapsedBatches,
+  );
+  const storeSelectedSessionId = useConsoleSelector(
+    (state) => state.selectedSessionId,
+  );
+
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const scrollRaf = useRef<number | null>(null);
+  const dialogTitleId = useId();
+
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(420);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [internalSelected, setInternalSelected] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pendingCancel, setPendingCancel] = useState<PendingCancel | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [dialogError, setDialogError] = useState(false);
+
+  const laneHeight = DENSITY_LANE_HEIGHT[density];
+  const activeSelectedId =
+    selectedSessionId !== undefined ? selectedSessionId : storeSelectedSessionId;
+  const selectedSet = useMemo(
+    () => (selectedSessionIds !== undefined
+      ? new Set(selectedSessionIds)
+      : internalSelected),
+    [selectedSessionIds, internalSelected],
+  );
+
+  // Single source of truth: sessions are already filtered by the App toolbar
+  // and store filter; the tree never applies a second filter pass (P0-1).
+  const filteredSessions = sessions;
+  const storeFilter = useConsoleSelector((state) => state.filter);
+  const filterActive =
+    Boolean(conflictFilterActive) ||
+    storeFilter.search.trim().length > 0 ||
+    storeFilter.statuses.length > 0 ||
+    storeFilter.conflictOnly ||
+    storeFilter.mode !== "all" ||
+    storeFilter.batchId !== null ||
+    storeFilter.cwdPrefix.length > 0;
+  const filterKey = [
+    storeFilter.search,
+    storeFilter.statuses.join(","),
+    storeFilter.conflictOnly ? "1" : "0",
+    storeFilter.mode,
+    storeFilter.batchId ?? "",
+    storeFilter.cwdPrefix,
+    conflictFilterActive ? "1" : "0",
+  ].join("\u0000");
+
+  const conflictBySession = useMemo(
+    () => buildConflictMap(conflicts),
+    [conflicts],
+  );
+
+  const selectedSession = useMemo(
+    () => activeSelectedId
+      ? sessions.find((session) => session.session_id === activeSelectedId)
+      : undefined,
+    [sessions, activeSelectedId],
+  );
+  const selectedBatchId = selectedSession?.batch_id ?? null;
+  const pathTone = selectedSession?.status === "awaiting-approval" ? "amber" : "cyan";
+  const pathColor = pathTone === "amber"
+    ? TOKENS.signalAmber
+    : TOKENS.signalCyan;
+  const gatewayTone = metrics.gateway.status === "healthy"
+    ? TOKENS.signalJade
+    : metrics.gateway.status === "offline"
+      ? TOKENS.signalRed
+      : TOKENS.signalAmber;
+
+  const anyActive = useMemo(() => hasActiveSessions(sessions), [sessions]);
+
+  useEffect(() => {
+    if (!anyActive) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [anyActive]);
+
+  useEffect(() => {
+    const element = listRef.current;
+    if (!element) return;
+    const update = () => setViewportHeight(Math.max(120, element.clientHeight));
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeSelectedId) return;
+    ensureSessionVisible(activeSelectedId);
+  }, [activeSelectedId, ensureSessionVisible]);
+
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const expandedFilterKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!filterActive) {
+      expandedFilterKeyRef.current = null;
+      return;
+    }
+    if (expandedFilterKeyRef.current === filterKey) return;
+    expandedFilterKeyRef.current = filterKey;
+    const batchIds = new Set<string>();
+    for (const session of sessionsRef.current) {
+      if (session.batch_id) batchIds.add(session.batch_id);
+    }
+    if (batchIds.size > 0) expandBatches([...batchIds]);
+  }, [filterActive, filterKey, expandBatches]);
+
+  const { rows, groups, totalHeight } = useMemo(
+    () => buildTree({
+      sessions: filteredSessions,
+      batches,
+      collapsedBatches,
+      laneHeight,
+      conflictBySession,
+    }),
+    [filteredSessions, batches, collapsedBatches, laneHeight, conflictBySession],
+  );
+
+  const batchIds = useMemo(() => groups.map((group) => group.batchId), [groups]);
+  const allCollapsed = batchIds.length > 0 &&
+    batchIds.every((batchId) => collapsedBatches[batchId] === true);
+
+  const overscanPx = laneHeight * OVERSCAN_ROWS;
+  const firstVisible = useMemo(
+    () => findFirstVisible(rows, Math.max(0, scrollTop - overscanPx)),
+    [rows, scrollTop, overscanPx],
+  );
+  const lastVisible = useMemo(
+    () => findLastVisible(rows, scrollTop + viewportHeight + overscanPx),
+    [rows, scrollTop, viewportHeight, overscanPx],
+  );
+  const visibleRows = rows.slice(
+    Math.max(0, firstVisible - 2),
+    Math.min(rows.length, lastVisible + 3),
+  );
+
+  const selectedRow = useMemo(() => {
+    if (!activeSelectedId) return undefined;
+    return rows.find(
+      (entry) =>
+        entry.kind === "session" &&
+        entry.session.session_id === activeSelectedId,
+    );
+  }, [rows, activeSelectedId]);
+  const selectedOffset = selectedRow?.offset ?? null;
+  const selectedRowHeight = selectedRow?.height ?? laneHeight;
+
+  const isOnSelectedPath = (row: TreeRow): boolean => {
+    if (selectedOffset === null || row.offset >= selectedOffset) return false;
+    if (row.kind === "batch") {
+      return selectedBatchId !== null && row.group.batchId === selectedBatchId;
+    }
+    // Only the selected leaf and its parent batch form the active path. Every
+    // unrelated batch/sync leaf above the selection must keep the neutral line.
+    return row.session.session_id === activeSelectedId;
+  };
+
+  useEffect(() => {
+    if (selectedOffset === null) return;
+    const element = listRef.current;
+    if (!element) return;
+    const viewBottom = element.scrollTop + element.clientHeight;
+    if (
+      selectedOffset < element.scrollTop ||
+      selectedOffset + ROOT_HEIGHT + selectedRowHeight > viewBottom
+    ) {
+      element.scrollTop = Math.max(0, selectedOffset - 8);
+    }
+  }, [selectedOffset, selectedRowHeight]);
+
+  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    if (scrollRaf.current !== null) return;
+    scrollRaf.current = requestAnimationFrame(() => {
+      scrollRaf.current = null;
+      setScrollTop(element.scrollTop);
+    });
+  };
+
+  const selectedSetRef = useRef(selectedSet);
+  selectedSetRef.current = selectedSet;
+  const selectedIdsPropRef = useRef(selectedSessionIds);
+  selectedIdsPropRef.current = selectedSessionIds;
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
+
+  const toggleSelected = useCallback((sessionId: string) => {
+    const next = new Set(selectedSetRef.current);
+    if (next.has(sessionId)) next.delete(sessionId);
+    else next.add(sessionId);
+    if (selectedIdsPropRef.current === undefined) setInternalSelected(next);
+    onSelectionChangeRef.current?.([...next]);
+  }, []);
+
+  const clearSelection = () => {
+    if (selectedIdsPropRef.current === undefined) setInternalSelected(new Set());
+    onSelectionChangeRef.current?.([]);
+  };
+
+  const toggleConflictFilter = useCallback(() => {
+    onToggleConflictFilter?.();
+  }, [onToggleConflictFilter]);
+
+  const applyStatusFilter = useCallback((status: WorkerStatus | "all") => {
+    onFilterStatus?.(status);
+  }, [onFilterStatus]);
+
+  const toggleAllBatches = useCallback(() => {
+    if (batchIds.length === 0) return;
+    if (allCollapsed) expandAllBatches();
+    else collapseAllBatches(batchIds);
+  }, [allCollapsed, batchIds, collapseAllBatches, expandAllBatches]);
+
+  const openBatchCancel = useCallback((group: BatchGroupView) => {
+    setDialogError(false);
+    const terminalIds = new Set(
+      group.sessions
+        .filter((session) => terminalStatus(session.status))
+        .map((session) => session.session_id),
+    );
+    const summary = batches?.find((batch) => batch.batch_id === group.batchId);
+    const sessionIds = summary && summary.session_ids.length > 0
+      ? summary.session_ids.filter((id) => !terminalIds.has(id))
+      : group.sessions
+        .filter((session) => !terminalStatus(session.status))
+        .map((session) => session.session_id);
+    setPendingCancel({
+      batchId: group.batchId,
+      sessionIds: [...new Set(sessionIds)],
+    });
+  }, [batches]);
+
+  const closeDialog = () => {
+    setPendingCancel(null);
+    setDialogError(false);
+  };
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (pendingCancel && !dialog.open) {
+      try {
+        dialog.showModal();
+      } catch {
+        /* Older WebKit builds may reject showModal on detached nodes. */
+      }
+    } else if (!pendingCancel && dialog.open) {
+      dialog.close();
+    }
+  }, [pendingCancel]);
+
+  const confirmCancel = async () => {
+    if (!pendingCancel || !onCancelBatch) return;
+    const target = pendingCancel;
+    setCancelling(true);
+    setDialogError(false);
+    try {
+      await onCancelBatch(target.batchId, target.sessionIds);
+      setPendingCancel(null);
+      clearSelection();
+    } catch {
+      setDialogError(true);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const focusBatchRow = useCallback((batchId: string) => {
+    const row = rows.find(
+      (entry) => entry.kind === "batch" && entry.group.batchId === batchId,
+    );
+    if (row && listRef.current) {
+      listRef.current.scrollTop = Math.max(0, row.offset - 8);
+    }
+    window.setTimeout(() => {
+      const root = listRef.current;
+      if (!root) return;
+      const target = [...root.querySelectorAll<HTMLElement>("[data-batch-id]")]
+        .find((element) => element.dataset.batchId === batchId);
+      target?.focus();
+    }, 0);
+  }, [rows]);
+
+  const isImeEvent = (event: ReactKeyboardEvent<HTMLElement>): boolean =>
+    event.nativeEvent.isComposing ||
+    event.keyCode === 229 ||
+    event.key === "Process";
+
+  const applyNavAction = (action: TreeNavAction): void => {
+    switch (action.kind) {
+      case "select":
+        if (action.sessionId) onSelectSession(action.sessionId);
+        break;
+      case "collapse-batch":
+        if (action.batchId) setBatchCollapsed(action.batchId, true);
+        break;
+      case "expand-batch":
+        if (action.batchId) setBatchCollapsed(action.batchId, false);
+        break;
+      case "collapse-all":
+        collapseAllBatches(action.batchIds ?? batchIds);
+        break;
+      case "expand-all":
+        expandAllBatches();
+        break;
+    }
+  };
+
+  const navigableIds = useMemo(
+    () => flattenNavigableSessionIds(rows),
+    [rows],
+  );
+
+  const onRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === "Enter" || event.key === " ") {
+      if (isImeEvent(event)) return;
+      event.preventDefault();
+      toggleAllBatches();
+      return;
+    }
+    const action = resolveTreeNavAction({
+      key: event.key,
+      isImeComposing: isImeEvent(event),
+      selectedSessionId: activeSelectedId,
+      selectedBatchId,
+      batchIds,
+      navigableIds,
+      selectedBatchCollapsed: selectedBatchId
+        ? collapsedBatches[selectedBatchId] === true
+        : false,
+      allCollapsed,
+    });
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    applyNavAction(action);
+  };
+
+  const onViewportKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (isImeEvent(event)) return;
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    if (key === "j" || key === "k") {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const action = resolveTreeNavAction({
+        key,
+        isImeComposing: false,
+        selectedSessionId: activeSelectedId,
+        selectedBatchId,
+        batchIds,
+        navigableIds,
+        selectedBatchCollapsed: selectedBatchId
+          ? collapsedBatches[selectedBatchId] === true
+          : false,
+        allCollapsed,
+      });
+      if (!action) return;
+      event.preventDefault();
+      event.stopPropagation();
+      applyNavAction(action);
+      return;
+    }
+    if (event.target !== event.currentTarget) return;
+    const action = resolveTreeNavAction({
+      key,
+      isImeComposing: false,
+      selectedSessionId: activeSelectedId,
+      selectedBatchId,
+      batchIds,
+      navigableIds,
+      selectedBatchCollapsed: selectedBatchId
+        ? collapsedBatches[selectedBatchId] === true
+        : false,
+      allCollapsed,
+    });
+    if (!action) return;
+    event.preventDefault();
+    applyNavAction(action);
+  };
+
+  const onBatchKeyDown = useCallback((
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    group: BatchGroupView,
+    collapsed: boolean,
+  ) => {
+    if (event.target !== event.currentTarget || isImeEvent(event)) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      event.stopPropagation();
+      setBatchCollapsed(group.batchId, true);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (collapsed) setBatchCollapsed(group.batchId, false);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleBatchCollapsed(group.batchId);
+    }
+  }, [setBatchCollapsed, toggleBatchCollapsed]);
+
+  const onLeafKeyDown = useCallback((
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    session: WorkerSession,
+  ) => {
+    if (event.target !== event.currentTarget || isImeEvent(event)) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!session.batch_id) return;
+      setBatchCollapsed(session.batch_id, true);
+      focusBatchRow(session.batch_id);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      onSelectSession(session.session_id);
+    }
+  }, [focusBatchRow, onSelectSession, setBatchCollapsed]);
+
+  const rootMetrics = t("tree.root.metrics", {
+    running: metrics.running,
+    max: Math.max(1, metrics.max_concurrency),
+    queued: metrics.queued,
+    rate: metrics.throughput_per_min.toFixed(1),
+  });
+  const rootToggleLabel = t(allCollapsed ? "tree.expandAll" : "tree.collapseAll");
+
+  return (
+    <section
+      className={`dsn-tree${className ? ` ${className}` : ""}`}
+      data-density={density}
+      aria-label={t("tree.aria")}
+    >
+      <style>{TREE_CSS}</style>
+
+      <div className="dsn-tree__status-strip">
         <span className="dsn-tree__count">
           {t("tree.workersSummary", {
             total: filteredSessions.length,
-            running: filteredSessions.filter((session) => session.status === "thinking" || session.status === "tool-running" || session.status === "awaiting-approval").length,
-            queued: filteredSessions.filter((session) => session.status === "queued").length,
+            running: filteredSessions.filter(
+              (session) =>
+                session.status === "thinking" ||
+                session.status === "tool-running" ||
+                session.status === "awaiting-approval",
+            ).length,
+            queued: filteredSessions.filter(
+              (session) => session.status === "queued",
+            ).length,
           })}
         </span>
       </div>
@@ -1257,14 +1362,16 @@ export function TopologySwimlanes({
         aria-multiselectable="true"
         aria-label={t("tree.aria")}
         tabIndex={0}
+        onKeyDown={onViewportKeyDown}
       >
         <div
           className={`dsn-tree__root${activeSelectedId ? " is-active-path" : ""}`}
+          style={{ "--dsn-path-tone": pathColor } as CSSProperties}
           role="treeitem"
           aria-level={1}
           aria-expanded={batchIds.length > 0 ? !allCollapsed : undefined}
           tabIndex={0}
-          style={{ "--dsn-path-tone": pathColor } as CSSProperties}
+          onClick={toggleAllBatches}
           onKeyDown={onRootKeyDown}
         >
           <span className="dsn-tree__root-icon"><AgentIcon size={18} aria-hidden="true" /></span>
@@ -1273,10 +1380,15 @@ export function TopologySwimlanes({
               <span
                 className="dsn-tree__root-dot"
                 aria-hidden="true"
-                style={{ "--dsn-root-tone": metrics.gateway.status === "healthy" ? TOKENS.signalJade : metrics.gateway.status === "offline" ? TOKENS.signalRed : TOKENS.signalAmber } as CSSProperties}
+                style={{ "--dsn-root-tone": gatewayTone } as CSSProperties}
               />
               <span className="dsn-tree__root-title">{t("tree.root.title")}</span>
-              <span className="dsn-tree__root-bridge" title={t("tree.root.bridge")}>{t("tree.root.bridge")}</span>
+              <span
+                className="dsn-tree__root-bridge"
+                title={t("tree.root.bridge")}
+              >
+                {t("tree.root.bridge")}
+              </span>
             </div>
             <div className="dsn-tree__root-metrics">{rootMetrics}</div>
           </div>
@@ -1284,7 +1396,10 @@ export function TopologySwimlanes({
             <button
               type="button"
               className="dsn-tree__root-toggle"
-              onClick={toggleAllBatches}
+              onClick={(event) => {
+                event.stopPropagation();
+                toggleAllBatches();
+              }}
               aria-label={rootToggleLabel}
               title={rootToggleLabel}
             >
@@ -1303,325 +1418,49 @@ export function TopologySwimlanes({
         >
           {visibleRows.map((row) => {
             if (row.kind === "batch") {
-              const group = row.group;
-              const isActivePath = selectedBatchId === group.batchId;
-              const shortBatchId = formatShortBatchId(group.batchId);
-              const cancelAria = t(
-                group.activeCount === 1
-                  ? "tree.batch.cancelAria.one"
-                  : "tree.batch.cancelAria.other",
-                { batch: shortBatchId, count: group.activeCount },
-              );
               return (
-                <div
+                <BatchRow
                   key={row.key}
-                  className={`dsn-tree__batch${isActivePath ? " is-active-path" : ""}`}
-                  style={{ top: row.offset, height: row.height }}
-                  role="treeitem"
-                  aria-level={2}
-                  aria-expanded={!row.collapsed}
-                  data-batch-id={group.batchId}
-                  data-path-tone={pathTone}
-                  data-path-trunk={isOnSelectedPath(row) ? "true" : undefined}
-                  tabIndex={0}
-                  onClick={() => toggleBatchCollapsed(group.batchId)}
-                  onKeyDown={(event) => onBatchKeyDown(event, group, row.collapsed)}
-                >
-                  <button
-                    type="button"
-                    className="dsn-tree__chevron"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      toggleBatchCollapsed(group.batchId);
-                    }}
-                    aria-label={t(
-                      row.collapsed
-                        ? "tree.batch.expandAria"
-                        : "tree.batch.collapseAria",
-                      { batch: shortBatchId },
-                    )}
-                    title={t(
-                      row.collapsed
-                        ? "tree.batch.expandAria"
-                        : "tree.batch.collapseAria",
-                      { batch: shortBatchId },
-                    )}
-                  >
-                    {row.collapsed
-                      ? <ChevronRightIcon size={12} aria-hidden="true" />
-                      : <ChevronDownIcon size={12} aria-hidden="true" />}
-                  </button>
-                  <span className="dsn-tree__batch-icon"><BatchIcon size={12} aria-hidden="true" /></span>
-                  <span className="dsn-tree__batch-title">{t("tree.batch.title", { batch: shortBatchId })}</span>
-                  <span className="dsn-tree__batch-progress">
-                    {t("tree.batch.progress", {
-                      done: group.finished,
-                      total: group.total,
-                    })}
-                  </span>
-                  {group.approvals > 0 ? (
-                    <span
-                      className="dsn-tree__batch-approval"
-                      title={t("tree.batch.approvals", { count: group.approvals })}
-                      aria-label={t("tree.batch.approvals", { count: group.approvals })}
-                    >
-                      ◆ {group.approvals}
-                    </span>
-                  ) : null}
-                  {group.hasWriteRisk ? (
-                    <span
-                      className="dsn-tree__batch-write"
-                      title={t("conflict.writeRisk")}
-                      aria-label={t("conflict.writeRisk")}
-                      role="img"
-                    >
-                      <WriteConflictShieldIcon size={11} aria-hidden="true" />
-                    </span>
-                  ) : null}
-                  {onCancelBatch && group.activeCount > 0 ? (
-                    <button
-                      type="button"
-                      className="dsn-tree__batch-cancel"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        openBatchCancel(group);
-                      }}
-                      aria-label={cancelAria}
-                      title={cancelAria}
-                    >
-                      {t("action.cancelBatch")}
-                    </button>
-                  ) : null}
-                </div>
+                  row={row}
+                  isActivePath={selectedBatchId === row.group.batchId}
+                  isPathTrunk={isOnSelectedPath(row)}
+                  pathTone={pathTone}
+                  canCancel={Boolean(onCancelBatch)}
+                  onToggle={toggleBatchCollapsed}
+                  onCancel={openBatchCancel}
+                  onKeyDown={onBatchKeyDown}
+                />
               );
             }
-
             const session = row.session;
-            const isSelected = activeSelectedId === session.session_id;
-            const isChecked = selectedSet.has(session.session_id);
-            const statusKey = `status.${session.status}` as TranslationKey;
-            const statusLabel = t(statusKey);
-            const modeLabel = session.mode === "sync"
-              ? t("mode.sync")
-              : t("tree.batch.title", {
-                  batch: session.batch_id ? formatShortBatchId(session.batch_id) : "—",
-                });
-            const contextLimit = session.context_limit ?? 0;
-            const contextUsed = sessionContextUsed(session);
-            const contextPercent = contextLimit > 0
-              ? Math.min(100, (contextUsed / contextLimit) * 100)
-              : 0;
-            const startedAt = session.started_at_ms;
-            const duration = session.duration_ms ??
-              (terminalStatus(session.status) ? undefined : nowMs - startedAt);
-            const conflict = session.conflict ??
-              conflictBySession.get(session.session_id) ??
-              null;
-            const activeTool = sessionToolName(session);
-            const subagentHint = isSubagentTool(activeTool);
-            const displayId = session.label?.trim() || formatShortSessionId(session.session_id);
-            const summaryText = sessionSummaryText(session);
-            const promptText = sessionPromptText(session) || session.prompt_preview;
-            const errorDetail = sessionErrorDetail(session);
-            const errorSummary = sessionErrorSummary(session);
-            const activityText = errorSummary
-              ? t("tree.errorSummary", { message: errorSummary })
-              : activeTool
-                ? t("tree.toolLabel", { tool: activeTool })
-                : session.status === "queued"
-                  ? t("tree.waitingSlot")
-                  : session.exit_reason
-                    ? t("tree.exitReason", { reason: session.exit_reason })
-                    : summaryText || promptText || "—";
-            const activityTone = errorSummary
-              ? " dsn-tree__activity--error"
-              : activeTool
-                ? " dsn-tree__activity--tool"
-                : session.status === "queued"
-                  ? " dsn-tree__activity--waiting"
-                  : "";
-            const pendingApprovals = session.status === "awaiting-approval"
-              ? Math.max(1, session.pending_approval_count ?? 0)
-              : session.pending_approval_count ?? 0;
-            const isCompact = density === "compact";
-            const rowTitle = `${session.cwd} · ${errorSummary || summaryText || promptText || statusLabel}`;
-            const modeBadge = session.mode === "sync"
-              ? (
-                  <span className="dsn-tree__badge dsn-tree__badge--sync">
-                    <SyncIcon size={9} aria-hidden="true" />
-                    {t("mode.sync")}
-                  </span>
-                )
-              : null;
-            const queueBadge = session.status === "queued" &&
-                typeof session.queue_rank === "number"
-              ? <span className="dsn-tree__badge dsn-tree__badge--queue">#Q{session.queue_rank}</span>
-              : null;
-
             return (
-              <div
+              <SessionRow
                 key={row.key}
-                className={`dsn-tree__leaf dsn-tree__leaf--${row.depth === 2 ? "batch" : "sync"} dsn-tree__leaf--${density}${isSelected ? " is-selected is-active-path" : ""}`}
-                style={{ top: row.offset, height: row.height }}
-                role="treeitem"
-                aria-level={row.depth + 1}
-                aria-selected={isSelected}
-                aria-label={t("tree.sessionAria", {
-                  id: session.session_id,
-                  status: statusLabel,
-                  mode: modeLabel,
-                  cwd: session.cwd,
-                })}
-                data-session-id={session.session_id}
-                data-status={session.status}
-                data-last={row.last ? "true" : "false"}
-                data-path-tone={pathTone}
-                data-path-trunk={isOnSelectedPath(row) ? "true" : undefined}
-                tabIndex={0}
-                onClick={() => onSelectSession(session.session_id)}
-                onKeyDown={(event) => onLeafKeyDown(event, session)}
-              >
-                <span
-                  className="dsn-tree__leaf-select"
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onChange={() => toggleSelected(session.session_id)}
-                    aria-label={t("tree.selectAria", {
-                      id: sessionWorkerId(session),
-                    })}
-                  />
-                </span>
-                <div className="dsn-tree__card">
-                  <div className="dsn-tree__row1">
-                    <span
-                      className="dsn-tree__status-icon"
-                      style={{ color: workerStatusColor(session.status) }}
-                    >
-                      <WorkerStatusIcon status={session.status} size={isCompact ? 12 : 14} aria-hidden="true" />
-                    </span>
-                    <span
-                      className="dsn-tree__id"
-                      title={session.session_id}
-                    >
-                      {displayId}
-                    </span>
-                    {modeBadge}
-                    {queueBadge}
-                    <span className="dsn-tree__row-spacer" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="dsn-tree__status-badge"
-                      style={{ "--dsn-status-color": workerStatusColor(session.status) } as CSSProperties}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        applyStatusFilter(session.status);
-                      }}
-                      aria-label={t("tree.filterStatusAria", { status: statusLabel })}
-                      title={t("tree.filterStatusAria", { status: statusLabel })}
-                    >
-                      {statusLabel}
-                    </button>
-                    <span className="dsn-tree__duration">
-                      {formatDuration(duration, locale)}
-                    </span>
-                  </div>
-                  <div className="dsn-tree__row2">
-                    <span className="dsn-tree__work" title={rowTitle}>
-                      <span className="dsn-tree__cwd">{lastPathSegment(session.cwd)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={`dsn-tree__activity${activityTone}`}
-                        title={errorDetail || activityText}
-                      >
-                        {activityText}
-                      </span>
-                    </span>
-                    {subagentHint ? (
-                      <span
-                        className="dsn-tree__chip dsn-tree__chip--subagent"
-                        title={t("tree.subagent.aria", { name: activeTool ?? "subagent" })}
-                      >
-                        ↳ {t("tree.subagent.chip")}
-                      </span>
-                    ) : null}
-                    {pendingApprovals > 0 ? (
-                      <span
-                        className="dsn-tree__chip dsn-tree__chip--approval"
-                        title={t("tree.batch.approvals", { count: pendingApprovals })}
-                        aria-label={t("tree.batch.approvals", { count: pendingApprovals })}
-                      >
-                        ◆ {pendingApprovals}
-                      </span>
-                    ) : null}
-                    {conflict === "write_risk" ? (
-                      <button
-                        type="button"
-                        className="dsn-tree__chip dsn-tree__chip--write"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          toggleConflictFilter();
-                        }}
-                        title={t("conflict.writeAria", { cwd: session.cwd })}
-                        aria-label={t("conflict.writeAria", { cwd: session.cwd })}
-                      >
-                        <WriteConflictShieldIcon size={10} aria-hidden="true" />
-                        {t("conflict.writeRisk")}
-                      </button>
-                    ) : conflict === "shared" ? (
-                      <span
-                        className="dsn-tree__chip dsn-tree__chip--shared"
-                        title={t("conflict.sharedTitle")}
-                      >
-                        <LockIcon size={9} aria-hidden="true" />
-                        {t("conflict.sharedCwd")}
-                      </span>
-                    ) : session.is_read_only ? (
-                      <span
-                        className="dsn-tree__chip dsn-tree__chip--readonly"
-                        title={t("conflict.readOnlyTitle")}
-                      >
-                        <LockIcon size={9} aria-hidden="true" />
-                        {t("conflict.readOnly")}
-                      </span>
-                    ) : null}
-                    {contextLimit > 0 ? (
-                      <span
-                        className="dsn-tree__context"
-                        role="img"
-                        aria-label={t("tree.contextAria", {
-                          used: formatCompactTokens(contextUsed),
-                          limit: formatCompactTokens(contextLimit),
-                          percent: Math.round(contextPercent),
-                        })}
-                        title={t("tree.contextTitle", {
-                          used: formatCompactTokens(contextUsed),
-                          limit: formatCompactTokens(contextLimit),
-                          percent: contextPercent.toFixed(1),
-                        })}
-                      >
-                        <span className="dsn-tree__context-bar" aria-hidden="true">
-                          <span
-                            className="dsn-tree__context-fill"
-                            style={{
-                              width: `${contextPercent}%`,
-                              "--dsn-context-tone": contextTone(contextPercent),
-                            } as CSSProperties}
-                          />
-                        </span>
-                        {Math.round(contextPercent)}%
-                      </span>
-                    ) : null}
-                  </div>
-                  </div>
-              </div>
+                row={row}
+                density={density}
+                isSelected={activeSelectedId === session.session_id}
+                isChecked={selectedSet.has(session.session_id)}
+                isPathTrunk={isOnSelectedPath(row)}
+                pathTone={pathTone}
+                conflict={session.conflict ??
+                  conflictBySession.get(session.session_id) ??
+                  null}
+                nowMs={terminalStatus(session.status) ? 0 : nowMs}
+                onSelect={onSelectSession}
+                onToggleSelected={toggleSelected}
+                onStatusFilter={onFilterStatus ? applyStatusFilter : undefined}
+                onConflictFilter={
+                  onToggleConflictFilter ? toggleConflictFilter : undefined
+                }
+                onKeyDown={onLeafKeyDown}
+              />
             );
           })}
           {rows.length === 0 ? (
             <div className="dsn-tree__empty">
-              <span className="dsn-tree__empty-icon"><WorkersIcon size={28} aria-hidden="true" /></span>
+              <span className="dsn-tree__empty-icon">
+                <WorkersIcon size={28} aria-hidden="true" />
+              </span>
               <span>
                 {emptyMessage ??
                   (filterActive ? t("lanes.empty") : t("tree.emptyWorkers"))}
@@ -1661,15 +1500,15 @@ export function TopologySwimlanes({
           </div>
           <p className="dsn-tree__dialog-subtitle">
             {t("stream.batchDialogSubtitle", {
-              count: pendingCancel?.sessions.length ?? 0,
+              count: pendingCancel?.sessionIds.length ?? 0,
             })}
           </p>
           <ul
             className="dsn-tree__dialog-list"
             aria-label={t("stream.batchDialogAffectedAria")}
           >
-            {(pendingCancel?.sessions ?? []).map((session) => (
-              <li key={session.session_id}>{session.session_id}</li>
+            {(pendingCancel?.sessionIds ?? []).map((sessionId) => (
+              <li key={sessionId}>{sessionId}</li>
             ))}
           </ul>
           {dialogError ? (
@@ -1693,7 +1532,7 @@ export function TopologySwimlanes({
               disabled={cancelling}
             >
               {t("stream.batchDialogCancelCount", {
-                count: pendingCancel?.sessions.length ?? 0,
+                count: pendingCancel?.sessionIds.length ?? 0,
               })}
             </button>
           </div>

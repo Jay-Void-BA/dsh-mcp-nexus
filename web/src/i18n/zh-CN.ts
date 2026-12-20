@@ -553,4 +553,55 @@ export const zhCN: Record<TranslationKey, string> = {
   "errors.batchCancelDialog": "批次取消失败。请检查 Worker 状态后重试。",
   "errors.resolveApproval": "无法处理此审批。队列未被更改；请重试一次。",
   "errors.rejectAll": "无法拒绝全部待审批请求。请检查网关连接后重试。",
+
+  /* Truncation, continuation, thought/output separation */
+  "session.truncated_incomplete": "截断未完成",
+  "session.truncated_incompleteHint":
+    "Worker 在生成完整回复前已停止（停止原因：{reason}）。",
+  "session.autoContinuing": "自动续推中 ({round}/{max})",
+  "session.autoContinuingAria": "正在进行第 {round}/{max} 轮自动续推",
+  "session.autoContinueExhausted":
+    "已达自动续推上限（{max} 轮），输出可能不完整。",
+  "session.thoughtPreview": "思考预览",
+  "session.lastOutput": "最后输出",
+  "session.stopReason": "停止原因",
+  "session.stopReason.end_turn": "正常结束",
+  "session.stopReason.max_tokens": "达到最大 Token",
+  "session.stopReason.max_turn_requests": "达到最大轮次请求",
+  "session.stopReason.refusal": "模型拒答",
+  "session.stopReason.cancelled": "已取消",
+  "session.thoughtChars": "思考 {count} 字符",
+  "session.messageChars": "输出 {count} 字符",
+
+  /* Token authentication modal and 401 handling */
+  "auth.title": "网关身份认证",
+  "auth.unauthorizedTitle": "需要身份认证",
+  "auth.unauthorizedBody":
+    "网关已拒绝当前会话凭据（HTTP 401）。" +
+    "请输入通过 --token 配置的访问令牌以重新连接。",
+  "auth.tokenLabel": "访问令牌",
+  "auth.tokenPlaceholder": "粘贴网关令牌",
+  "auth.tokenInputAria": "网关访问令牌（掩码输入）",
+  "auth.submit": "认证",
+  "auth.submitting": "正在认证...",
+  "auth.clear": "清除令牌",
+  "auth.closeAria": "关闭认证对话框",
+  "auth.invalid": "令牌无效。请核对令牌后重试。",
+  "auth.requiredBanner": "需要身份认证",
+  "auth.requiredDetail": "在提供有效访问令牌之前，实时重连已暂停。",
+  "auth.tokenStored": "令牌仅在当前浏览器会话中保存。",
+  "auth.tokenCleared": "已清除保存的令牌。",
+  "auth.sessionOnlyNote":
+    "令牌仅保存在 sessionStorage 中，绝不会写入 localStorage 或日志。",
+
+  /* Snapshot timeout and retry */
+  "toast.snapshotTimeout.title": "快照请求超时",
+  "notice.snapshotTimeout":
+    "快照请求在 {timeoutMs} ms 后超时。请重试或重新同步快照。",
+  "notice.resyncTimeout":
+    "快照重新同步在 {timeoutMs} ms 后超时。请检查网关状态后重试。",
+  "action.retry": "重试",
+  "banner.authRequiredTitle": "需要身份认证",
+  "banner.authRequiredBody":
+    "网关返回 HTTP 401。在提供有效访问令牌之前，重连已暂停。",
 };

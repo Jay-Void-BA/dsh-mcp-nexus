@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -26,144 +27,42 @@ import {
   WorkerStatusIcon,
 } from "./Icons";
 import { SessionDetailStream } from "./SessionDetailStream";
+import { formatCompactTokens, formatDuration, useI18n } from "../i18n";
 import {
-  formatCompactTokens,
-  formatDuration,
-  normalizeToolStatus,
-  translate,
-  useI18n,
-  type Locale,
-} from "../i18n";
+  AUTO_CONTINUE_MAX_ROUNDS,
+  DEFAULT_HISTORY_FILTERS,
+  EXPORT_CHUNK_EVENTS,
+  HISTORY_ROW_HEIGHT,
+  buildExportChunks,
+  computeVisibleRowWindow,
+  eventDiagnosticSource,
+  filterAndSortSessions,
+  filterReplayEvents,
+  findEventSeq,
+  formatStarted,
+  isErrorLifecycleEvent,
+  lastEventSeq,
+  sortAriaValue,
+  summarizeDiagnostics,
+  totalTokens,
+  type ReplayEventFilter,
+} from "./historyModel";
 import {
   TOKENS,
-  WORKER_STATUS_META,
   WORKER_STATUS_ORDER,
   sessionContextUsed,
-  sessionOutputTokens,
-  sessionPromptText,
-  sessionSummaryText,
-  sessionToolName,
   sessionWorkerId,
   workerStatusColor,
-  type Density,
   type HistoryFilters,
-  type HistorySession,
+  type HistoryModeFilter,
+  type HistoryReplayProps,
   type HistorySort,
   type HistoryStatusFilter,
-  type HistoryModeFilter,
   type HistoryTimeRange,
   type SessionEvent,
-  type SessionEventKind,
 } from "./types";
 
-export interface HistoryReplayProps {
-  sessions: readonly HistorySession[];
-  selectedSessionId?: string | null;
-  events: readonly SessionEvent[];
-  density?: Density;
-  loading?: boolean;
-  eventsLoading?: boolean;
-  onSelectSession: (sessionId: string) => void;
-  onQueryChange?: (filters: HistoryFilters) => void;
-  className?: string;
-}
-
-type ReplayEventFilter = "all" | "prompt" | "thinking" | "assistant" | "tools" | "usage";
-
-const DEFAULT_FILTERS: HistoryFilters = {
-  query: "",
-  status: "all",
-  mode: "all",
-  timeRange: "all",
-  sort: "newest",
-};
-
-const ROW_HEIGHT = 58;
-const OVERSCAN_ROWS = 6;
-
-const TIME_RANGE_MS: Record<Exclude<HistoryTimeRange, "all">, number> = {
-  "1h": 60 * 60 * 1_000,
-  "24h": 24 * 60 * 60 * 1_000,
-  "7d": 7 * 24 * 60 * 60 * 1_000,
-};
-
-const EVENT_FILTER_KINDS: Record<Exclude<ReplayEventFilter, "all">, readonly SessionEventKind[]> = {
-  prompt: ["user_prompt"],
-  thinking: ["agent_thought_chunk"],
-  assistant: ["agent_message_chunk"],
-  tools: ["tool_call", "tool_call_update"],
-  usage: ["usage_update"],
-};
-
-function formatStarted(ts: number, locale: Locale): string {
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString(locale, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-}
-
-function totalTokens(session: HistorySession): number {
-  return (session.tokens_in ?? 0) + sessionOutputTokens(session);
-}
-
-/**
- * Index the raw backend enum plus both localized status names, so typing
- * "completed", "已完成" or "error"/"异常" all match the same row.
- */
-function statusSearchText(status: HistorySession["status"]): string {
-  return [
-    status,
-    translate("en", `status.${status}`),
-    translate("zh-CN", `status.${status}`),
-  ].join(" ");
-}
-
-function searchableText(session: HistorySession): string {
-  return [
-    session.session_id,
-    sessionWorkerId(session),
-    session.cwd,
-    session.workspace_key,
-    session.worktree_branch,
-    session.model,
-    session.batch_id,
-    session.mode,
-    sessionPromptText(session),
-    sessionSummaryText(session),
-    sessionToolName(session),
-    WORKER_STATUS_META[session.status].label,
-    statusSearchText(session.status),
-  ]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase();
-}
-
-function sortSessions(sessions: readonly HistorySession[], sort: HistorySort): HistorySession[] {
-  const copy = [...sessions];
-  switch (sort) {
-    case "newest":
-      return copy.sort((a, b) => (b.ended_at_ms ?? b.updated_at_ms ?? b.started_at_ms) - (a.ended_at_ms ?? a.updated_at_ms ?? a.started_at_ms));
-    case "oldest":
-      return copy.sort((a, b) => a.started_at_ms - b.started_at_ms);
-    case "duration":
-      return copy.sort((a, b) => (b.duration_ms ?? 0) - (a.duration_ms ?? 0));
-    case "tokens":
-      return copy.sort((a, b) => totalTokens(b) - totalTokens(a));
-    default:
-      return copy;
-  }
-}
-
-function sortAriaValue(current: HistorySort, target: HistorySort): "ascending" | "descending" | "none" {
-  if (current !== target) return "none";
-  return target === "oldest" ? "ascending" : "descending";
-}
+export type { HistoryReplayProps } from "./types";
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -198,7 +97,7 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function HistoryReplay({
+export const HistoryReplay = memo(function HistoryReplay({
   sessions,
   selectedSessionId,
   events,
@@ -206,11 +105,10 @@ export function HistoryReplay({
   loading = false,
   eventsLoading = false,
   onSelectSession,
-  onQueryChange,
   className,
 }: HistoryReplayProps) {
   const { t, locale } = useI18n();
-  const [filters, setFilters] = useState<HistoryFilters>(DEFAULT_FILTERS);
+  const [filters, setFilters] = useState<HistoryFilters>(DEFAULT_HISTORY_FILTERS);
   const [listScrollTop, setListScrollTop] = useState(0);
   const [listViewportHeight, setListViewportHeight] = useState(360);
   const [eventFilter, setEventFilter] = useState<ReplayEventFilter>("all");
@@ -227,12 +125,6 @@ export function HistoryReplay({
     () => sessions.find((session) => session.session_id === selectedSessionId) ?? null,
     [sessions, selectedSessionId],
   );
-
-  useEffect(() => {
-    if (!onQueryChange) return;
-    const timer = window.setTimeout(() => onQueryChange(filters), 250);
-    return () => window.clearTimeout(timer);
-  }, [filters, onQueryChange]);
 
   useEffect(() => {
     const element = listRef.current;
@@ -253,31 +145,22 @@ export function HistoryReplay({
   }, []);
 
   useEffect(() => {
-    const lastSeq = events.reduce((max, event) => Math.max(max, event.seq_id), 0);
-    setCursorSeq(lastSeq);
+    setCursorSeq(lastEventSeq(events));
     setJumpRequest(null);
     setEventFilter("all");
     setJumpInput("");
-  }, [selectedSessionId, events.length]);
+    setListScrollTop(0);
+  }, [selectedSessionId]);
 
-  const filteredSessions = useMemo(() => {
-    const query = deferredQuery.trim().toLowerCase();
-    const now = Date.now();
-    const rangeMs = filters.timeRange === "all" ? null : TIME_RANGE_MS[filters.timeRange];
-    const filtered = sessions.filter((session) => {
-      if (filters.status !== "all" && session.status !== filters.status) return false;
-      if (filters.mode !== "all" && session.mode !== filters.mode) return false;
-      if (rangeMs !== null && session.started_at_ms < now - rangeMs) return false;
-      if (query && !searchableText(session).includes(query)) return false;
-      return true;
-    });
-    return sortSessions(filtered, filters.sort);
-  }, [sessions, deferredQuery, filters.status, filters.mode, filters.timeRange, filters.sort]);
+  const filteredSessions = useMemo(
+    () => filterAndSortSessions(sessions, filters, deferredQuery, Date.now()),
+    [sessions, deferredQuery, filters],
+  );
 
-  const startRow = Math.max(0, Math.floor(listScrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
-  const endRow = Math.min(
+  const { startRow, endRow } = computeVisibleRowWindow(
     filteredSessions.length,
-    Math.ceil((listScrollTop + listViewportHeight) / ROW_HEIGHT) + OVERSCAN_ROWS,
+    listScrollTop,
+    listViewportHeight,
   );
   const visibleRows = filteredSessions.slice(startRow, endRow);
 
@@ -290,22 +173,14 @@ export function HistoryReplay({
     });
   };
 
-  const filteredReplayEvents = useMemo(() => {
-    if (eventFilter === "all") return events;
-    const kinds = EVENT_FILTER_KINDS[eventFilter];
-    return events.filter((event) => kinds.includes(event.kind));
-  }, [events, eventFilter]);
+  const filteredReplayEvents = useMemo(
+    () => filterReplayEvents(events, eventFilter),
+    [events, eventFilter],
+  );
 
   const findEvent = useCallback(
-    (predicate: (event: SessionEvent) => boolean, direction: 1 | -1): number | null => {
-      const sortedEvents = [...events].sort((a, b) => a.seq_id - b.seq_id);
-      if (direction > 0) {
-        const next = sortedEvents.find((event) => event.seq_id > cursorSeq && predicate(event));
-        return next?.seq_id ?? null;
-      }
-      const previous = [...sortedEvents].reverse().find((event) => event.seq_id < cursorSeq && predicate(event));
-      return previous?.seq_id ?? null;
-    },
+    (predicate: (event: SessionEvent) => boolean, direction: 1 | -1): number | null =>
+      findEventSeq(events, cursorSeq, predicate, direction),
     [events, cursorSeq],
   );
 
@@ -316,7 +191,10 @@ export function HistoryReplay({
   };
 
   const goToPrevTool = () => {
-    const seq = findEvent((event) => event.kind === "tool_call" || event.kind === "tool_call_update", -1);
+    const seq = findEvent(
+      (event) => event.kind === "tool_call" || event.kind === "tool_call_update",
+      -1,
+    );
     if (seq !== null) {
       if (eventFilter !== "all" && eventFilter !== "tools") setEventFilter("all");
       jumpTo(seq);
@@ -324,19 +202,8 @@ export function HistoryReplay({
   };
 
   const goToNextError = () => {
-    // Structured classification only: never regex-match the localized divider
-    // text, which changes with the active language.
-    const seq = findEvent(
-      (event) =>
-        (event.kind === "session_lifecycle" &&
-          (event.status === "error" || event.status === "cancelled")) ||
-        ((event.kind === "tool_call" || event.kind === "tool_call_update") &&
-          normalizeToolStatus(event.tool_status) === "failed") ||
-        (event.kind === "system_divider" &&
-          (event.tone === "warning" || event.code === "gap_exceeded")) ||
-        (event.kind === "permission_audit" && event.decision === "expired_cancelled"),
-      1,
-    );
+    // Structured classification only: never regex-match localized copy.
+    const seq = findEvent(isErrorLifecycleEvent, 1);
     if (seq !== null) {
       if (eventFilter !== "all") setEventFilter("all");
       jumpTo(seq);
@@ -344,6 +211,7 @@ export function HistoryReplay({
   };
 
   const handleJumpInput = () => {
+    if (jumpInput.trim() === "") return;
     const seq = Number(jumpInput);
     if (!Number.isFinite(seq) || seq < 0) return;
     if (!events.some((event) => event.seq_id === seq)) return;
@@ -362,8 +230,8 @@ export function HistoryReplay({
 
   const handleExport = () => {
     if (!selectedSession) return;
-    const lines = events.map((event) => JSON.stringify(event.raw ?? event)).join("\n");
-    const blob = new Blob([lines], { type: "application/x-ndjson" });
+    const chunks = buildExportChunks(events, EXPORT_CHUNK_EVENTS);
+    const blob = new Blob(chunks, { type: "application/x-ndjson" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -378,7 +246,10 @@ export function HistoryReplay({
     setJumpRequest(null);
   }, []);
 
-  const updateFilter = <K extends keyof HistoryFilters>(key: K, value: HistoryFilters[K]) => {
+  const updateFilter = <K extends keyof HistoryFilters>(
+    key: K,
+    value: HistoryFilters[K],
+  ) => {
     setFilters((current) => ({ ...current, [key]: value }) as HistoryFilters);
   };
 
@@ -401,6 +272,42 @@ export function HistoryReplay({
       <ArrowUpDownIcon size={10} aria-hidden="true" />
     </button>
   );
+
+  const selectedDiagnostics = useMemo(
+    () => (selectedSession ? summarizeDiagnostics(selectedSession, t) : null),
+    [selectedSession, t],
+  );
+  const diagnosticEvent = useMemo(() => {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const source = eventDiagnosticSource(events[index]);
+      if (
+        source.error_message ||
+        source.error_code ||
+        source.stderr_tail ||
+        source.truncated_incomplete ||
+        source.stop_reason ||
+        (source.continuation_rounds ?? 0) > 0 ||
+        source.auto_continue_active
+      ) {
+        return summarizeDiagnostics(source, t);
+      }
+    }
+    return null;
+  }, [events, t]);
+  const hasSelectedDiagnostics =
+    selectedDiagnostics !== null &&
+    (selectedDiagnostics.truncatedIncomplete ||
+      selectedDiagnostics.continuationRounds > 0 ||
+      selectedDiagnostics.stopReasonLabel !== null ||
+      selectedDiagnostics.errorSummary !== null ||
+      selectedDiagnostics.stderrLabel !== null);
+  const hasEventDiagnostics =
+    diagnosticEvent !== null &&
+    (diagnosticEvent.truncatedIncomplete ||
+      diagnosticEvent.continuationRounds > 0 ||
+      diagnosticEvent.stopReasonLabel !== null ||
+      diagnosticEvent.errorSummary !== null ||
+      diagnosticEvent.stderrLabel !== null);
 
   return (
     <section
@@ -436,6 +343,12 @@ export function HistoryReplay({
         .dsn-history__cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .dsn-history__status { display: inline-flex; align-items: center; gap: 4px; color: var(--dsn-status-color, #9FB0C4); font-size: 11px; }
         .dsn-history__status-text { overflow: hidden; text-overflow: ellipsis; }
+        .dsn-history__badges { display: flex; align-items: center; gap: 3px; margin-top: 1px; overflow: hidden; }
+        .dsn-history__badge { flex: 0 1 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; border: 1px solid var(--border-subtle, #1F2A37); border-radius: var(--radius-xs, 2px); color: var(--text-muted, #8A9DB2); font-size: 10px; line-height: 14px; }
+        .dsn-history__badge--warn { color: var(--signal-amber, #FBBF24); border-color: var(--signal-amber-tint, #33240B); background: var(--signal-amber-tint, #33240B); }
+        .dsn-history__badge--error { color: var(--signal-red-text, #FCA5A5); border-color: var(--signal-red-tint, #3B1219); background: var(--signal-red-tint, #3B1219); }
+        .dsn-history__diag { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 5px var(--space-3, 12px); border-bottom: 1px solid var(--border-subtle, #1F2A37); background: var(--bg-surface-inset, #080C10); color: var(--text-secondary, #9FB0C4); font-size: 11px; }
+        .dsn-history__diag-item { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .dsn-history__id { display: flex; flex-direction: column; gap: 1px; }
         .dsn-history__id-main { color: var(--text-primary, #E6EDF5); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
         .dsn-history__id-sub { color: var(--text-muted, #8A9DB2); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
@@ -556,7 +469,7 @@ export function HistoryReplay({
               <div className="dsn-history__column dsn-history__cell--tokens" role="columnheader" aria-sort={sortAriaValue(filters.sort, "tokens")}>{sortButton("tokens", t("history.col.tokens"))}</div>
             </div>
             <div className="dsn-history__viewport" ref={listRef} onScroll={handleListScroll} role="rowgroup">
-              <div className="dsn-history__rows" style={{ height: Math.max(filteredSessions.length * ROW_HEIGHT, listViewportHeight) }}>
+              <div className="dsn-history__rows" style={{ height: Math.max(filteredSessions.length * HISTORY_ROW_HEIGHT, listViewportHeight) }}>
                 {visibleRows.map((session, index) => {
                   const absoluteIndex = startRow + index;
                   const isSelected = session.session_id === selectedSessionId;
@@ -564,11 +477,16 @@ export function HistoryReplay({
                   const contextPercent = session.context_limit && session.context_limit > 0
                     ? (sessionContextUsed(session) / session.context_limit) * 100
                     : null;
+                  const rowDiagnostics = summarizeDiagnostics(session, t);
+                  const hasDiagnostics =
+                    rowDiagnostics.truncatedIncomplete ||
+                    rowDiagnostics.continuationRounds > 0 ||
+                    rowDiagnostics.errorSummary !== null;
                   return (
                     <div
                       key={session.session_id}
                       className={`dsn-history__row${isSelected ? " is-selected" : ""}`}
-                      style={{ top: absoluteIndex * ROW_HEIGHT, height: ROW_HEIGHT }}
+                      style={{ top: absoluteIndex * HISTORY_ROW_HEIGHT, height: HISTORY_ROW_HEIGHT }}
                       role="row"
                       tabIndex={0}
                       aria-selected={isSelected}
@@ -587,6 +505,41 @@ export function HistoryReplay({
                           <WorkerStatusIcon status={session.status} size={13} aria-hidden="true" />
                           <span className="dsn-history__status-text">{t(`status.${session.status}`)}</span>
                         </span>
+                        {hasDiagnostics ? (
+                          <span className="dsn-history__badges">
+                            {rowDiagnostics.truncatedIncomplete ? (
+                              <span
+                                className="dsn-history__badge dsn-history__badge--warn"
+                                title={rowDiagnostics.truncatedHint ?? undefined}
+                              >
+                                {t("session.truncated_incomplete")}
+                              </span>
+                            ) : null}
+                            {rowDiagnostics.continuationRounds > 0 ? (
+                              <span
+                                className="dsn-history__badge"
+                                title={
+                                  rowDiagnostics.continuationExhausted
+                                    ? rowDiagnostics.continuationLabel ?? undefined
+                                    : t("session.autoContinuingAria", {
+                                        round: rowDiagnostics.continuationRounds,
+                                        max: AUTO_CONTINUE_MAX_ROUNDS,
+                                      })
+                                }
+                              >
+                                {rowDiagnostics.continuationLabel}
+                              </span>
+                            ) : null}
+                            {rowDiagnostics.errorSummary ? (
+                              <span
+                                className="dsn-history__badge dsn-history__badge--error"
+                                title={rowDiagnostics.errorSummary}
+                              >
+                                {rowDiagnostics.errorSummary}
+                              </span>
+                            ) : null}
+                          </span>
+                        ) : null}
                       </div>
                       <div className="dsn-history__cell dsn-history__id">
                         <span className="dsn-history__id-main" title={session.session_id}>{session.session_id}</span>
@@ -654,6 +607,49 @@ export function HistoryReplay({
                   {t("history.replay.exportJsonl")}
                 </button>
               </div>
+              {hasSelectedDiagnostics || hasEventDiagnostics ? (
+                <div className="dsn-history__diag" role="status">
+                  {selectedDiagnostics?.truncatedIncomplete ? (
+                    <span
+                      className="dsn-history__badge dsn-history__badge--warn"
+                      title={selectedDiagnostics.truncatedHint ?? undefined}
+                    >
+                      {t("session.truncated_incomplete")}
+                    </span>
+                  ) : null}
+                  {selectedDiagnostics && selectedDiagnostics.continuationRounds > 0 ? (
+                    <span className="dsn-history__diag-item">
+                      {selectedDiagnostics.continuationLabel}
+                    </span>
+                  ) : null}
+                  {selectedDiagnostics?.stopReasonLabel ? (
+                    <span className="dsn-history__diag-item">
+                      {t("session.stopReason")}: {selectedDiagnostics.stopReasonLabel}
+                    </span>
+                  ) : null}
+                  {selectedDiagnostics?.errorSummary ? (
+                    <span
+                      className="dsn-history__badge dsn-history__badge--error"
+                      title={selectedDiagnostics.errorSummary}
+                    >
+                      {selectedDiagnostics.errorSummary}
+                    </span>
+                  ) : null}
+                  {selectedDiagnostics?.stderrLabel ? (
+                    <span className="dsn-history__diag-item">
+                      {selectedDiagnostics.stderrLabel}
+                    </span>
+                  ) : null}
+                  {diagnosticEvent && !selectedDiagnostics?.errorSummary && diagnosticEvent.errorSummary ? (
+                    <span
+                      className="dsn-history__badge dsn-history__badge--error"
+                      title={diagnosticEvent.errorSummary}
+                    >
+                      {diagnosticEvent.errorSummary}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="dsn-history__controls">
                 <label className="dsn-history__control-label">
                   {t("history.eventFilter")}
@@ -730,4 +726,4 @@ export function HistoryReplay({
       </div>
     </section>
   );
-}
+});

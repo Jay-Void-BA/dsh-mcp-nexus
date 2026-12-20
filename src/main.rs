@@ -88,10 +88,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     pool.start_background_tasks();
 
     let listener = TcpListener::bind((ip, cli.port)).await?;
+    let auth_enabled = pool
+        .config()
+        .auth_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
     tracing::info!(
         bind_addr = %listener.local_addr()?,
         db_path = %db_path.display(),
+        boot_id = %pool.boot_id(),
+        auth_enabled = auth_enabled,
         max_concurrency = pool.config().max_concurrency,
+        max_continuation_rounds = pool.config().max_continuation_rounds,
+        response_idle_timeout_ms = pool.config().response_idle_timeout_ms,
         default_provider = %pool.config().default_provider,
         default_model = %pool.config().default_model,
         "dsh-mcp-nexus gateway listening"
@@ -103,10 +112,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     pool.shutdown_all().await;
-    tracing::info!("worker pool drained; exiting");
+    tracing::info!("worker pool drained; releasing overlay");
 
     // Keep the temporary cordis overlay alive until after shutdown so the
     // overlay file is removed only once all workers have exited.
     drop(overlay_guard);
+    tracing::info!(boot_id = %pool.boot_id(), "graceful shutdown complete; exiting");
     Ok(())
 }

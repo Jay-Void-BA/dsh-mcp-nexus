@@ -31,17 +31,28 @@ export const API_ROOT = 'api';
 /** WebSocket endpoint defined by UI_UX_SPEC §5.1. */
 export const WS_PATH = 'api/ws';
 
+/** sessionStorage key holding the optional gateway token (never localStorage). */
+export const AUTH_TOKEN_STORAGE_KEY = 'dsh_nexus_auth_token';
+
+/** Default timeout applied to snapshot and other REST requests (P0-3). */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+
 export class ApiError extends Error {
   readonly status: number;
   readonly statusText: string;
   readonly body: ApiErrorBody | null;
   readonly code: string | null;
+  /** True for HTTP 401 responses so the store can pause and prompt for a token. */
+  readonly isUnauthorized: boolean;
+  /** True when the request was aborted by the client-side timeout. */
+  readonly isTimeout: boolean;
 
   constructor(
     message: string,
     status: number,
     statusText: string,
     body: ApiErrorBody | null = null,
+    options?: { isTimeout?: boolean },
   ) {
     super(message);
     this.name = 'ApiError';
@@ -49,17 +60,86 @@ export class ApiError extends Error {
     this.statusText = statusText;
     this.body = body;
     this.code = extractErrorCode(body);
+    this.isUnauthorized = status === 401;
+    this.isTimeout = options?.isTimeout === true;
     Object.setPrototypeOf(this, ApiError.prototype);
   }
 }
 
+/* ----------------------------------------------------------------------------
+   Token storage helpers (sessionStorage only; never log token values)
+   -------------------------------------------------------------------------- */
+
+export function getStoredAuthToken(): string | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAuthToken(token: string): void {
+  const trimmed = token.trim();
+  if (!trimmed) {
+    clearStoredAuthToken();
+    return;
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, trimmed);
+    }
+  } catch {
+    /* Locked-down storage must not break the auth flow. */
+  }
+}
+
+export function clearStoredAuthToken(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export function hasStoredAuthToken(): boolean {
+  return getStoredAuthToken() !== null;
+}
+
+/**
+ * Build the /api/ws URL including last_event_id and optional ?token=...
+ * Token values are never logged.
+ */
+export function buildWsUrl(lastSeq: number, token?: string | null): string {
+  const base =
+    typeof document !== 'undefined'
+      ? new URL(WS_PATH, document.baseURI)
+      : new URL('http://127.0.0.1:3081/' + WS_PATH);
+  base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (Number.isFinite(lastSeq)) {
+    base.searchParams.set('last_event_id', String(Math.max(0, lastSeq)));
+  }
+  const effectiveToken = token === undefined ? getStoredAuthToken() : token;
+  if (effectiveToken && effectiveToken.trim().length > 0) {
+    base.searchParams.set('token', effectiveToken.trim());
+  }
+  return base.toString();
+}
+
 type QueryValue = string | number | boolean | null | undefined | readonly (string | number)[];
 
-interface RequestOptions {
+export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH';
   query?: object;
   body?: unknown;
   signal?: AbortSignal;
+  /** Per-request timeout in ms; defaults to DEFAULT_REQUEST_TIMEOUT_MS. */
+  timeoutMs?: number;
 }
 
 function resolveBaseUrl(): URL {
@@ -118,10 +198,39 @@ async function parseBody(response: Response): Promise<unknown> {
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
+  const token = getStoredAuthToken();
+  if (token) {
+    headers.Authorization = 'Bearer ' + token;
+  }
+
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const externalSignal = options.signal;
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
   const init: RequestInit = {
     method: options.method ?? 'GET',
     headers,
-    signal: options.signal,
+    signal: controller.signal,
     credentials: 'same-origin',
   };
 
@@ -134,13 +243,28 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   try {
     response = await fetch(buildApiUrl(path, options.query), init);
   } catch (error) {
+    if (timedOut) {
+      throw new ApiError(
+        'Request timed out after ' + timeoutMs + ' ms',
+        0,
+        'Timeout',
+        null,
+        { isTimeout: true },
+      );
+    }
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    if (error instanceof Error && error.name === 'AbortError') throw error;
     throw new ApiError(
       error instanceof Error ? error.message : 'Network request failed',
       0,
       'Network Error',
       null,
     );
+  } finally {
+    clearTimeout(timeoutHandle);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   if (!response.ok) {
@@ -156,7 +280,12 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const body = await parseBody(response);
   if (body === null || body === '') return undefined as unknown as T;
   if (typeof body === 'string') {
-    throw new ApiError('Expected JSON response but received text', response.status, response.statusText, null);
+    throw new ApiError(
+      'Expected JSON response but received text',
+      response.status,
+      response.statusText,
+      null,
+    );
   }
   return body as T;
 }
@@ -259,21 +388,36 @@ export function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
    DSH-C locked API surface (exact names used by the App assembly layer)
    -------------------------------------------------------------------------- */
 
+export interface FetchSnapshotOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 /** GET /api/snapshot — initial hydration and gap_exceeded full resync. */
-export function fetchSnapshot(): Promise<SystemSnapshot> {
-  return request<SystemSnapshot>('snapshot');
+export function fetchSnapshot(
+  options: FetchSnapshotOptions = {},
+): Promise<SystemSnapshot> {
+  return request<SystemSnapshot>('snapshot', {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+  });
 }
 
 /** GET /api/sessions — SQLite WAL history search. */
 export async function fetchSessions(
   params: Record<string, string | number | undefined>,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<HistoryResponse> {
   const raw = await request<{
     items?: SessionSummary[];
     sessions?: SessionSummary[];
     next_cursor?: string | null;
     total_returned?: number;
-  }>('sessions', { query: params });
+  }>('sessions', {
+    query: params,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
   const items = raw.items ?? raw.sessions ?? [];
   return {
     items,
@@ -286,12 +430,17 @@ export async function fetchSessions(
 export async function fetchSessionEvents(
   sessionId: string,
   params: { after_seq?: number; before_seq?: number; limit?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<{ session_id: string; events: WsEnvelope[]; has_more: boolean }> {
   const raw = await request<{
     session_id?: string;
     events?: WsEnvelope[];
     has_more?: boolean;
-  }>('sessions/' + encodeURIComponent(sessionId) + '/events', { query: params });
+  }>('sessions/' + encodeURIComponent(sessionId) + '/events', {
+    query: params,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
   return {
     session_id: raw.session_id ?? sessionId,
     events: raw.events ?? [],

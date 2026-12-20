@@ -303,7 +303,7 @@ def handle_message(message):
                 "id": message.get("id"),
                 "result": {"sessionId": session_id},
             })
-        elif method == "session/load":
+        elif method in ("session/load", "session/resume"):
             params = message.get("params") or {}
             session_id = str(params.get("sessionId") or "")
             if not session_id:
@@ -321,6 +321,12 @@ def handle_message(message):
             cancel_active()
         elif method == "session/close":
             cancel_active()
+            if message.get("id") is not None:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {},
+                })
         return
 
     if "id" in message and "result" in message:
@@ -2172,8 +2178,42 @@ async fn test_mcp_token_auth_and_secret_redaction() {
     assert_eq!(status["auth"].as_str(), Some("token"));
     assert!(!status.to_string().contains(token));
 
+    let unauth_snapshot = client
+        .get(format!("{base_url}/api/snapshot"))
+        .send()
+        .await
+        .expect("GET snapshot without token");
+    assert_eq!(unauth_snapshot.status().as_u16(), 401);
+    let unauth_snapshot_auth = unauth_snapshot
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        unauth_snapshot_auth.starts_with("Bearer"),
+        "missing Bearer WWW-Authenticate on snapshot 401: {unauth_snapshot_auth}"
+    );
+
+    let unauth_patch = client
+        .patch(format!("{base_url}/api/config"))
+        .json(&json!({"max_concurrency": 2}))
+        .send()
+        .await
+        .expect("PATCH config without token");
+    assert_eq!(unauth_patch.status().as_u16(), 401);
+    let unauth_patch_auth = unauth_patch
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        unauth_patch_auth.starts_with("Bearer"),
+        "missing Bearer WWW-Authenticate on config 401: {unauth_patch_auth}"
+    );
+
     let snapshot = client
         .get(format!("{base_url}/api/snapshot"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await
         .expect("GET snapshot");
@@ -2188,6 +2228,7 @@ async fn test_mcp_token_auth_and_secret_redaction() {
 
     let config_patch = client
         .patch(format!("{base_url}/api/config"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .json(&json!({"max_concurrency": 2}))
         .send()
         .await

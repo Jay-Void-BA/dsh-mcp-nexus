@@ -71,6 +71,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: rustfmt, clippy
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -86,13 +87,18 @@ jobs:
             echo "::warning::web/package.json is not present in this checkout; keeping the committed web/dist placeholder page."
             exit 0
           fi
-          if [ -f pnpm-lock.yaml ]; then
-            pnpm install --frozen-lockfile
-          else
-            pnpm install
-          fi
+          pnpm install --no-frozen-lockfile
+          pnpm test
           pnpm run typecheck
           pnpm run build
+
+      - name: Rust format, clippy and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
 
       - name: Build release binary
         run: cargo build --release

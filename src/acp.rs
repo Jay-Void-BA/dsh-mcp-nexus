@@ -8,14 +8,21 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::config::GRACEFUL_SIGTERM_WAIT_MS;
+use crate::models::MAX_STDOUT_LINE_BYTES;
 use crate::pool::{sanitize_error_line, sanitize_error_message};
 
 const ACP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound every stdin lock acquisition and write so a wedged worker cannot
+/// block the cancellation or shutdown path forever.
+const STDIN_IO_TIMEOUT_MS: u64 = 5_000;
+/// Bound the standard `session/close` JSON-RPC request round-trip.
+const SESSION_CLOSE_TIMEOUT_MS: u64 = 2_000;
 const SHUTDOWN_NATURAL_WAIT_MS: u64 = 250;
 const SHUTDOWN_POLL_INTERVAL_MS: u64 = 25;
 const STDERR_DEBUG_LINE_LIMIT: u64 = 64;
@@ -65,6 +72,8 @@ pub enum AcpError {
     Cancelled,
     #[error("ACP request timed out")]
     TimedOut,
+    #[error("ACP response stream was idle for too long")]
+    IdleTimedOut,
     #[error("ACP stdin is closed")]
     Closed,
     #[error("io error: {0}")]
@@ -81,6 +90,7 @@ impl AcpError {
             Self::ProcessExited => "worker_exited",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timeout",
+            Self::IdleTimedOut => "idle_timeout",
             Self::Closed | Self::Io(_) => "io_error",
         }
     }
@@ -340,14 +350,25 @@ pub enum AcpIncoming {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AcpTurnResult {
+pub struct AcpPromptResult {
     pub stop_reason: Option<String>,
     pub final_text: String,
     pub context_tokens: u64,
     pub context_limit: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub thought_chars: u64,
+    #[serde(default)]
+    pub message_chars: u64,
+    #[serde(default)]
+    pub tool_call_count: u32,
     pub raw: Value,
 }
+
+/// Backward-compatible name used by existing pool call sites.
+pub type AcpTurnResult = AcpPromptResult;
+/// Alternate public name for prompt-outcome consumers.
+pub type PromptOutcome = AcpPromptResult;
 
 #[derive(Debug, Clone, Default)]
 struct TurnAccumulator {
@@ -355,6 +376,9 @@ struct TurnAccumulator {
     context_tokens: u64,
     context_limit: u64,
     output_tokens: u64,
+    thought_chars: u64,
+    message_chars: u64,
+    tool_call_count: u32,
 }
 
 /// Map of outstanding JSON-RPC request ids to the senders that resolve them.
@@ -370,6 +394,10 @@ pub struct AcpWorker {
     turn_accumulator: Arc<Mutex<TurnAccumulator>>,
     stderr_buf: Arc<Mutex<VecDeque<String>>>,
     exit_tx: watch::Sender<bool>,
+    activity_tx: watch::Sender<u64>,
+    response_idle_timeout_ms: AtomicU64,
+    stdout_reader: JoinHandle<()>,
+    stderr_reader: JoinHandle<()>,
     shutdown_lock: tokio::sync::Mutex<()>,
     shutdown_complete: AtomicBool,
     session_id: String,
@@ -454,16 +482,18 @@ impl AcpWorker {
         let turn_accumulator = Arc::new(Mutex::new(TurnAccumulator::default()));
         let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
         let (exit_tx, _exit_rx) = watch::channel(false);
+        let (activity_tx, _activity_rx) = watch::channel(0_u64);
 
-        tokio::spawn(read_stdout(
+        let stdout_reader = tokio::spawn(read_stdout(
             stdout,
             pending_requests.clone(),
             event_sink.clone(),
             turn_accumulator.clone(),
             exit_tx.clone(),
+            activity_tx.clone(),
             pid,
         ));
-        tokio::spawn(read_stderr(stderr, pid, stderr_buf.clone()));
+        let stderr_reader = tokio::spawn(read_stderr(stderr, pid, stderr_buf.clone()));
 
         let mut worker = Self {
             child: tokio::sync::Mutex::new(child),
@@ -474,6 +504,10 @@ impl AcpWorker {
             turn_accumulator,
             stderr_buf,
             exit_tx,
+            activity_tx,
+            response_idle_timeout_ms: AtomicU64::new(0),
+            stdout_reader,
+            stderr_reader,
             shutdown_lock: tokio::sync::Mutex::new(()),
             shutdown_complete: AtomicBool::new(false),
             session_id: String::new(),
@@ -541,6 +575,12 @@ impl AcpWorker {
         *self.exit_tx.borrow()
     }
 
+    /// Enables per-turn stdout idle detection. `0` disables it.
+    pub fn set_response_idle_timeout_ms(&self, timeout_ms: u64) {
+        self.response_idle_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
+    }
+
     async fn handshake(&self, config: &AcpSpawnConfig) -> Result<String, AcpError> {
         self.request_with_timeout(
             "initialize",
@@ -556,23 +596,28 @@ impl AcpWorker {
             .filter(|value| !value.is_empty());
 
         if let Some(requested_session_id) = requested {
-            let load_params = json!({
+            let resume_params = json!({
                 "sessionId": requested_session_id,
                 "cwd": config.cwd.to_string_lossy().into_owned(),
                 "mcpServers": [],
             });
             match self
-                .request_with_timeout("session/load", load_params, ACP_INITIALIZE_TIMEOUT)
+                .request_with_timeout("session/resume", resume_params, ACP_INITIALIZE_TIMEOUT)
                 .await
             {
                 Ok(result) => {
                     return Ok(extract_session_id(&result)
                         .unwrap_or_else(|| requested_session_id.to_string()));
                 }
-                Err(_) => {
-                    tracing::debug!(
+                Err(err) => {
+                    let method_not_found = matches!(&err, AcpError::Rpc { code: -32601, .. });
+                    let safe_error = sanitize_error_message(&err.to_string());
+                    tracing::warn!(
                         worker_pid = ?self.pid,
-                        "acp session/load unavailable; falling back to session/new"
+                        requested_session_id = %requested_session_id,
+                        method_not_found,
+                        error = %safe_error,
+                        "acp session/resume unavailable; explicitly falling back to session/new"
                     );
                 }
             }
@@ -654,13 +699,19 @@ impl AcpWorker {
         let mut bytes = serde_json::to_vec(message)
             .map_err(|err| AcpError::Protocol(format!("unable to encode JSON-RPC: {err}")))?;
         bytes.push(b'\n');
-        let mut stdin_guard = self.stdin.lock().await;
-        let Some(stdin) = stdin_guard.as_mut() else {
-            return Err(AcpError::Closed);
+        let write = async {
+            let mut stdin_guard = self.stdin.lock().await;
+            let Some(stdin) = stdin_guard.as_mut() else {
+                return Err(AcpError::Closed);
+            };
+            stdin.write_all(&bytes).await?;
+            stdin.flush().await?;
+            Ok::<(), AcpError>(())
         };
-        stdin.write_all(&bytes).await?;
-        stdin.flush().await?;
-        Ok(())
+        match tokio::time::timeout(Duration::from_millis(STDIN_IO_TIMEOUT_MS), write).await {
+            Ok(result) => result,
+            Err(_) => Err(AcpError::TimedOut),
+        }
     }
 
     async fn send_notification(&self, method: &str, params: Value) -> Result<(), AcpError> {
@@ -694,7 +745,7 @@ impl AcpWorker {
         cancel_rx: watch::Receiver<bool>,
         timeout: Duration,
         event_tx: mpsc::UnboundedSender<AcpIncoming>,
-    ) -> Result<AcpTurnResult, AcpError> {
+    ) -> Result<AcpPromptResult, AcpError> {
         self.set_event_sink(Some(event_tx));
         let result = self
             .run_prompt_inner(acp_session_id, prompt, turn_id, cancel_rx, timeout)
@@ -710,7 +761,7 @@ impl AcpWorker {
         turn_id: &str,
         mut cancel_rx: watch::Receiver<bool>,
         timeout: Duration,
-    ) -> Result<AcpTurnResult, AcpError> {
+    ) -> Result<AcpPromptResult, AcpError> {
         {
             let mut accumulator = lock_unpoison(&self.turn_accumulator);
             *accumulator = TurnAccumulator::default();
@@ -737,6 +788,10 @@ impl AcpWorker {
         let timeout_sleep = tokio::time::sleep(timeout);
         tokio::pin!(timeout_sleep);
         let mut exit_rx = self.exit_tx.subscribe();
+        let idle_timeout_ms = self.response_idle_timeout_ms.load(Ordering::Relaxed);
+        let idle_enabled = idle_timeout_ms > 0;
+        let idle_duration = Duration::from_millis(idle_timeout_ms.max(1));
+        let mut activity_rx = self.activity_tx.subscribe();
 
         if *cancel_rx.borrow() {
             return self
@@ -755,56 +810,81 @@ impl AcpWorker {
             return Err(AcpError::ProcessExited);
         }
 
-        tokio::select! {
-            biased;
-            response = &mut response_rx => {
-                match response {
-                    Ok(Ok(result)) => {
-                        let stop_reason = extract_stop_reason(&result);
-                        if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
-                            tracing::info!(
-                                session_id = %acp_session_id,
-                                turn_id = %turn_id,
-                                worker_pid = ?self.pid,
-                                request_id,
-                                stop_reason = ?stop_reason,
-                                graceful_ack = true,
-                                "acp prompt ended cancelled by worker"
-                            );
+        loop {
+            tokio::select! {
+                biased;
+                response = &mut response_rx => {
+                    return match response {
+                        Ok(Ok(result)) => {
+                            let stop_reason = extract_stop_reason(&result);
+                            if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
+                                tracing::info!(
+                                    session_id = %acp_session_id,
+                                    turn_id = %turn_id,
+                                    worker_pid = ?self.pid,
+                                    request_id,
+                                    stop_reason = ?stop_reason,
+                                    graceful_ack = true,
+                                    "acp prompt ended cancelled by worker"
+                                );
+                            }
+                            self.finish_prompt_result(result)
                         }
-                        self.finish_prompt_result(result)
-                    }
-                    Ok(Err(err)) => Err(err),
-                    Err(_) => Err(AcpError::ProcessExited),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(AcpError::ProcessExited),
+                    };
                 }
-            }
-            _ = &mut timeout_sleep => {
-                tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
-                self.await_cancel_ack(
-                    acp_session_id,
-                    turn_id,
-                    request_id,
-                    &mut response_rx,
-                    &mut exit_rx,
-                    true,
-                )
-                .await
-            }
-            _ = wait_for_cancel(&mut cancel_rx) => {
-                tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
-                self.await_cancel_ack(
-                    acp_session_id,
-                    turn_id,
-                    request_id,
-                    &mut response_rx,
-                    &mut exit_rx,
-                    false,
-                )
-                .await
-            }
-            _ = wait_for_exit(&mut exit_rx) => {
-                self.remove_pending(request_id);
-                Err(AcpError::ProcessExited)
+                _ = &mut timeout_sleep => {
+                    tracing::debug!(turn_id = %turn_id, "acp prompt timed out");
+                    return self
+                        .await_cancel_ack(
+                            acp_session_id,
+                            turn_id,
+                            request_id,
+                            &mut response_rx,
+                            &mut exit_rx,
+                            true,
+                        )
+                        .await;
+                }
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    tracing::debug!(turn_id = %turn_id, "acp prompt cancelled");
+                    return self
+                        .await_cancel_ack(
+                            acp_session_id,
+                            turn_id,
+                            request_id,
+                            &mut response_rx,
+                            &mut exit_rx,
+                            false,
+                        )
+                        .await;
+                }
+                _ = wait_for_exit(&mut exit_rx) => {
+                    self.remove_pending(request_id);
+                    return Err(AcpError::ProcessExited);
+                }
+                _ = wait_for_idle(&mut activity_rx, idle_duration), if idle_enabled => {
+                    tracing::warn!(
+                        session_id = %acp_session_id,
+                        turn_id = %turn_id,
+                        worker_pid = ?self.pid,
+                        request_id,
+                        idle_timeout_ms,
+                        "acp response stream idle timeout"
+                    );
+                    let _ = self
+                        .await_cancel_ack(
+                            acp_session_id,
+                            turn_id,
+                            request_id,
+                            &mut response_rx,
+                            &mut exit_rx,
+                            false,
+                        )
+                        .await;
+                    return Err(AcpError::IdleTimedOut);
+                }
             }
         }
     }
@@ -822,7 +902,7 @@ impl AcpWorker {
         response_rx: &mut oneshot::Receiver<Result<Value, AcpError>>,
         exit_rx: &mut watch::Receiver<bool>,
         timed_out: bool,
-    ) -> Result<AcpTurnResult, AcpError> {
+    ) -> Result<AcpPromptResult, AcpError> {
         let cancel_kind = if timed_out { "timeout" } else { "cancelled" };
         match tokio::time::timeout(
             Duration::from_millis(CANCEL_SEND_TIMEOUT_MS),
@@ -918,7 +998,7 @@ impl AcpWorker {
         }
     }
 
-    fn finish_prompt_result(&self, result: Value) -> Result<AcpTurnResult, AcpError> {
+    fn finish_prompt_result(&self, result: Value) -> Result<AcpPromptResult, AcpError> {
         let stop_reason = extract_stop_reason(&result);
         if matches!(stop_reason.as_deref(), Some("cancelled" | "canceled")) {
             return Err(AcpError::Cancelled);
@@ -941,12 +1021,15 @@ impl AcpWorker {
         } else {
             accumulator.output_tokens
         };
-        Ok(AcpTurnResult {
+        Ok(AcpPromptResult {
             stop_reason,
             final_text: accumulator.output_text,
             context_tokens,
             context_limit,
             output_tokens,
+            thought_chars: accumulator.thought_chars,
+            message_chars: accumulator.message_chars,
+            tool_call_count: accumulator.tool_call_count,
             raw: result,
         })
     }
@@ -968,42 +1051,84 @@ impl AcpWorker {
         }
 
         if !self.session_id.is_empty() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(CANCEL_SEND_TIMEOUT_MS),
-                self.send_notification("session/close", json!({"sessionId": self.session_id})),
+            let close_params = json!({"sessionId": self.session_id});
+            let close = self.request_with_timeout(
+                "session/close",
+                close_params,
+                Duration::from_millis(SESSION_CLOSE_TIMEOUT_MS),
+            );
+            match tokio::time::timeout(
+                Duration::from_millis(SESSION_CLOSE_TIMEOUT_MS),
+                close,
             )
-            .await;
-        }
-        {
-            let mut stdin_guard = self.stdin.lock().await;
-            let _ = stdin_guard.take();
-        }
-
-        let natural_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(SHUTDOWN_NATURAL_WAIT_MS);
-        loop {
-            let try_wait = {
-                let mut child = self.child.lock().await;
-                child.try_wait()
-            };
-            match try_wait {
-                Ok(Some(_)) => {
-                    self.finish_shutdown();
-                    return Ok(());
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::debug!(
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    let safe_error = sanitize_error_message(&err.to_string());
+                    tracing::warn!(
                         worker_pid = ?self.pid,
-                        error = %err,
-                        "acp worker try_wait failed during shutdown"
+                        error = %safe_error,
+                        "acp session/close request failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        worker_pid = ?self.pid,
+                        timeout_ms = SESSION_CLOSE_TIMEOUT_MS,
+                        "acp session/close request timed out"
                     );
                 }
             }
-            if tokio::time::Instant::now() >= natural_deadline {
-                break;
+        }
+
+        let stdin_closed = match tokio::time::timeout(
+            Duration::from_millis(STDIN_IO_TIMEOUT_MS),
+            self.stdin.lock(),
+        )
+        .await
+        {
+            Ok(mut stdin_guard) => {
+                let _ = stdin_guard.take();
+                true
             }
-            tokio::time::sleep(Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)).await;
+            Err(_) => {
+                tracing::warn!(
+                    worker_pid = ?self.pid,
+                    timeout_ms = STDIN_IO_TIMEOUT_MS,
+                    "timed out acquiring acp stdin for shutdown; escalating to SIGTERM/SIGKILL"
+                );
+                false
+            }
+        };
+
+        if stdin_closed {
+            let natural_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(SHUTDOWN_NATURAL_WAIT_MS);
+            loop {
+                let try_wait = {
+                    let mut child = self.child.lock().await;
+                    child.try_wait()
+                };
+                match try_wait {
+                    Ok(Some(_)) => {
+                        self.finish_shutdown();
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            worker_pid = ?self.pid,
+                            error = %err,
+                            "acp worker try_wait failed during shutdown"
+                        );
+                    }
+                }
+                if tokio::time::Instant::now() >= natural_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)).await;
+            }
         }
 
         let mut child = self.child.lock().await;
@@ -1055,7 +1180,32 @@ impl AcpWorker {
     }
 
     fn finish_shutdown(&self) {
+        self.stdout_reader.abort();
+        self.stderr_reader.abort();
         self.shutdown_complete.store(true, Ordering::SeqCst);
+        let _ = self.exit_tx.send_replace(true);
+        fail_pending(&self.pending_requests);
+    }
+}
+
+impl Drop for AcpWorker {
+    fn drop(&mut self) {
+        if self.shutdown_complete.load(Ordering::SeqCst) {
+            return;
+        }
+        // `shutdown()` was bypassed (for example when an `Arc<AcpWorker>` was
+        // dropped during a cancellation storm). Kill the whole process group
+        // synchronously so grandchildren cannot outlive this value, then abort
+        // the reader tasks so their pipe FDs are released promptly.
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            signal_process_group(pid, libc::SIGKILL);
+        }
+        if let Ok(mut child) = self.child.try_lock() {
+            let _ = child.start_kill();
+        }
+        self.stdout_reader.abort();
+        self.stderr_reader.abort();
         let _ = self.exit_tx.send_replace(true);
         fail_pending(&self.pending_requests);
     }
@@ -1494,7 +1644,18 @@ fn json_id_to_u64(value: &Value) -> Option<u64> {
 fn record_event(accumulator: &Mutex<TurnAccumulator>, event: &AcpEvent) {
     let mut guard = lock_unpoison(accumulator);
     match event {
-        AcpEvent::AgentMessageChunk { delta, .. } => guard.output_text.push_str(delta),
+        AcpEvent::AgentThoughtChunk { delta, .. } => {
+            let chars = u64::try_from(delta.chars().count()).unwrap_or(u64::MAX);
+            guard.thought_chars = guard.thought_chars.saturating_add(chars);
+        }
+        AcpEvent::AgentMessageChunk { delta, .. } => {
+            let chars = u64::try_from(delta.chars().count()).unwrap_or(u64::MAX);
+            guard.message_chars = guard.message_chars.saturating_add(chars);
+            guard.output_text.push_str(delta);
+        }
+        AcpEvent::ToolCall { .. } => {
+            guard.tool_call_count = guard.tool_call_count.saturating_add(1);
+        }
         AcpEvent::UsageUpdate {
             context_tokens,
             context_limit,
@@ -1634,39 +1795,128 @@ fn fail_pending(pending_requests: &Mutex<HashMap<u64, oneshot::Sender<Result<Val
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn append_bounded_line(buffer: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(buffer.len());
+    if bytes.len() > remaining {
+        buffer.extend_from_slice(&bytes[..remaining]);
+        false
+    } else {
+        buffer.extend_from_slice(bytes);
+        true
+    }
+}
+
+/// Reads one newline-delimited stdout record while enforcing `max_bytes`.
+/// Oversized records are drained through their newline and discarded so the
+/// next valid JSON-RPC message can still be parsed without resynchronizing.
+async fn read_stdout_line<R>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    line.clear();
+    let mut oversized = false;
+    loop {
+        let (consumed, fits, has_newline) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(if oversized {
+                    BoundedLine::Oversized
+                } else if line.is_empty() {
+                    BoundedLine::Eof
+                } else {
+                    BoundedLine::Line
+                });
+            }
+            if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
+                let fits = append_bounded_line(line, &available[..newline], max_bytes);
+                (newline + 1, fits, true)
+            } else {
+                let fits = append_bounded_line(line, available, max_bytes);
+                (available.len(), fits, false)
+            }
+        };
+        oversized |= !fits;
+        reader.consume(consumed);
+        if has_newline {
+            if oversized {
+                line.clear();
+                return Ok(BoundedLine::Oversized);
+            }
+            return Ok(BoundedLine::Line);
+        }
+    }
+}
+
 async fn read_stdout(
     stdout: ChildStdout,
     pending_requests: PendingRequestMap,
     event_sink: Arc<Mutex<Option<mpsc::UnboundedSender<AcpIncoming>>>>,
     accumulator: Arc<Mutex<TurnAccumulator>>,
     exit_tx: watch::Sender<bool>,
+    activity_tx: watch::Sender<u64>,
     worker_pid: Option<u32>,
 ) {
     let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
-        match reader.read_line(&mut line).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    match serde_json::from_str::<Value>(trimmed) {
-                        Ok(message) => handle_stdout_message(
-                            message,
-                            &pending_requests,
-                            &event_sink,
-                            &accumulator,
-                            worker_pid,
-                        ),
-                        Err(_) => {
-                            tracing::debug!(
-                                worker_pid = ?worker_pid,
-                                line_bytes = trimmed.len(),
-                                "acp stdout line was not valid JSON"
-                            );
-                        }
+        match read_stdout_line(&mut reader, &mut line, MAX_STDOUT_LINE_BYTES).await {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::Line) => {
+                let _ = activity_tx.send_modify(|sequence| {
+                    *sequence = sequence.wrapping_add(1);
+                });
+                let Some(trimmed) = std::str::from_utf8(&line)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    tracing::debug!(
+                        worker_pid = ?worker_pid,
+                        line_bytes = line.len(),
+                        "acp stdout line was empty or not valid utf-8"
+                    );
+                    line.clear();
+                    continue;
+                };
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(message) => handle_stdout_message(
+                        message,
+                        &pending_requests,
+                        &event_sink,
+                        &accumulator,
+                        worker_pid,
+                    ),
+                    Err(_) => {
+                        tracing::debug!(
+                            worker_pid = ?worker_pid,
+                            line_bytes = trimmed.len(),
+                            "acp stdout line was not valid JSON"
+                        );
                     }
                 }
+                line.clear();
+            }
+            Ok(BoundedLine::Oversized) => {
+                let _ = activity_tx.send_modify(|sequence| {
+                    *sequence = sequence.wrapping_add(1);
+                });
+                tracing::warn!(
+                    worker_pid = ?worker_pid,
+                    line_bytes = line.len(),
+                    max_stdout_line_bytes = MAX_STDOUT_LINE_BYTES,
+                    "acp stdout line exceeded the size limit and was discarded"
+                );
                 line.clear();
             }
             Err(err) => {
@@ -1803,6 +2053,18 @@ fn cancelled_error(timed_out: bool) -> AcpError {
         AcpError::TimedOut
     } else {
         AcpError::Cancelled
+    }
+}
+
+/// Completes only after no stdout activity has arrived for `idle`.
+async fn wait_for_idle(activity_rx: &mut watch::Receiver<u64>, idle: Duration) {
+    loop {
+        match tokio::time::timeout(idle, activity_rx.changed()).await {
+            Ok(Ok(())) => continue,
+            // The worker is going away; do not turn this into an unbounded wait.
+            Ok(Err(_)) => return,
+            Err(_) => return,
+        }
     }
 }
 
@@ -2117,6 +2379,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stdout_line_reader_bounds_records_and_resynchronizes() {
+        let payload = b"12345\n{\"ok\":true}\n1234\n";
+        let mut reader = BufReader::new(&payload[..]);
+        let mut line = Vec::new();
+
+        assert_eq!(
+            read_stdout_line(&mut reader, &mut line, 4)
+                .await
+                .expect("read oversized line"),
+            BoundedLine::Oversized
+        );
+        assert!(line.is_empty(), "oversized bytes must not be retained");
+
+        assert_eq!(
+            read_stdout_line(&mut reader, &mut line, 64)
+                .await
+                .expect("read next JSON line"),
+            BoundedLine::Line
+        );
+        assert_eq!(line, b"{\"ok\":true}");
+
+        assert_eq!(
+            read_stdout_line(&mut reader, &mut line, 4)
+                .await
+                .expect("read exact-limit line"),
+            BoundedLine::Line
+        );
+        assert_eq!(line, b"1234");
+        assert_eq!(
+            read_stdout_line(&mut reader, &mut line, 4)
+                .await
+                .expect("read eof"),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn record_event_accumulates_prompt_metrics() {
+        let accumulator = Mutex::new(TurnAccumulator::default());
+        record_event(
+            &accumulator,
+            &AcpEvent::AgentThoughtChunk {
+                block_id: None,
+                delta: "think".to_string(),
+                content: Value::Null,
+            },
+        );
+        record_event(
+            &accumulator,
+            &AcpEvent::AgentMessageChunk {
+                block_id: None,
+                delta: "回答".to_string(),
+                content: Value::Null,
+            },
+        );
+        record_event(
+            &accumulator,
+            &AcpEvent::ToolCall {
+                tool_call_id: "call-1".to_string(),
+                tool_name: "read".to_string(),
+                tool_status: "in_progress".to_string(),
+                args: Value::Null,
+            },
+        );
+        record_event(
+            &accumulator,
+            &AcpEvent::UsageUpdate {
+                usage: Value::Null,
+                context_tokens: 10,
+                context_limit: 100,
+                output_tokens: 7,
+            },
+        );
+
+        let guard = lock_unpoison(&accumulator);
+        assert_eq!(guard.thought_chars, 5);
+        assert_eq!(guard.message_chars, 2);
+        assert_eq!(guard.tool_call_count, 1);
+        assert_eq!(guard.output_text, "回答");
+        assert_eq!(guard.context_tokens, 10);
+        assert_eq!(guard.context_limit, 100);
+        assert_eq!(guard.output_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn idle_wait_requires_a_quiet_stdout_window() {
+        let (activity_tx, mut activity_rx) = watch::channel(0_u64);
+        let bumper = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = activity_tx.send_modify(|sequence| {
+                    *sequence = sequence.wrapping_add(1);
+                });
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        wait_for_idle(&mut activity_rx, Duration::from_millis(80)).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "activity must reset the idle window"
+        );
+        bumper.await.expect("join activity driver");
+    }
+
+    #[tokio::test]
     async fn cancel_ack_waits_for_worker_response() {
         let (response_tx, mut response_rx) = oneshot::channel();
         let (_exit_tx, mut exit_rx) = watch::channel(false);
@@ -2156,6 +2524,103 @@ mod tests {
             wait_for_cancel_ack(&mut pending_rx, &mut exit_rx, 80).await,
             CancelAck::GraceExpired
         ));
+    }
+
+    #[cfg(unix)]
+    const MOCK_RESUME_WORKER: &str = r#"#!/usr/bin/env python3
+import json
+import sys
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+for raw_line in sys.stdin:
+    try:
+        message = json.loads(raw_line)
+    except ValueError:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "result": {"protocolVersion": 1, "capabilities": {}},
+        })
+    elif method == "session/resume":
+        session_id = (message.get("params") or {}).get("sessionId")
+        if session_id == "unsupported":
+            send({
+                "jsonrpc": "2.0",
+                "id": message.get("id"),
+                "error": {"code": -32601, "message": "method not found"},
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": message.get("id"),
+                "result": {"sessionId": session_id},
+            })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": message.get("id"),
+            "result": {"sessionId": "new-session"},
+        })
+    elif method == "session/close":
+        if "id" in message:
+            with open("close-request-observed", "w", encoding="utf-8") as marker:
+                marker.write("request")
+            send({"jsonrpc": "2.0", "id": message.get("id"), "result": {}})
+"#;
+
+    #[cfg(unix)]
+    fn write_mock_worker(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, script).expect("write mock worker");
+        let mut permissions = std::fs::metadata(&path)
+            .expect("read mock worker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).expect("make mock worker executable");
+        path
+    }
+
+    #[cfg(unix)]
+    async fn spawn_mock_worker(script: &Path, cwd: &Path, session_id: Option<&str>) -> AcpWorker {
+        let config = AcpSpawnConfig {
+            dsh_bin: script.to_string_lossy().into_owned(),
+            cwd: cwd.to_path_buf(),
+            overlay_path: None,
+            session_id: session_id.map(str::to_string),
+            provider: None,
+            model: None,
+        };
+        AcpWorker::spawn(config).await.expect("spawn mock worker")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_precedes_new_and_close_is_a_json_rpc_request() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let script = write_mock_worker(dir.path(), "mock_resume_worker.py", MOCK_RESUME_WORKER);
+
+        let resumed = spawn_mock_worker(&script, dir.path(), Some("resume-session")).await;
+        assert_eq!(resumed.acp_session_id(), "resume-session");
+        resumed.shutdown().await.expect("shutdown resumed worker");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("close-request-observed"))
+                .expect("close request marker"),
+            "request"
+        );
+
+        let fallback = spawn_mock_worker(&script, dir.path(), Some("unsupported")).await;
+        assert_eq!(fallback.acp_session_id(), "new-session");
+        fallback.shutdown().await.expect("shutdown fallback worker");
     }
 
     #[cfg(unix)]
@@ -2287,6 +2752,7 @@ for raw_line in sys.stdin:
         assert_eq!(AcpError::ProcessExited.error_code(), "worker_exited");
         assert_eq!(AcpError::Cancelled.error_code(), "cancelled");
         assert_eq!(AcpError::TimedOut.error_code(), "timeout");
+        assert_eq!(AcpError::IdleTimedOut.error_code(), "idle_timeout");
         assert_eq!(AcpError::Closed.error_code(), "io_error");
         assert_eq!(
             AcpError::Io(std::io::Error::other("x")).error_code(),

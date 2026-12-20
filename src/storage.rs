@@ -1,6 +1,6 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     duration_ms INTEGER NOT NULL,
     prompt_preview TEXT NOT NULL,
     last_summary TEXT NOT NULL,
+    last_thought_preview TEXT,
+    stop_reason TEXT,
+    truncated_incomplete INTEGER NOT NULL DEFAULT 0,
+    continuation_rounds INTEGER NOT NULL DEFAULT 0,
+    auto_continue_rounds INTEGER NOT NULL DEFAULT 0,
+    auto_continue_active INTEGER NOT NULL DEFAULT 0,
+    thought_chars INTEGER NOT NULL DEFAULT 0,
+    message_chars INTEGER NOT NULL DEFAULT 0,
+    auth_enabled INTEGER NOT NULL DEFAULT 0,
     tool_call_count INTEGER NOT NULL,
     context_tokens INTEGER NOT NULL,
     context_limit INTEGER NOT NULL,
@@ -71,19 +80,39 @@ CREATE TABLE IF NOT EXISTS permissions (
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions (updated_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions (started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions (status);
+CREATE INDEX IF NOT EXISTS idx_sessions_status_updated_at
+    ON sessions (status, updated_at_ms);
 CREATE INDEX IF NOT EXISTS idx_permissions_action ON permissions (client_action_id);
 ";
+
+/// Columns added after the first `nexus.db` schema shipped.
+///
+/// Existing databases are upgraded in place by [`ensure_session_columns`], so
+/// `CREATE TABLE IF NOT EXISTS` alone is never enough for old files.
+const SESSION_ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("last_thought_preview", "TEXT"),
+    ("stop_reason", "TEXT"),
+    ("truncated_incomplete", "INTEGER NOT NULL DEFAULT 0"),
+    ("continuation_rounds", "INTEGER NOT NULL DEFAULT 0"),
+    ("auto_continue_rounds", "INTEGER NOT NULL DEFAULT 0"),
+    ("auto_continue_active", "INTEGER NOT NULL DEFAULT 0"),
+    ("thought_chars", "INTEGER NOT NULL DEFAULT 0"),
+    ("message_chars", "INTEGER NOT NULL DEFAULT 0"),
+    ("auth_enabled", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 const UPSERT_SESSION_SQL: &str = "
 INSERT INTO sessions (
     session_id, batch_id, label, status, mode, cwd, workspace_key,
     worktree_path, worktree_branch, provider, model, started_at_ms,
     updated_at_ms, ended_at_ms, duration_ms, prompt_preview, last_summary,
-    tool_call_count, context_tokens, context_limit, output_tokens, exit_reason,
-    summary_json
+    last_thought_preview, stop_reason, truncated_incomplete, continuation_rounds,
+    auto_continue_rounds, auto_continue_active, thought_chars, message_chars,
+    auth_enabled, tool_call_count, context_tokens, context_limit, output_tokens,
+    exit_reason, summary_json
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
 )
 ON CONFLICT(session_id) DO UPDATE SET
     batch_id = excluded.batch_id,
@@ -102,12 +131,27 @@ ON CONFLICT(session_id) DO UPDATE SET
     duration_ms = excluded.duration_ms,
     prompt_preview = excluded.prompt_preview,
     last_summary = excluded.last_summary,
+    last_thought_preview = excluded.last_thought_preview,
+    stop_reason = excluded.stop_reason,
+    truncated_incomplete = excluded.truncated_incomplete,
+    continuation_rounds = excluded.continuation_rounds,
+    auto_continue_rounds = excluded.auto_continue_rounds,
+    auto_continue_active = excluded.auto_continue_active,
+    thought_chars = excluded.thought_chars,
+    message_chars = excluded.message_chars,
+    auth_enabled = excluded.auth_enabled,
     tool_call_count = excluded.tool_call_count,
     context_tokens = excluded.context_tokens,
     context_limit = excluded.context_limit,
     output_tokens = excluded.output_tokens,
     exit_reason = excluded.exit_reason,
     summary_json = excluded.summary_json
+";
+
+const INSERT_EVENT_SQL: &str = "
+INSERT OR IGNORE INTO events (
+    seq_id, ts_ms, event_type, session_id, batch_id, payload_json, search_text
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 ";
 
 #[derive(Debug, Error)]
@@ -118,6 +162,10 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("storage lock poisoned")]
     LockPoisoned,
+    #[error("event writer unavailable")]
+    EventWriterUnavailable,
+    #[error("event writer failed: {0}")]
+    EventWriter(String),
     #[error("invalid cursor: {0}")]
     InvalidCursor(String),
     #[error("io error: {0}")]
@@ -134,10 +182,20 @@ pub struct PermissionRecord {
     pub resolved_at_ms: i64,
 }
 
+/// Read barrier for asynchronous event writers.
+///
+/// `EventBus` registers a weak handle so event queries can drain pending
+/// writes without `storage` depending on the concrete bus type.
+pub(crate) trait EventFlusher: Send + Sync {
+    fn flush_events(&self) -> Result<(), StorageError>;
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
+    wal_ok: bool,
+    event_flusher: Arc<Mutex<Option<Weak<dyn EventFlusher>>>>,
 }
 
 impl fmt::Debug for Storage {
@@ -184,14 +242,48 @@ impl Storage {
              PRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_session_columns(&conn)?;
+        // `:memory:` databases cannot enter WAL mode, so probe once here
+        // instead of contending on the global connection mutex on every
+        // `/api/health` and `/api/snapshot` request.
+        let wal_ok = conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+            .map(|mode| mode.eq_ignore_ascii_case("wal"))
+            .unwrap_or(false);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
+            wal_ok,
+            event_flusher: Arc::new(Mutex::new(None)),
         })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.conn.lock().map_err(|_| StorageError::LockPoisoned)
+    }
+
+    pub(crate) fn register_event_flusher(&self, flusher: Weak<dyn EventFlusher>) {
+        let mut slot = self
+            .event_flusher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(flusher);
+    }
+
+    fn wait_for_event_flush(&self) {
+        let flusher = {
+            let slot = self
+                .event_flusher
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.as_ref().and_then(Weak::upgrade)
+        };
+        let Some(flusher) = flusher else {
+            return;
+        };
+        if let Err(err) = flusher.flush_events() {
+            tracing::warn!(error = %err, "failed to drain pending events before query");
+        }
     }
 
     pub fn max_seq_id(&self) -> Result<u64, StorageError> {
@@ -228,6 +320,15 @@ impl Storage {
                 summary.duration_ms,
                 summary.prompt_preview,
                 summary.last_summary,
+                summary.last_thought_preview,
+                summary.stop_reason,
+                bool_to_i64(summary.truncated_incomplete),
+                i64::from(summary.continuation_rounds),
+                i64::from(summary.auto_continue_rounds),
+                bool_to_i64(summary.auto_continue_active),
+                u64_to_i64(summary.thought_chars),
+                u64_to_i64(summary.message_chars),
+                bool_to_i64(summary.auth_enabled),
                 i64::from(summary.tool_call_count),
                 u64_to_i64(summary.context_tokens),
                 u64_to_i64(summary.context_limit),
@@ -273,23 +374,29 @@ impl Storage {
     }
 
     pub fn insert_event(&self, env: &WsEnvelope) -> Result<(), StorageError> {
-        let payload_json = serde_json::to_string(&env.payload)?;
-        let search_text = payload_search_text(&env.payload);
+        let prepared = prepare_event(env)?;
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO events (
-                seq_id, ts_ms, event_type, session_id, batch_id, payload_json, search_text
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                u64_to_i64(env.seq_id),
-                env.ts_ms,
-                env.event_type,
-                env.session_id,
-                env.batch_id,
-                payload_json,
-                search_text,
-            ],
-        )?;
+        insert_prepared_event(&conn, &prepared)
+    }
+
+    /// Persist a batch of envelopes in one transaction.
+    ///
+    /// Used by the asynchronous event writer so a burst of publishes costs one
+    /// lock acquisition and one commit instead of one per event.
+    pub fn insert_events_batch(&self, events: &[WsEnvelope]) -> Result<(), StorageError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let prepared = events
+            .iter()
+            .map(prepare_event)
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        for prepared_event in &prepared {
+            insert_prepared_event(&tx, prepared_event)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -303,6 +410,7 @@ impl Storage {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.wait_for_event_flush();
         let conn = self.lock()?;
         let mut sql = String::from(
             "SELECT seq_id, ts_ms, event_type, session_id, batch_id, payload_json
@@ -349,6 +457,7 @@ impl Storage {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.wait_for_event_flush();
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT seq_id, ts_ms, event_type, session_id, batch_id, payload_json
@@ -641,13 +750,96 @@ impl Storage {
     }
 
     pub fn wal_ok(&self) -> bool {
-        let Ok(conn) = self.lock() else {
-            return false;
-        };
-        conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
-            .map(|mode| mode.eq_ignore_ascii_case("wal"))
-            .unwrap_or(false)
+        self.wal_ok
     }
+}
+
+fn ensure_session_columns(conn: &Connection) -> Result<(), StorageError> {
+    let existing = session_column_names(conn)?;
+    let complete = SESSION_ADDED_COLUMNS
+        .iter()
+        .all(|&(name, _)| existing.iter().any(|column| column.as_str() == name));
+    if complete {
+        return Ok(());
+    }
+
+    // Serialize concurrent opens from multiple gateway processes: whoever wins
+    // the write lock applies every ALTER, the loser re-reads table_info and
+    // finds the columns already present.
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let result = migrate_session_columns(conn);
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+fn session_column_names(conn: &Connection) -> Result<Vec<String>, StorageError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+    Ok(columns)
+}
+
+fn migrate_session_columns(conn: &Connection) -> Result<(), StorageError> {
+    let existing = session_column_names(conn)?;
+    let mut added = false;
+    for &(name, definition) in SESSION_ADDED_COLUMNS {
+        if existing.iter().any(|column| column.as_str() == name) {
+            continue;
+        }
+        conn.execute(
+            &format!("ALTER TABLE sessions ADD COLUMN {name} {definition}"),
+            [],
+        )?;
+        added = true;
+    }
+    if added {
+        backfill_session_columns(conn)?;
+    }
+    Ok(())
+}
+
+fn backfill_session_columns(conn: &Connection) -> Result<(), StorageError> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT session_id, summary_json FROM sessions")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+        rows
+    };
+    let mut update = conn.prepare(
+        "UPDATE sessions SET last_thought_preview = ?1, stop_reason = ?2,
+             truncated_incomplete = ?3, continuation_rounds = ?4,
+             auto_continue_rounds = ?5, auto_continue_active = ?6,
+             thought_chars = ?7, message_chars = ?8, auth_enabled = ?9
+         WHERE session_id = ?10",
+    )?;
+    for (session_id, summary_json) in rows {
+        let Ok(summary) = serde_json::from_str::<SessionSummary>(&summary_json) else {
+            continue;
+        };
+        update.execute(params![
+            summary.last_thought_preview,
+            summary.stop_reason,
+            bool_to_i64(summary.truncated_incomplete),
+            i64::from(summary.continuation_rounds),
+            i64::from(summary.auto_continue_rounds),
+            bool_to_i64(summary.auto_continue_active),
+            u64_to_i64(summary.thought_chars),
+            u64_to_i64(summary.message_chars),
+            bool_to_i64(summary.auth_enabled),
+            session_id,
+        ])?;
+    }
+    Ok(())
 }
 
 fn hydrate_session_summary(
@@ -770,6 +962,49 @@ fn payload_string_field(payload: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+struct PreparedEvent<'a> {
+    seq_id: i64,
+    ts_ms: i64,
+    event_type: &'a str,
+    session_id: Option<&'a str>,
+    batch_id: Option<&'a str>,
+    payload_json: String,
+    search_text: String,
+}
+
+fn prepare_event(env: &WsEnvelope) -> Result<PreparedEvent<'_>, StorageError> {
+    let payload_json = serde_json::to_string(&env.payload)?;
+    let search_text = payload_search_text(&env.payload);
+    Ok(PreparedEvent {
+        seq_id: u64_to_i64(env.seq_id),
+        ts_ms: env.ts_ms,
+        event_type: &env.event_type,
+        session_id: env.session_id.as_deref(),
+        batch_id: env.batch_id.as_deref(),
+        payload_json,
+        search_text,
+    })
+}
+
+fn insert_prepared_event(
+    conn: &Connection,
+    event: &PreparedEvent<'_>,
+) -> Result<(), StorageError> {
+    conn.execute(
+        INSERT_EVENT_SQL,
+        params![
+            event.seq_id,
+            event.ts_ms,
+            event.event_type,
+            event.session_id,
+            event.batch_id,
+            event.payload_json,
+            event.search_text,
+        ],
+    )?;
+    Ok(())
+}
+
 fn worker_status_as_str(status: WorkerStatus) -> &'static str {
     match status {
         WorkerStatus::Idle => "idle",
@@ -796,6 +1031,10 @@ fn u64_to_i64(value: u64) -> i64 {
 
 fn usize_to_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn bool_to_i64(value: bool) -> i64 {
+    i64::from(value)
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -975,6 +1214,15 @@ mod tests {
             duration_ms: 1_000,
             prompt_preview: "test prompt".to_string(),
             last_summary: "legacy summary detail".to_string(),
+            last_thought_preview: Some("test thought".to_string()),
+            stop_reason: Some("end_turn".to_string()),
+            truncated_incomplete: false,
+            continuation_rounds: 1,
+            auto_continue_rounds: 2,
+            auto_continue_active: false,
+            thought_chars: 11,
+            message_chars: 22,
+            auth_enabled: false,
             active_tool: None,
             active_turn_id: None,
             tool_call_count: 3,
@@ -1048,6 +1296,210 @@ mod tests {
             loaded.stderr_tail.as_deref(),
             Some("stderr line\nsecond line")
         );
+    }
+
+    #[test]
+    fn extended_session_fields_round_trip_through_columns() {
+        let storage = Storage::open_in_memory().expect("open storage");
+        let mut summary = sample_summary("sess-extended", WorkerStatus::Completed);
+        summary.last_thought_preview = Some("thinking about tests".to_string());
+        summary.stop_reason = Some("end_turn".to_string());
+        summary.truncated_incomplete = true;
+        summary.continuation_rounds = 3;
+        summary.auto_continue_rounds = 4;
+        summary.auto_continue_active = true;
+        summary.thought_chars = 512;
+        summary.message_chars = 2_048;
+        summary.auth_enabled = true;
+        storage.upsert_session(&summary).expect("persist session");
+
+        let loaded = storage
+            .get_session("sess-extended")
+            .expect("load session")
+            .expect("stored session");
+        assert_eq!(
+            loaded.last_thought_preview.as_deref(),
+            Some("thinking about tests")
+        );
+        assert_eq!(loaded.stop_reason.as_deref(), Some("end_turn"));
+        assert!(loaded.truncated_incomplete);
+        assert_eq!(loaded.continuation_rounds, 3);
+        assert_eq!(loaded.auto_continue_rounds, 4);
+        assert!(loaded.auto_continue_active);
+        assert_eq!(loaded.thought_chars, 512);
+        assert_eq!(loaded.message_chars, 2_048);
+        assert!(loaded.auth_enabled);
+
+        #[derive(Debug)]
+        struct ExtendedRow {
+            last_thought_preview: Option<String>,
+            stop_reason: Option<String>,
+            truncated_incomplete: i64,
+            continuation_rounds: i64,
+            auto_continue_rounds: i64,
+            auto_continue_active: i64,
+            thought_chars: i64,
+            message_chars: i64,
+            auth_enabled: i64,
+        }
+
+        let conn = storage.lock().expect("lock storage");
+        let row = conn
+            .query_row(
+                "SELECT last_thought_preview, stop_reason, truncated_incomplete,
+                        continuation_rounds, auto_continue_rounds, auto_continue_active,
+                        thought_chars, message_chars, auth_enabled
+                 FROM sessions WHERE session_id = ?1",
+                params!["sess-extended"],
+                |row| {
+                    Ok(ExtendedRow {
+                        last_thought_preview: row.get(0)?,
+                        stop_reason: row.get(1)?,
+                        truncated_incomplete: row.get(2)?,
+                        continuation_rounds: row.get(3)?,
+                        auto_continue_rounds: row.get(4)?,
+                        auto_continue_active: row.get(5)?,
+                        thought_chars: row.get(6)?,
+                        message_chars: row.get(7)?,
+                        auth_enabled: row.get(8)?,
+                    })
+                },
+            )
+            .expect("read extended columns");
+        assert_eq!(row.last_thought_preview.as_deref(), Some("thinking about tests"));
+        assert_eq!(row.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(row.truncated_incomplete, 1);
+        assert_eq!(row.continuation_rounds, 3);
+        assert_eq!(row.auto_continue_rounds, 4);
+        assert_eq!(row.auto_continue_active, 1);
+        assert_eq!(row.thought_chars, 512);
+        assert_eq!(row.message_chars, 2_048);
+        assert_eq!(row.auth_enabled, 1);
+    }
+
+    #[test]
+    fn legacy_sessions_table_is_migrated_in_place() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("legacy.db");
+        let summary = sample_summary("sess-migrated", WorkerStatus::Completed);
+        let summary_json = serde_json::to_string(&summary).expect("serialize summary");
+        {
+            let conn = Connection::open(&path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    session_id TEXT PRIMARY KEY,
+                    batch_id TEXT,
+                    label TEXT,
+                    status TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    workspace_key TEXT NOT NULL,
+                    worktree_path TEXT,
+                    worktree_branch TEXT,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    started_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    ended_at_ms INTEGER,
+                    duration_ms INTEGER NOT NULL,
+                    prompt_preview TEXT NOT NULL,
+                    last_summary TEXT NOT NULL,
+                    tool_call_count INTEGER NOT NULL,
+                    context_tokens INTEGER NOT NULL,
+                    context_limit INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    exit_reason TEXT,
+                    summary_json TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy schema");
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, batch_id, label, status, mode, cwd, workspace_key,
+                    worktree_path, worktree_branch, provider, model, started_at_ms,
+                    updated_at_ms, ended_at_ms, duration_ms, prompt_preview, last_summary,
+                    tool_call_count, context_tokens, context_limit, output_tokens,
+                    exit_reason, summary_json
+                 ) VALUES (
+                    ?1, NULL, NULL, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                 )",
+                params![
+                    "sess-migrated",
+                    "completed",
+                    "sync",
+                    "/tmp/storage-tests",
+                    "storage-tests",
+                    "test-provider",
+                    "test-model",
+                    1_000_i64,
+                    2_000_i64,
+                    2_000_i64,
+                    1_000_i64,
+                    "test prompt",
+                    "legacy summary detail",
+                    3_i64,
+                    10_i64,
+                    100_i64,
+                    5_i64,
+                    "worker_exited",
+                    summary_json,
+                ],
+            )
+            .expect("insert legacy row");
+        }
+
+        let storage = Storage::open(&path).expect("migrate legacy db");
+        assert!(storage.wal_ok(), "disk-backed storage should cache WAL mode");
+        {
+            let conn = storage.lock().expect("lock storage");
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(sessions)")
+                .expect("prepare table_info");
+            let columns = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("query table_info")
+                .collect::<Result<Vec<_>, rusqlite::Error>>()
+                .expect("collect columns");
+            for (name, _) in SESSION_ADDED_COLUMNS {
+                assert!(
+                    columns.iter().any(|column| column.as_str() == *name),
+                    "missing migrated column {name}"
+                );
+            }
+        }
+
+        let loaded = storage
+            .get_session("sess-migrated")
+            .expect("load migrated session")
+            .expect("migrated row");
+        assert_eq!(loaded.session_id, "sess-migrated");
+        assert_eq!(loaded.last_thought_preview.as_deref(), Some("test thought"));
+        assert_eq!(loaded.continuation_rounds, 1);
+        assert_eq!(loaded.message_chars, 22);
+        {
+            let conn = storage.lock().expect("lock storage");
+            let row: (Option<String>, i64, i64) = conn
+                .query_row(
+                    "SELECT last_thought_preview, continuation_rounds, message_chars
+                     FROM sessions WHERE session_id = ?1",
+                    params!["sess-migrated"],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("read backfilled columns");
+            assert_eq!(row.0.as_deref(), Some("test thought"));
+            assert_eq!(row.1, 1);
+            assert_eq!(row.2, 22);
+        }
+        drop(storage);
+
+        let reopened = Storage::open(&path).expect("reopen migrated db");
+        assert!(reopened.wal_ok());
+        let reloaded = reopened
+            .get_session("sess-migrated")
+            .expect("reload migrated session")
+            .expect("migrated row after reopen");
+        assert_eq!(reloaded.session_id, "sess-migrated");
     }
 
     #[test]
