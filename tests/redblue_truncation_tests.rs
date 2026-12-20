@@ -148,7 +148,7 @@ async fn call_mcp(client: &Client, url: &str, method: &str, params: Value) -> Va
 async fn start_stack(
     dir: &TempDir,
     program: &str,
-    max_cont: usize,
+    max_cont: u32,
     idle_ms: u64,
 ) -> (WorkerPool, tokio::task::JoinHandle<()>, String, Client) {
     let storage = Storage::open(&dir.path().join("nexus.db")).expect("storage");
