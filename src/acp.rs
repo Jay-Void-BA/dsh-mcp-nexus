@@ -2053,8 +2053,9 @@ async fn wait_for_idle(activity_rx: &mut watch::Receiver<u64>, idle: Duration) {
     loop {
         match tokio::time::timeout(idle, activity_rx.changed()).await {
             Ok(Ok(())) => continue,
-            // The worker is going away; do not turn this into an unbounded wait.
-            Ok(Err(_)) => return,
+            // The stdout reader exited; `wait_for_exit` in the `select!` reports
+            // `ProcessExited`, so a closed channel must never trigger `IdleTimedOut`.
+            Ok(Err(_)) => std::future::pending::<()>().await,
             Err(_) => return,
         }
     }
@@ -2458,10 +2459,12 @@ mod tests {
     #[tokio::test]
     async fn idle_wait_requires_a_quiet_stdout_window() {
         let (activity_tx, mut activity_rx) = watch::channel(0_u64);
+        let activity_tx = Arc::new(activity_tx);
+        let bumper_tx = Arc::clone(&activity_tx);
         let bumper = tokio::spawn(async move {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                activity_tx.send_modify(|sequence| {
+                bumper_tx.send_modify(|sequence| {
                     *sequence = sequence.wrapping_add(1);
                 });
             }
@@ -2473,6 +2476,7 @@ mod tests {
             started.elapsed() >= Duration::from_millis(150),
             "activity must reset the idle window"
         );
+        drop(activity_tx);
         bumper.await.expect("join activity driver");
     }
 
